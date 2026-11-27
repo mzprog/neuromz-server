@@ -1,0 +1,386 @@
+# neuromz-server
+
+A daemon that hosts [NeuroMZ](https://github.com/mzprog/neuromz) models
+and runs training and inference jobs for clients over the network — in the
+spirit of a database server: start it once, on a machine with a GPU or
+without, and point clients at it. It speaks the
+[NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) 1.0 (HTTP/1.1
++ JSON, progress as Server-Sent Events) and is written in C11 like the
+library, with no other dependencies. Version **0.1.0**: 0.x until the web
+client has used it.
+
+The NeuroMZ repositories:
+[`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
+[`neuromz-cli`](https://github.com/mzprog/neuromz-cli) (the `neuromz`
+program, with a remote mode for this server) ·
+[`neuromz-protocol`](https://github.com/mzprog/neuromz-protocol) (the API,
+its C wire library and the conformance suite) · **neuromz-server** (this
+one) · `neuromz-web` (planned).
+
+* **Models**: built from the program's own description (`new 2 4 1`,
+  `--preset char-gpt`, …) with the explanation of every default; uploaded
+  and downloaded as `.nmz` files; stored on disk and kept across restarts.
+* **Datasets**: CSV, text and MNIST IDX files, uploaded once (by content
+  hash) or registered from directories the configuration allows.
+* **Jobs**: training with every option of the program, on the CPU or an
+  NVIDIA GPU, several at once (`max_concurrent`), a queue behind them,
+  live progress per epoch and per batch, cancel after the current batch.
+  GPU jobs share the GPU within a memory cap; a job that does not fit waits
+  for the others, and fails cleanly if it still does not fit alone.
+* **Inference**: predict, test (accuracy, confusion matrix, perplexity),
+  generate, and traces of one sample forward and backward for a viewer.
+* **Operations**: one configuration file with environment variables and
+  flags on top (`--print-config` says where every value came from); bearer
+  tokens with `read`, `train` and `admin`; one log line per request and per
+  job event; a systemd unit on Linux and a native service on Windows.
+
+## Quick start
+
+Requirements: CMake ≥ 3.21, a C11 compiler (GCC, Clang, or MSVC — Windows
+natively, no WSL) and git (the library and the protocol are fetched at
+pinned tags). For the GPU: the CUDA Toolkit to build, an NVIDIA driver to
+run (see the [library's README](https://github.com/mzprog/neuromz#on-an-nvidia-gpu-cuda)).
+
+```sh
+git clone https://github.com/mzprog/neuromz-server && cd neuromz-server
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release          # add -DNMZ_CUDA=ON for GPU jobs
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure   # unit + integration (the conformance suite)
+./build/neuromz-server                                  # Windows: build\Release\neuromz-server.exe
+```
+
+On its first start in a terminal, the server creates its tokens file with
+one admin token and shows the token once (it stores only its SHA-256):
+
+```
+neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin token (it is stored hashed; keep it now):
+  nmz_3f6c…
+ts=2026-11-27T14:00:00Z level=info event=start version=0.1.0 protocol=1.0.0 library=2.2.0 device=cuda ...
+ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=8470
+```
+
+Then, from the [`neuromz` program](https://github.com/mzprog/neuromz-cli#remote-mode):
+
+```sh
+neuromz --host 127.0.0.1 --token nmz_3f6c… show device
+neuromz --host 127.0.0.1 --token nmz_3f6c… new --preset mnist-cnn --name digits
+neuromz --host 127.0.0.1 --token nmz_3f6c… -m digits train mnist --epochs 2   # uploads data/train-*-ubyte once
+```
+
+or with `curl` ([the protocol's README](https://github.com/mzprog/neuromz-protocol#a-session-with-curl)).
+
+Build options: `-DNMZ_CUDA=ON` (GPU jobs), `-DNMZ_LIBRARY_TAG=v2.2.0` and
+`-DNMZP_TAG=v1.0.0` (the pinned versions), `-DNMZ_LOCAL_PATH=../neuromz` and
+`-DNMZP_LOCAL_PATH=../neuromz-protocol` (local checkouts instead),
+`-DNMZS_WERROR=OFF`, `-DNMZS_SANITIZE=ON` (ASan + UBSan, GCC/Clang).
+
+## Configuration
+
+One INI file, read from `--config PATH`, else:
+
+| system | file(s) |
+|---|---|
+| Linux | `/etc/neuromz/server.conf`, then `~/.config/neuromz/server.conf` (its values win) |
+| Windows | `%ProgramData%\NeuroMZ\server.conf` |
+
+Precedence: **defaults < file < environment < flags**. Every key has an
+environment variable `NEUROMZ_SERVER_<SECTION>_<KEY>`
+(`NEUROMZ_SERVER_NETWORK_PORT=9000`) and a flag `--set section.key=value`;
+the common ones have short flags (`--port`, `--bind`, `--backend`,
+`--models-dir`, `--datasets-dir`, `--tokens-file`, `--log-file`,
+`--log-level`, `--no-auth`). [`dist/server.conf.example`](dist/server.conf.example)
+is the complete file with every key, its default, its range and what it
+does (`neuromz-server --example-config` prints it). A server on a GPU
+machine that other machines use might say:
+
+```ini
+[network]
+bind = 0.0.0.0          ; every interface (no TLS: see "On a network")
+port = 8470
+max_clients = 64
+
+[auth]
+enabled = true
+tokens_file = /etc/neuromz/tokens.conf
+
+[compute]
+backend = auto          ; the GPU if usable, else the CPU
+cuda_device = 0
+max_vram_mb = 5000      ; what all GPU jobs together may hold
+
+[storage]
+models_dir = /srv/neuromz/models
+datasets_dir = /srv/neuromz/datasets
+dataset_roots = /srv/data          ; files under it can be registered by path
+default_save = server
+allowed_save = server,client
+quota_per_user_mb = 2048
+
+[jobs]
+max_concurrent = 2
+queue_size = 16
+keep_finished_hours = 24
+
+[limits]
+max_upload_mb = 256
+max_epochs = 10000
+
+[logging]
+level = info
+file = /var/log/neuromz/server.log
+```
+
+`neuromz-server --print-config` shows the effective values and where each
+came from:
+
+```
+# neuromz-server: the effective configuration (defaults < file < environment < flags)
+# file read: /etc/neuromz/server.conf
+
+[network]
+bind = 0.0.0.0                                   # /etc/neuromz/server.conf:2
+port = 9000                                      # env NEUROMZ_SERVER_NETWORK_PORT
+max_clients = 64                                 # /etc/neuromz/server.conf:4
+keep_alive_s = 30                                # default
+...
+```
+
+The sections: `[network]` bind, port, max_clients, keep_alive_s,
+cors_origins · `[auth]` enabled, tokens_file · `[compute]` backend,
+cuda_device, cpu_threads, max_vram_mb · `[storage]` models_dir,
+datasets_dir, dataset_roots, default_save, allowed_save, max_model_mb,
+quota_per_user_mb, client_model_hours · `[jobs]` max_concurrent,
+queue_size, keep_finished_hours · `[limits]` max_upload_mb, max_json_kb,
+max_layer_size, max_epochs, header_timeout_s, body_timeout_s · `[trace]`
+enabled, max_events · `[logging]` level, file.
+
+## Tokens and permissions
+
+The tokens file has one line per token: `NAME PERMISSIONS TOKEN`, with
+the permissions `read` (look, download, predict, test, generate, trace),
+`train` (also create, upload, train and delete one's own models, datasets
+and jobs) or `admin` (everything, on everyone's resources), and the token
+as `sha256:HEX` (preferred) or in plain text.
+
+```sh
+neuromz-server --new-token alice read,train
+# token (give it to the user; it is not stored): nmz_…
+# line for the tokens file:
+# alice            read,train       sha256:9b1f…
+```
+
+The server reads the file at start. A token is checked by hashing it and
+comparing the hash with every entry in constant time. Tokens never appear
+in the log. `--no-auth` (or `[auth] enabled = false`) turns authentication
+off — only for a server nobody else can reach; it warns if it listens
+beyond 127.0.0.1.
+
+## Devices and GPU memory
+
+`[compute] backend` is the device for requests that do not name one
+(`auto`: the GPU when this build has CUDA and one is usable). Every job and
+inference request may ask for `cpu`, `cuda` or `auto`;
+`GET /v1/capabilities` lists the devices, their memory and why one is
+unavailable. Each worker thread selects its job's device for itself, so CPU
+and GPU jobs run side by side; each GPU job gets its own CUDA stream.
+
+`max_vram_mb` caps the GPU memory all jobs together may hold (0: what was
+free when the GPU started). A job that runs out of GPU memory while other
+GPU jobs run goes back to the queue and runs again when it has the GPU to
+itself; out of memory alone, it fails with `out_of_memory` and a message
+that suggests a smaller batch. `cuda_device` picks the GPU,
+`cpu_threads` the OpenMP threads of a CPU job.
+
+## Jobs, storage and the save policy
+
+Jobs wait in a queue (`queue_size`; more get `429 queue_full`) and run up
+to `max_concurrent` at once. A cancel stops a running job after its
+current batch. Finished jobs stay listed for `keep_finished_hours`; job
+history is not kept across restarts (models are).
+
+Models live in `models_dir` as `NAME.nmz` with `NAME.meta.json` (owner,
+version, times) and survive restarts; datasets in `datasets_dir`. Writes go
+to a temporary file that is renamed into place, so a crash never leaves
+half a model. Each request says where a trained model goes, within
+`allowed_save`: `save=server` keeps it in the store (counted in the
+owner's `quota_per_user_mb`), `save=client` keeps it only for the client
+to download (in memory and a scratch directory, forgotten after
+`client_model_hours` and at a restart). Training with `save=client` on a
+stored model leaves the stored model as it was and gives the result a new
+name, `NAME.jID`.
+
+## Running as a service
+
+**Foreground** (the default, also what the services run): logs to stderr
+or `[logging] file`; Ctrl+C or SIGTERM stops it cleanly (running jobs stop
+after their current batch).
+
+**Linux, systemd**: [`dist/neuromz-server.service`](dist/neuromz-server.service)
+runs it as the user `neuromz`, with models and datasets under
+`/var/lib/neuromz` (systemd's StateDirectory) and the tokens file in
+`/etc/neuromz`. The file's header has the full installation; in short:
+
+```sh
+sudo install -m 755 build/neuromz-server /usr/local/bin/
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin neuromz
+sudo install -D -m 644 dist/server.conf.example /etc/neuromz/server.conf
+neuromz-server --new-token admin admin          # put its line into /etc/neuromz/tokens.conf (mode 640, group neuromz)
+sudo install -m 644 dist/neuromz-server.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now neuromz-server
+journalctl -u neuromz-server -f
+```
+
+**Windows, a native service** (from an administrator's PowerShell):
+
+```powershell
+.\neuromz-server.exe --new-token admin admin        # put its line into C:\ProgramData\NeuroMZ\tokens.conf
+.\neuromz-server.exe --install-service              # NeuroMZServer, starts with Windows (LocalSystem)
+sc.exe start NeuroMZServer
+.\neuromz-server.exe --uninstall-service            # stops and removes it
+```
+
+The service reads `%ProgramData%\NeuroMZ\server.conf` (or the file given
+with `--config` at installation) and logs to
+`%ProgramData%\NeuroMZ\server.log` unless `[logging] file` says otherwise.
+A service has no console to show a new token on, so it needs the tokens
+file to exist (`--new-token` prints the line to put in it).
+
+## On a network
+
+There is no TLS in the server (it would be a large dependency or a large
+amount of code, and a reverse proxy does it better). It listens on
+127.0.0.1 by default. To serve other machines:
+
+* **On a trusted network** (a home or lab LAN): `bind = 0.0.0.0` and a
+  firewall rule for the port, e.g. on Windows (Private networks only):
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "NeuroMZ server" -Direction Inbound -Protocol TCP -LocalPort 8470 -Action Allow -Profile Private
+  ```
+
+  Bearer tokens travel in clear text there: use this only where you trust
+  the network.
+
+* **Anywhere else, behind a reverse proxy with TLS**: keep `bind =
+  127.0.0.1` and let the proxy terminate TLS. Turn off response buffering
+  for the progress streams, and allow uploads as large as `max_upload_mb`:
+
+  ```nginx
+  server {
+      listen 443 ssl;
+      server_name neuromz.example.org;
+      ssl_certificate     /etc/letsencrypt/live/neuromz.example.org/fullchain.pem;
+      ssl_certificate_key /etc/letsencrypt/live/neuromz.example.org/privkey.pem;
+      client_max_body_size 256m;
+      location / {
+          proxy_pass http://127.0.0.1:8470;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_buffering off;            # Server-Sent Events
+          proxy_read_timeout 1h;          # long progress streams
+      }
+  }
+  ```
+
+  ```
+  neuromz.example.org {
+      reverse_proxy 127.0.0.1:8470 {
+          flush_interval -1
+      }
+  }
+  ```
+
+  (nginx, then Caddy, which gets its certificate by itself.) The program's
+  remote mode speaks plain HTTP in this version, so it reaches a
+  TLS-only proxy through an SSH tunnel (`ssh -L 8470:127.0.0.1:8470
+  server`) until TLS lands in the client.
+
+For a browser client on another origin, list it in `[network]
+cors_origins`.
+
+## Security
+
+* Tokens: hashed at rest (SHA-256), compared in constant time against every
+  entry, never logged (the log has paths without their query, so
+  `?access_token=` never reaches it), created and shown only on a
+  terminal.
+* Strict limits, checked before memory is committed: the request head
+  (size, line count, time to arrive), bodies (`max_upload_mb`,
+  `max_json_kb`, time to arrive; chunked bodies while decoding), JSON depth,
+  connections (`max_clients`), epochs, trace events, the numbers in a
+  model description (`max_layer_size`) and the size of a model
+  (`max_model_mb`), per-user storage (`quota_per_user_mb`).
+* Names of models and datasets are checked before they become file names:
+  `[A-Za-z0-9._-]`, no separators, no `..`, no Windows device names — so no
+  path traversal. Datasets registered by path must lie under a
+  `dataset_roots` directory after resolving links.
+* Every input is validated before it reaches the library; the HTTP and JSON
+  parsers (the protocol's `nmzp`) refuse request-smuggling forms and are
+  fuzzed under ASan + UBSan in CI, and the integration test fuzzes the live
+  server with mutated API requests.
+* Users with `train` can make the server compute (that is what it is for):
+  give it to people you would let use the machine. Building a model takes
+  memory before its size is known exactly; `max_layer_size` and
+  `max_model_mb` bound it.
+
+## Logs
+
+logfmt, one line per request and per job event (`level=info`), flushed at
+once:
+
+```
+ts=2026-11-27T14:02:00Z level=info event=request id=r41 ip=127.0.0.1:52144 user=alice method=POST path=/v1/jobs status=202 bytes=612 ms=1.8
+ts=2026-11-27T14:02:00Z level=info event=job id=j7 state=running model=digits dataset=mnist-train device=cuda save=server user=alice
+ts=2026-11-27T14:02:31Z level=info event=job id=j7 state=succeeded model=digits dataset=mnist-train device=cuda save=server user=alice
+```
+
+`X-Request-Id` in every response matches the `id` of its line.
+
+## The API
+
+The protocol is specified in
+[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/master/PROTOCOL.md)
+(with an [OpenAPI 3.1](https://github.com/mzprog/neuromz-protocol/blob/master/openapi.yaml)
+version): `GET /v1/health`, `/v1/server`, `/v1/capabilities`; models
+(`POST /v1/models`, `GET`, `DELETE`, `PUT`/`GET …/file`); datasets
+(`PUT /v1/datasets/{name}`, `POST /v1/datasets`, `GET`, `DELETE`); jobs
+(`POST /v1/jobs`, `GET`, `POST …/cancel`, `GET …/events` as Server-Sent
+Events, `GET …/model`); inference (`POST /v1/models/{name}/predict`,
+`/test`, `/generate`) and `/trace`. One error shape:
+`{"error": {"code", "message", "details"}}`.
+
+## Tests
+
+* `unit` — the configuration parser and its precedence, tokens and
+  permissions, names and paths (55 checks).
+* `integration` — the server as a separate process on a random port: the
+  protocol's conformance suite against it (16 areas), malformed HTTP
+  (garbage, huge heads and lengths, a slow client, random bytes, bad
+  chunked bodies), oversized models, many clients at once, jobs at once
+  (never more than `max_concurrent`), cancelling, `save=server` and
+  `save=client`, a restart (server models and datasets survive, client
+  models do not), the log, and a fuzz phase of mutated API requests
+  (`NMZS_FUZZ`, default 300) after which the server must still answer.
+* `gpu` (label `gpu`; skipped without a GPU) — jobs on the GPU, a CPU and a
+  GPU job at once, GPU memory reported and released.
+* `example_config` — `dist/server.conf.example` is what the program prints.
+
+CI (GitHub Actions) builds with warnings as errors on GCC, Clang and MSVC,
+runs everything under ASan + UBSan on Linux (with a longer fuzz phase and
+the protocol's parser fuzzer), compiles the CUDA build on Linux and
+Windows, and runs the conformance suite against the live server.
+
+## Layout
+
+```
+src/main.c      flags, start-up, shutdown       src/httpd.c   the embedded HTTP/1.1 server
+src/config.c    the configuration schema        src/api.c     the endpoints of the protocol
+src/auth.c      tokens                          src/jobs.c    the job queue, workers, progress events
+src/store.c     models and datasets on disk     src/work.c    every call into the library
+src/plat.c      threads, files (Win32 / POSIX)  src/service.c the Windows service, the port file
+src/log.c       logfmt lines                    tests/        unit, integration (+ conformance, fuzz), gpu
+dist/           the example configuration, the systemd unit
+docs/DESIGN.md  the decisions behind it (S1–S19)
+```
+
+Changes: [`CHANGELOG.md`](CHANGELOG.md). License: MIT — see [`LICENSE`](LICENSE).
