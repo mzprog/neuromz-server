@@ -2,16 +2,19 @@
  *
  *   server_it --server PATH [--conformance PATH] --dir DIR [--gpu]
  *
- *   1. start it with known tokens (an admin and a read-only one)
+ *   1. start it with known tokens (a train and a read-only one)
  *   2. the protocol's conformance suite against it (when given)
- *   3. malformed HTTP (garbage, a huge head, a huge length, a slow client,
- *      random bytes): an error answer or a closed connection, never a crash
- *   4. many clients at once; jobs at once (never more than max_concurrent
- *      running); cancelling a queued job
- *   5. a restart: server models and datasets survive, client models do not
- *   6. the structured log: a line per request and per job event
- *   7. fuzz: mutated API requests (JSON bodies, heads, chunked bodies,
- *      uploads) against the live server — NMZS_FUZZ=N requests (default
+ *   3. malformed input (bytes that are not frames, HTTP, a huge frame, a
+ *      slow handshake, random bytes, an oversized model): an ERROR frame or
+ *      a closed connection, never a crash
+ *   4. many clients at once; many requests in flight on one connection;
+ *      jobs at once (never more than max_concurrent running); cancelling
+ *      a queued job
+ *   5. a restart: server models and datasets survive, client models do
+ *      not; a store of 0.1 (descriptions in JSON) is described afresh
+ *   6. the structured log: a line per connection, request and job event
+ *   7. fuzz: mutated frames (requests of every operation, uploads, pings,
+ *      aborts, hellos) against the live server — NMZS_FUZZ=N (default
  *      300; CI's sanitizer builds send more) — then it must still answer
  *   --gpu: jobs on the GPU (exit 77 = skipped when the server has none) */
 #include <stdio.h>
@@ -19,6 +22,7 @@
 #include <string.h>
 
 #include "nmzp.h"
+#include "nmzp_json.h"
 #include "plat.h"
 #include "proc.h"
 
@@ -66,9 +70,13 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = "--set";
     argv[a++] = "jobs.max_concurrent=2";
     argv[a++] = "--set";
-    argv[a++] = "limits.header_timeout_s=2";
+    argv[a++] = "network.handshake_timeout_s=2";
+    argv[a++] = "--set";
+    argv[a++] = "network.idle_timeout_s=10";
     argv[a++] = "--set";
     argv[a++] = "limits.max_upload_mb=8";
+    argv[a++] = "--set";
+    argv[a++] = "limits.max_frame_mb=1";
     if (extra_key) {
         static char kv[200];
         snprintf(kv, sizeof kv, "%s=%s", extra_key, extra_value);
@@ -96,102 +104,223 @@ static int start_server(const char *extra_key, const char *extra_value) {
 
 /* --------------------------------------------------------- requests */
 
-static int req(const char *token, const char *method, const char *path, const char *ctype, const char *body,
-               size_t n, nmzp_response *r) {
+typedef struct req {
+    nmzp_buf b;
+    nmzp_mw w;
+} req;
+
+static nmzp_mw *begin(req *r, const char *op) {
+    nmzp_buf_init(&r->b);
+    nmzp_mw_init(&r->w, &r->b);
+    nmzp_mw_map(&r->w);
+    nmzp_mw_kstr(&r->w, "op", op);
+    return &r->w;
+}
+
+/* one request on a connection of its own: 0 = answered (*v), 1 = an ERROR (e), -1 = no connection */
+static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
     nmzp_client c;
     int rc;
+    nmzp_error tmp;
+    if (!e) e = &tmp;
+    nmzp_mw_end_map(&r->w);
     nmzp_client_init(&c, "127.0.0.1", g_port, token);
-    rc = nmzp_client_request(&c, method, path, body ? (ctype ? ctype : "application/json") : NULL, body,
-                             body ? (n ? n : strlen(body)) : 0, NULL, r);
+    snprintf(c.name, sizeof c.name, "server_it");
+    c.timeout_ms = 120000;
+    rc = nmzp_call(&c, &r->b, v, e);
     nmzp_client_close(&c);
-    return rc ? -1 : r->status;
+    nmzp_buf_free(&r->b);
+    return rc;
 }
 
-static int status_of(const char *token, const char *method, const char *path, const char *body) {
-    nmzp_response r;
-    int st = req(token, method, path, NULL, body, 0, &r);
-    nmzp_response_free(&r);
-    return st;
+/* the error's name, "ok", or "connection" */
+static const char *result(const char *token, req *r) {
+    static char out[8][40];
+    static int k;
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    int rc = call(token, r, &v, &e);
+    nmzp_val_free(v);
+    k = (k + 1) % 8;
+    snprintf(out[k], sizeof out[k], "%s", rc == 0 ? "ok" : e.name);
+    return out[k];
 }
 
-static nmzp_json *get_json(const char *path) {
-    nmzp_response r;
-    nmzp_json *j = NULL;
-    if (req(g_admin, "GET", path, NULL, NULL, 0, &r) == 200) j = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
-    nmzp_response_free(&r);
-    return j;
-}
-
-/* send raw bytes, read the answer (until close or 5 s): the status, 0 = closed without one */
-static int raw(const char *data, size_t n, int read_back) {
-    char err[200], buf[4096];
-    nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
-    long k;
-    int status = 0;
-    if (s == NMZP_NO_SOCKET) return -1;
-    nmzp_send_all(s, data, n);
-    if (read_back) {
-        k = nmzp_recv(s, buf, sizeof buf - 1, 8000);
-        if (k > 12 && !strncmp(buf, "HTTP/1.1 ", 9)) status = atoi(buf + 9);
+static nmzp_val *get(const char *op, const char *key, const char *value) {
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, op);
+    if (key) nmzp_mw_kstr(&r.w, key, value);
+    if (call(g_admin, &r, &v, NULL) != 0) {
+        nmzp_val_free(v);
+        return NULL;
     }
-    nmzp_close(s);
-    return status;
+    return v;
 }
 
-static int server_alive(void) { return status_of(NULL, "GET", "/v1/health", NULL) == 200; }
+static const char *upload(const char *token, const char *op, const char *name, const char *format, const void *data,
+                          size_t n, const char *save) {
+    req r;
+    nmzp_client c;
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    static char out[40];
+    int rc;
+    begin(&r, op);
+    nmzp_mw_kstr(&r.w, "name", name);
+    if (format) nmzp_mw_kstr(&r.w, "format", format);
+    if (save) nmzp_mw_kstr(&r.w, "save", save);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)n);
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, token);
+    rc = nmzp_call_upload_mem(&c, &r.b, data, n, &v, &e);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    nmzp_val_free(v);
+    snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    return out;
+}
+
+static int server_alive(void) {
+    nmzp_val *v = get("health", NULL, NULL);
+    int ok = v && nmzp_get_str(v, "status");
+    nmzp_val_free(v);
+    return ok;
+}
 
 static void remove_in(const char *name, void *dir) {
     char full[1200];
     if (!plat_join(full, sizeof full, (const char *)dir, name)) plat_remove(full);
 }
 
-/* send raw bytes and read until the server answers or closes, at most ms */
-static void raw_quick(const char *data, size_t n, int ms) {
-    char err[200], buf[4096];
-    nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
-    if (s == NMZP_NO_SOCKET) return;
-    nmzp_send_all(s, data, n);
-    if (ms > 0) nmzp_recv(s, buf, sizeof buf, ms);
-    nmzp_close(s);
+/* -------------------------------------------------------- raw frames */
+
+/* a connection, its greeting read (handshake = 1: and the handshake done, as the admin) */
+static nmzp_socket open_raw(int handshake, nmzp_client *c) {
+    char err[200];
+    if (handshake) {
+        nmzp_client_init(c, "127.0.0.1", g_port, g_admin);
+        if (nmzp_client_connect(c, NULL)) return NMZP_NO_SOCKET;
+        return c->sock;
+    }
+    {
+        nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
+        char buf[4096];
+        if (s != NMZP_NO_SOCKET) nmzp_recv(s, buf, sizeof buf, 3000); /* the greeting */
+        return s;
+    }
+}
+
+/* the name of the first ERROR the server sends within ms ("" = none, "closed") */
+static const char *first_error(nmzp_socket s, int ms) {
+    static char name[40];
+    nmzp_buf rx;
+    double end = nmzp_clock() + ms / 1000.0;
+    nmzp_buf_init(&rx);
+    name[0] = '\0';
+    while (nmzp_clock() < end) {
+        char tmp[8192];
+        nmzp_frame_head h;
+        const unsigned char *p;
+        size_t used;
+        int code, r = nmzp_frame_next(rx.data ? rx.data : "", rx.len, 0x7fffffffu, &h, &p, &used, &code);
+        long k;
+        if (r == 1) {
+            if (h.type == NMZP_ERROR) {
+                nmzp_val *v = nmzp_decode(p, h.length, NULL, 0);
+                snprintf(name, sizeof name, "%s", nmzp_get_str(v, "name") ? nmzp_get_str(v, "name") : "?");
+                nmzp_val_free(v);
+                break;
+            }
+            nmzp_buf_consume(&rx, used);
+            continue;
+        }
+        k = nmzp_recv(s, tmp, sizeof tmp, 200);
+        if (k == -2) continue;
+        if (k <= 0) {
+            snprintf(name, sizeof name, "closed");
+            break;
+        }
+        nmzp_buf_add(&rx, tmp, (size_t)k);
+    }
+    nmzp_buf_free(&rx);
+    return name;
 }
 
 /* --------------------------------------------------------------- tests */
 
 static void t_malformed(void) {
+    nmzp_client c;
+    nmzp_socket s;
+    unsigned char h[NMZP_FRAME_HEADER];
     char *big;
     size_t i;
-    CHECK(raw("GARBAGE\r\n\r\n", 11, 1) == 400, "garbage request line");
-    CHECK(raw("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000000\r\n\r\n", 56, 1) == 413, "a 10 GB body");
-    CHECK(raw("GET /v1/health HTTP/1.1\r\n\r\n", 27, 1) == 400, "HTTP/1.1 without Host");
-    CHECK(raw("GET /v1/health HTTP/3.0\r\nHost: x\r\n\r\n", 37, 1) == 505, "HTTP/3.0");
+    /* bytes that are not a frame where the HELLO belongs */
+    s = open_raw(0, &c);
+    nmzp_send_all(s, "GARBAGE GARBAGE\r\n", 17); /* a header that announces 1.1 GB */
+    CHECK(!strcmp(first_error(s, 5000), "frame_too_large"), "garbage instead of a hello");
+    nmzp_close(s);
+    s = open_raw(0, &c);
+    nmzp_send_all(s, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n", 37);
+    CHECK(!strcmp(first_error(s, 5000), "protocol_error"), "an HTTP request");
+    nmzp_close(s);
+    /* a slow client: half a hello, then silence past the handshake timeout (2 s) */
+    s = open_raw(0, &c);
+    nmzp_head_encode(h, NMZP_HELLO, 0, 0, 100);
+    nmzp_send_all(s, h, 6);
+    CHECK(!strcmp(first_error(s, 6000), "timeout"), "a slow handshake gets timeout");
+    nmzp_close(s);
+    /* a frame of 4 GiB announced after the handshake */
+    if ((s = open_raw(1, &c)) != NMZP_NO_SOCKET) {
+        nmzp_head_encode(h, NMZP_REQUEST, 0, 1, 0xffffffffu);
+        nmzp_send_all(s, h, sizeof h);
+        CHECK(!strcmp(first_error(s, 5000), "frame_too_large"), "a 4 GiB frame");
+        nmzp_client_close(&c);
+    }
+    /* random bytes, before and after the handshake */
     big = malloc(40000);
-    memcpy(big, "GET / HTTP/1.1\r\nHost: x\r\nX: ", 28);
-    for (i = 28; i < 39996; i++) big[i] = 'a';
-    memcpy(big + 39996, "\r\n\r\n", 4);
-    CHECK(raw(big, 40000, 1) == 431, "a 40 KB head");
     for (i = 0; i < 40000; i++) big[i] = (char)(i * 7919 % 251);
-    raw(big, 40000, 0); /* random bytes */
+    s = open_raw(0, &c);
+    nmzp_send_all(s, big, 40000);
+    nmzp_close(s);
+    if ((s = open_raw(1, &c)) != NMZP_NO_SOCKET) {
+        nmzp_send_all(s, big, 40000);
+        first_error(s, 2000);
+        nmzp_client_close(&c);
+    }
     free(big);
-    { /* a slow client: half a head, then silence past the header timeout (2 s) */
-        char err[200], buf[512];
-        nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
-        long k;
-        nmzp_send_all(s, "GET /v1/health HTTP/1.1\r\nHo", 27);
-        k = nmzp_recv(s, buf, sizeof buf - 1, 6000);
-        CHECK(k > 12 && !strncmp(buf, "HTTP/1.1 408", 12), "a slow client gets 408 within the header timeout");
-        nmzp_close(s);
-    }
-    CHECK(raw("POST /v1/models HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 66, 1) == 400,
-          "a malformed chunked body");
     { /* sizes are checked before the library builds anything */
-        nmzp_response r;
-        int st = req(g_admin, "POST", "/v1/models", NULL, "{\"name\":\"it-huge\",\"args\":[\"2\",\"1000000:relu\",\"1\"]}",
-                     0, &r);
-        CHECK(st == 422 && r.body.data && strstr(r.body.data, "max_layer_size"), "a layer of a million units: %d", st);
-        nmzp_response_free(&r);
-        CHECK(status_of(g_admin, "GET", "/v1/models/it-huge", NULL) == 404, "a refused model is not stored");
+        req r;
+        nmzp_error e;
+        nmzp_val *v = NULL;
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-huge");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "2");
+        nmzp_mw_str(&r.w, "1000000:relu");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "max_layer_size"),
+              "a layer of a million units: %s %s", e.name, e.message);
+        nmzp_val_free(v);
+        begin(&r, "models.describe");
+        nmzp_mw_kstr(&r.w, "name", "it-huge");
+        CHECK(!strcmp(result(g_admin, &r), "not_found"), "a refused model is not stored");
     }
-    CHECK(server_alive(), "the server survived the malformed requests");
+    { /* a request over the frame limit (1 MiB here) */
+        req r;
+        size_t k;
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "it-xor");
+        nmzp_mw_key(&r.w, "inputs");
+        nmzp_mw_arr(&r.w);
+        for (k = 0; k < 200000; k++) nmzp_mw_float(&r.w, 0.5); /* 1.8 MB of floats */
+        nmzp_mw_end_arr(&r.w);
+        CHECK(!strcmp(result(g_admin, &r), "payload_too_large"), "a request over max_frame");
+    }
+    CHECK(server_alive(), "the server survived the malformed input");
 }
 
 typedef struct load_arg {
@@ -202,8 +331,23 @@ static void hammer(void *arg) {
     load_arg *a = (load_arg *)arg;
     int i;
     for (i = 0; i < a->n; i++) {
-        a->ok += status_of(g_admin, "GET", "/v1/capabilities", NULL) == 200;
-        a->ok += status_of(g_reader, "POST", "/v1/models/it-xor/predict", "{\"inputs\": [[0, 1], [1, 1]]}") == 200;
+        req r;
+        begin(&r, "server.capabilities");
+        a->ok += !strcmp(result(g_admin, &r), "ok");
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "it-xor");
+        nmzp_mw_key(&r.w, "inputs");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 0);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_int(&r.w, 1);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_end_arr(&r.w);
+        a->ok += !strcmp(result(g_reader, &r), "ok");
     }
 }
 
@@ -223,6 +367,40 @@ static void t_concurrent_clients(void) {
     CHECK(ok == 8 * 15 * 2, "%d of %d concurrent requests succeeded", ok, 8 * 15 * 2);
 }
 
+/* eight requests in flight on one connection, all answered, each once */
+static void t_inflight(void) {
+    nmzp_client c;
+    nmzp_frame f;
+    int got[9] = {0}, n = 0, i;
+    if (open_raw(1, &c) == NMZP_NO_SOCKET) {
+        CHECK(0, "connect: %s", c.err);
+        return;
+    }
+    for (i = 1; i <= 8; i++) {
+        req r;
+        begin(&r, i % 2 ? "models.test" : "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "it-xor");
+        if (i % 2) {
+            nmzp_mw_kstr(&r.w, "dataset", "it-xor");
+        } else {
+            static const float in[2] = {1, 0};
+            nmzp_mw_key(&r.w, "inputs");
+            nmzp_mw_f32(&r.w, in, 2);
+        }
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_send(&c, NMZP_REQUEST, 0, (uint32_t)i, r.b.data, r.b.len);
+        nmzp_buf_free(&r.b);
+    }
+    nmzp_frame_init(&f);
+    while (n < 8 && nmzp_client_recv(&c, &f, 30000) == 1) {
+        if (f.h.id >= 1 && f.h.id <= 8 && f.h.type == NMZP_RESPONSE) got[f.h.id]++;
+        n++;
+    }
+    nmzp_frame_free(&f);
+    nmzp_client_close(&c);
+    for (i = 1; i <= 8; i++) CHECK(got[i] == 1, "request %d in flight on one connection: %d answers", i, got[i]);
+}
+
 static const char k_xor[] = "0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
 
 /* ------------------------------------------------------------------ fuzz */
@@ -235,253 +413,441 @@ static unsigned rnd(void) {
     return (unsigned)(g_rng >> 16);
 }
 
-/* valid requests of every kind, as the seeds of the mutations */
-static size_t fuzz_seed(int k, char *out, size_t cap) {
-    static const char *const bodies[][3] = {
-        {"POST", "/v1/models", "{\"name\":\"fz-a\",\"args\":[\"2\",\"4\",\"1\"],\"overwrite\":true}"},
-        {"POST", "/v1/models",
-         "{\"name\":\"fz-b\",\"input\":\"2\",\"layers\":[\"4:tanh\",\"1:sigmoid\"],\"loss\":\"mse\","
-         "\"options\":{\"lr\":0.5,\"batch\":4},\"save\":\"client\",\"overwrite\":true}"},
-        {"POST", "/v1/models", "{\"name\":\"fz-t\",\"args\":[\"text\",\"embed:4\",\"gru:8\",\"vocab\",\"--data\",\"fz-txt\"]}"},
-        {"POST", "/v1/jobs",
-         "{\"type\":\"train\",\"model\":\"it-xor\",\"dataset\":\"it-xor\",\"save\":\"client\","
-         "\"options\":{\"epochs\":3,\"lr\":0.5}}"},
-        {"POST", "/v1/jobs", "{\"type\":\"train\",\"model\":\"it-xor\",\"dataset\":\"it-xor\",\"args\":[\"--epochs\",\"2\"]}"},
-        {"POST", "/v1/models/it-xor/predict", "{\"inputs\":[[1,0],[0,1]]}"},
-        {"POST", "/v1/models/it-xor/predict", "{\"dataset\":\"it-xor\",\"sample\":2}"},
-        {"POST", "/v1/models/it-xor/test", "{\"dataset\":\"it-xor\",\"limit\":0}"},
-        {"POST", "/v1/models/it-xor/trace", "{\"inputs\":[1,0],\"target\":[1]}"},
-        {"POST", "/v1/models/fz-t/generate", "{\"count\":2,\"length\":8,\"seed\":3,\"temperature\":0.8}"},
-        {"POST", "/v1/datasets", "{\"name\":\"fz-p\",\"path\":\"../../etc/passwd\",\"format\":\"text\"}"},
-        {"PUT", "/v1/datasets/fz-d?format=csv&overwrite=true", "0,0,0\n0,1,1\n1,0,1\n1,1,0\n"},
-        {"PUT", "/v1/datasets/fz-txt?format=text&overwrite=true", "anna\nbob\ncarla\ndavid\n"},
-        {"PUT", "/v1/models/fz-m/file?overwrite=true", "\x89NMZ\r\n\x1a\n\x02\x00\x00\x00garbage"},
-        {"GET", "/v1/jobs?state=running&access_token=it-admin-token-0123456789abcdef", NULL},
-        {"GET", "/v1/jobs/j1/events", NULL},
-        {"DELETE", "/v1/models/fz-a", NULL},
-        {"OPTIONS", "/v1/models", NULL},
-    };
-    const int nb = (int)(sizeof bodies / sizeof bodies[0]);
-    const char *m = bodies[k % nb][0], *path = bodies[k % nb][1], *body = bodies[k % nb][2];
-    int w;
-    if (k % (nb + 1) == nb) { /* a chunked body */
-        const char *js = "{\"name\":\"fz-c\",\"args\":[\"2\",\"3\",\"1\"],\"overwrite\":true}";
-        w = snprintf(out, cap,
-                     "POST /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: "
-                     "application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n",
-                     g_admin, (unsigned)strlen(js), js);
-    } else if (body) {
-        w = snprintf(out, cap,
-                     "%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\n"
-                     "Content-Length: %u\r\n\r\n%s",
-                     m, path, g_admin, m[0] == 'P' && m[1] == 'U' ? "application/octet-stream" : "application/json",
-                     (unsigned)strlen(body), body);
-    } else {
-        w = snprintf(out, cap, "%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nOrigin: http://x\r\n\r\n", m,
-                     path, g_admin);
+/* valid frames of every kind, after a handshake, as the seeds of the mutations */
+static void fuzz_seed(int k, nmzp_buf *out) {
+    req r;
+    nmzp_mw *w;
+    uint32_t id = 1 + (uint32_t)(k % 5);
+    switch (k % 14) {
+    case 0:
+        w = begin(&r, "models.create");
+        nmzp_mw_kstr(w, "name", "fz-a");
+        nmzp_mw_key(w, "args");
+        nmzp_mw_arr(w);
+        nmzp_mw_str(w, "2");
+        nmzp_mw_str(w, "4");
+        nmzp_mw_str(w, "1");
+        nmzp_mw_end_arr(w);
+        nmzp_mw_kbool(w, "overwrite", 1);
+        break;
+    case 1:
+        w = begin(&r, "models.create");
+        nmzp_mw_kstr(w, "name", "fz-b");
+        nmzp_mw_kstr(w, "input", "2");
+        nmzp_mw_key(w, "layers");
+        nmzp_mw_arr(w);
+        nmzp_mw_str(w, "4:tanh");
+        nmzp_mw_str(w, "1:sigmoid");
+        nmzp_mw_end_arr(w);
+        nmzp_mw_key(w, "options");
+        nmzp_mw_map(w);
+        nmzp_mw_kfloat(w, "lr", 0.5);
+        nmzp_mw_kint(w, "batch", 4);
+        nmzp_mw_end_map(w);
+        nmzp_mw_kstr(w, "save", "client");
+        nmzp_mw_kbool(w, "overwrite", 1);
+        break;
+    case 2:
+        w = begin(&r, "jobs.train");
+        nmzp_mw_kstr(w, "model", "it-xor");
+        nmzp_mw_kstr(w, "dataset", "it-xor");
+        nmzp_mw_kstr(w, "save", "client");
+        nmzp_mw_key(w, "options");
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "epochs", 3);
+        nmzp_mw_end_map(w);
+        break;
+    case 3:
+        w = begin(&r, "models.predict");
+        nmzp_mw_kstr(w, "name", "it-xor");
+        nmzp_mw_key(w, "inputs");
+        nmzp_mw_arr(w);
+        nmzp_mw_arr(w);
+        nmzp_mw_int(w, 1);
+        nmzp_mw_int(w, 0);
+        nmzp_mw_end_arr(w);
+        nmzp_mw_end_arr(w);
+        break;
+    case 4:
+        w = begin(&r, "models.test");
+        nmzp_mw_kstr(w, "name", "it-xor");
+        nmzp_mw_kstr(w, "dataset", "it-xor");
+        break;
+    case 5:
+        w = begin(&r, "models.trace");
+        nmzp_mw_kstr(w, "name", "it-xor");
+        nmzp_mw_key(w, "inputs");
+        nmzp_mw_arr(w);
+        nmzp_mw_int(w, 1);
+        nmzp_mw_int(w, 0);
+        nmzp_mw_end_arr(w);
+        nmzp_mw_key(w, "target");
+        nmzp_mw_arr(w);
+        nmzp_mw_int(w, 1);
+        nmzp_mw_end_arr(w);
+        break;
+    case 6:
+        w = begin(&r, "datasets.register");
+        nmzp_mw_kstr(w, "name", "fz-p");
+        nmzp_mw_kstr(w, "path", "../../etc/passwd");
+        nmzp_mw_kstr(w, "format", "text");
+        break;
+    case 7:
+        w = begin(&r, "jobs.subscribe");
+        nmzp_mw_kstr(w, "id", "j1");
+        nmzp_mw_kint(w, "after", 1);
+        break;
+    case 8:
+        w = begin(&r, "models.download");
+        nmzp_mw_kstr(w, "name", "it-xor");
+        break;
+    case 9:
+        w = begin(&r, "jobs.list");
+        nmzp_mw_kstr(w, "state", "running");
+        break;
+    case 10: { /* an upload: REQUEST MORE, DATA, END */
+        unsigned char d[32];
+        nmzp_buf e;
+        nmzp_mw ew;
+        w = begin(&r, "datasets.upload");
+        nmzp_mw_kstr(w, "name", "fz-d");
+        nmzp_mw_kstr(w, "format", "csv");
+        nmzp_mw_kbool(w, "overwrite", 1);
+        nmzp_mw_kint(w, "size", (long long)strlen(k_xor));
+        nmzp_mw_end_map(w);
+        nmzp_frame_put(out, NMZP_REQUEST, NMZP_MORE, id, r.b.data, r.b.len);
+        nmzp_buf_free(&r.b);
+        nmzp_frame_put(out, NMZP_DATA, NMZP_MORE, id, k_xor, strlen(k_xor));
+        nmzp_sha256_of(k_xor, strlen(k_xor), d);
+        nmzp_buf_init(&e);
+        nmzp_mw_init(&ew, &e);
+        nmzp_mw_map(&ew);
+        nmzp_mw_kint(&ew, "size", (long long)strlen(k_xor));
+        nmzp_mw_kbin(&ew, "sha256", d, 32);
+        nmzp_mw_end_map(&ew);
+        nmzp_frame_put(out, NMZP_END, 0, id, e.data, e.len);
+        nmzp_buf_free(&e);
+        return;
     }
-    return w > 0 && (size_t)w < cap ? (size_t)w : 0;
+    case 11:
+        nmzp_frame_put(out, NMZP_PING, 0, id, "fuzz", 4);
+        nmzp_frame_put(out, NMZP_ABORT, 0, id, "", 0);
+        return;
+    case 12:
+        w = begin(&r, "models.generate");
+        nmzp_mw_kstr(w, "name", "fz-t");
+        nmzp_mw_kint(w, "count", 2);
+        nmzp_mw_kint(w, "seed", 3);
+        break;
+    default:
+        w = begin(&r, "datasets.delete");
+        nmzp_mw_kstr(w, "name", "fz-d");
+        break;
+    }
+    nmzp_mw_end_map(w);
+    nmzp_frame_put(out, NMZP_REQUEST, 0, id, r.b.data, r.b.len);
+    nmzp_buf_free(&r.b);
 }
 
 static void t_fuzz(void) {
-    static const char k_ins[] = "\r\n:{}[]\",\\0x;%-9e.";
-    char buf[1400];
+    static const unsigned char k_ins[] = {0x00, 0x01, 0x10, 0x13, 0x14, 0x7f, 0x80, 0x90, 0xa0, 0xc0, 0xc1, 0xc4,
+                                          0xcb, 0xcf, 0xd9, 0xdd, 0xdf, 0xe0, 0xff};
     const char *env = getenv("NMZS_FUZZ");
     int iters = env && atoi(env) > 0 ? atoi(env) : 300, i;
     for (i = 0; i < iters; i++) {
-        size_t n = fuzz_seed((int)(rnd() % 1000), buf, sizeof buf - 64);
-        int m, muts = (int)(rnd() % 6);
-        for (m = 0; m < muts && n; m++) {
-            unsigned op = rnd() % 4;
-            size_t at = rnd() % n;
-            if (op == 0) buf[at] = (char)rnd(); /* flip a byte */
-            else if (op == 1) memmove(buf + at, buf + at + 1, n - at - 1), n--; /* delete */
-            else if (op == 2 && n + 1 < sizeof buf) { /* insert */
-                memmove(buf + at + 1, buf + at, n - at);
-                buf[at] = k_ins[rnd() % (sizeof k_ins - 1)];
-                n++;
+        nmzp_buf b;
+        nmzp_client c;
+        nmzp_socket s;
+        int m, muts = (int)(rnd() % 6), before_hello = rnd() % 8 == 0;
+        nmzp_buf_init(&b);
+        if (before_hello) { /* a HELLO, mutated */
+            unsigned char pre[NMZP_PREFIX];
+            nmzp_mw w;
+            nmzp_buf p;
+            nmzp_buf_init(&p);
+            nmzp_prefix_put(pre, 2, 0);
+            nmzp_buf_add(&p, pre, sizeof pre);
+            nmzp_mw_init(&w, &p);
+            nmzp_mw_map(&w);
+            nmzp_mw_kstr(&w, "client", "fuzz");
+            nmzp_mw_kstr(&w, "auth", "hmac-sha256");
+            nmzp_mw_kbin(&w, "key_id", "12345678", 8);
+            nmzp_mw_kbin(&w, "nonce", "0123456789abcdef0123456789abcdef", 32);
+            nmzp_mw_kbin(&w, "proof", "0123456789abcdef0123456789abcdef", 32);
+            nmzp_mw_end_map(&w);
+            nmzp_frame_put(&b, NMZP_HELLO, 0, 0, p.data, p.len);
+            nmzp_buf_free(&p);
+        } else {
+            fuzz_seed((int)(rnd() % 1000), &b);
+            if (rnd() % 2) fuzz_seed((int)(rnd() % 1000), &b); /* two in a row */
+        }
+        for (m = 0; m < muts && b.len; m++) {
+            unsigned op = rnd() % 5;
+            size_t at = rnd() % b.len;
+            if (op == 0) b.data[at] = (char)rnd(); /* any byte */
+            else if (op == 1) memmove(b.data + at, b.data + at + 1, b.len - at - 1), b.len--; /* delete */
+            else if (op == 2) { /* insert a type byte */
+                char ins = (char)k_ins[rnd() % sizeof k_ins];
+                nmzp_buf_add(&b, "", 1);
+                memmove(b.data + at + 1, b.data + at, b.len - at - 1);
+                b.data[at] = ins;
+            } else if (op == 3) {
+                b.data[at] ^= (char)(1u << (rnd() % 8)); /* flip a bit */
             } else {
-                n = at; /* truncate */
+                b.len = at; /* truncate */
             }
         }
-        /* read the answer (or give up quickly), or hang up at once */
-        raw_quick(buf, n, rnd() % 3 ? 400 : 0);
+        s = open_raw(!before_hello, &c);
+        if (s != NMZP_NO_SOCKET) {
+            nmzp_send_all(s, b.data, b.len);
+            if (rnd() % 3) first_error(s, 300); /* read a moment, or hang up at once */
+            if (before_hello) nmzp_close(s);
+            else nmzp_client_close(&c);
+        }
+        nmzp_buf_free(&b);
     }
-    CHECK(server_alive(), "the server survived %d mutated requests", iters);
-    printf("fuzz: %d mutated requests, the server still answers\n", iters);
+    CHECK(server_alive(), "the server survived %d mutated frames", iters);
+    printf("fuzz: %d mutated frames, the server still answers\n", iters);
 }
 
-static void make_xor(const char *name) {
-    char body[200];
-    snprintf(body, sizeof body, "{\"name\": \"%s\", \"args\": [\"2\", \"4\", \"1\"], \"overwrite\": true}", name);
-    CHECK(status_of(g_admin, "POST", "/v1/models", body) / 100 == 2, "create %s", name);
+static void make_xor(const char *name, const char *save) {
+    req r;
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "4");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    if (save) nmzp_mw_kstr(&r.w, "save", save);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "create %s", name);
 }
 
 static int count_state(const char *state) {
-    char path[64];
-    nmzp_json *j;
-    int n;
-    snprintf(path, sizeof path, "/v1/jobs?state=%s", state);
-    j = get_json(path);
-    n = j && nmzp_json_get(j, "items") ? (int)nmzp_json_get(j, "items")->n : -1;
-    nmzp_json_free(j);
+    req r;
+    nmzp_val *v = NULL;
+    int n = -1;
+    begin(&r, "jobs.list");
+    nmzp_mw_kstr(&r.w, "state", state);
+    if (call(g_admin, &r, &v, NULL) == 0 && nmzp_get(v, "items")) n = (int)nmzp_get(v, "items")->n;
+    nmzp_val_free(v);
     return n;
 }
 
+static const char *job_state(const char *id, char *out, size_t n) {
+    nmzp_val *v = get("jobs.status", "id", id);
+    snprintf(out, n, "%s", nmzp_get_str(v, "state") ? nmzp_get_str(v, "state") : "?");
+    nmzp_val_free(v);
+    return out;
+}
+
+static void submit(const char *model, const char *dataset, long long epochs, int batch1, const char *device, char *id,
+                   size_t n) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", dataset);
+    if (device) nmzp_mw_kstr(&r.w, "device", device);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    if (epochs) nmzp_mw_kint(&r.w, "epochs", epochs);
+    if (batch1) {
+        nmzp_mw_kint(&r.w, "batch", 1);
+        nmzp_mw_kint(&r.w, "target_loss", 0);
+    }
+    if (device) nmzp_mw_kint(&r.w, "patience", 0);
+    nmzp_mw_end_map(&r.w);
+    id[0] = '\0';
+    CHECK(call(g_admin, &r, &v, &e) == 0, "submit a job for %s: %s", model, e.message);
+    if (nmzp_get_str(v, "id")) snprintf(id, n, "%.23s", nmzp_get_str(v, "id"));
+    nmzp_val_free(v);
+}
+
 static void t_concurrent_jobs(void) {
-    char ids[4][24], path[64], *mid;
+    char ids[4][24], st[24], *mid;
     int i, max_running = 0, done = 0, k;
     size_t w = 0;
-    nmzp_response r;
     /* jobs long enough to be seen running (XOR's 4 rows finish between two polls):
      * 400 rows at batch 1, 300 epochs — a fraction of a second each, seconds under ASan */
     mid = malloc(4000);
     for (i = 0; i < 400; i++) w += (size_t)snprintf(mid + w, 4000 - w, "%d,%d,%d\n", i & 1, (i >> 1) & 1, (i ^ (i >> 1)) & 1);
-    CHECK(req(g_admin, "PUT", "/v1/datasets/it-mid?format=csv&overwrite=1", "text/csv", mid, w, &r) / 100 == 2, "upload it-mid");
-    nmzp_response_free(&r);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-mid", "csv", mid, w, NULL), "ok"), "upload it-mid");
     free(mid);
     for (i = 0; i < 4; i++) {
-        char name[32], body[300];
-        nmzp_json *j;
+        char name[32];
         snprintf(name, sizeof name, "it-par%d", i);
-        make_xor(name);
-        snprintf(body, sizeof body,
-                 "{\"model\": \"%s\", \"dataset\": \"it-mid\", \"options\": {\"epochs\": 300, \"batch\": 1, \"target_loss\": 0}}",
-                 name);
-        ids[i][0] = '\0';
-        CHECK(req(g_admin, "POST", "/v1/jobs", NULL, body, 0, &r) == 202, "submit a job for %s: %d", name, r.status);
-        j = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
-        if (nmzp_json_get_str(j, "id")) snprintf(ids[i], sizeof ids[i], "%.23s", nmzp_json_get_str(j, "id"));
-        nmzp_json_free(j);
-        nmzp_response_free(&r);
+        make_xor(name, NULL);
+        submit(name, "it-mid", 300, 1, NULL, ids[i], sizeof ids[i]);
     }
     for (k = 0; k < 600 && done < 4; k++) { /* 60 s */
         int running = count_state("running");
         if (running > max_running) max_running = running;
         done = 0;
-        for (i = 0; i < 4; i++) {
-            nmzp_json *j;
-            snprintf(path, sizeof path, "/v1/jobs/%.23s", ids[i]);
-            j = get_json(path);
-            done += nmzp_json_get_str(j, "state") && !strcmp(nmzp_json_get_str(j, "state"), "succeeded");
-            nmzp_json_free(j);
-        }
+        for (i = 0; i < 4; i++) done += !strcmp(job_state(ids[i], st, sizeof st), "succeeded");
         nmzp_sleep_ms(100);
     }
     CHECK(done == 4, "%d of 4 jobs succeeded", done);
     CHECK(max_running >= 1 && max_running <= 2, "%d jobs ran at once (max_concurrent = 2)", max_running);
 }
 
-static void submit_big(const char *model, char *id, size_t n) {
-    nmzp_response r;
-    char body[300];
-    nmzp_json *j;
-    snprintf(body, sizeof body,
-             "{\"model\": \"%s\", \"dataset\": \"it-big\", \"options\": {\"epochs\": 10000, \"batch\": 1, \"target_loss\": 0}}",
-             model);
-    id[0] = '\0';
-    CHECK(req(g_admin, "POST", "/v1/jobs", NULL, body, 0, &r) == 202, "submit a long job: %d", r.status);
-    j = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
-    if (nmzp_json_get_str(j, "id")) snprintf(id, n, "%s", nmzp_json_get_str(j, "id"));
-    nmzp_json_free(j);
-    nmzp_response_free(&r);
-}
-
 static void t_cancel_queued(void) {
-    char a[24], b[24], c[24], path[64], *big;
+    char a[24], b[24], c[24], st[24], *big;
     size_t w = 0;
     int i;
-    nmzp_json *j;
-    nmzp_response r;
     big = malloc(20000); /* 2000 rows: a job of 10000 epochs at batch 1 runs for minutes */
     for (i = 0; i < 2000; i++) w += (size_t)snprintf(big + w, 20000 - w, "%d,%d,%d\n", i & 1, (i >> 1) & 1, (i ^ (i >> 1)) & 1);
-    CHECK(req(g_admin, "PUT", "/v1/datasets/it-big?format=csv&overwrite=1", "text/csv", big, w, &r) / 100 == 2, "upload it-big");
-    nmzp_response_free(&r);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-big", "csv", big, w, NULL), "ok"), "upload it-big");
     free(big);
-    make_xor("it-long1");
-    make_xor("it-long2");
-    make_xor("it-long3");
-    submit_big("it-long1", a, sizeof a);
-    submit_big("it-long2", b, sizeof b);
-    submit_big("it-long3", c, sizeof c); /* the third waits: two workers */
+    make_xor("it-long1", NULL);
+    make_xor("it-long2", NULL);
+    make_xor("it-long3", NULL);
+    submit("it-long1", "it-big", 10000, 1, NULL, a, sizeof a);
+    submit("it-long2", "it-big", 10000, 1, NULL, b, sizeof b);
+    submit("it-long3", "it-big", 10000, 1, NULL, c, sizeof c); /* the third waits: two workers */
     nmzp_sleep_ms(300);
-    snprintf(path, sizeof path, "/v1/jobs/%s/cancel", c);
-    CHECK(status_of(g_admin, "POST", path, "") == 202, "cancel the queued job");
-    snprintf(path, sizeof path, "/v1/jobs/%s", c);
-    j = get_json(path);
-    CHECK(j && !strcmp(nmzp_json_get_str(j, "state"), "cancelled"), "a queued job is cancelled at once");
-    nmzp_json_free(j);
-    snprintf(path, sizeof path, "/v1/jobs/%s/cancel", a);
-    status_of(g_admin, "POST", path, "");
-    snprintf(path, sizeof path, "/v1/jobs/%s/cancel", b);
-    status_of(g_admin, "POST", path, "");
-    snprintf(path, sizeof path, "/v1/jobs/%s/cancel", c);
-    CHECK(status_of(g_reader, "POST", path, "") == 403, "a read-only token cannot cancel");
+    {
+        req r;
+        begin(&r, "jobs.cancel");
+        nmzp_mw_kstr(&r.w, "id", c);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel the queued job");
+    }
+    CHECK(!strcmp(job_state(c, st, sizeof st), "cancelled"), "a queued job is cancelled at once (%s)", st);
+    {
+        req r;
+        begin(&r, "jobs.cancel");
+        nmzp_mw_kstr(&r.w, "id", a);
+        result(g_admin, &r);
+        begin(&r, "jobs.cancel");
+        nmzp_mw_kstr(&r.w, "id", b);
+        result(g_admin, &r);
+        begin(&r, "jobs.cancel");
+        nmzp_mw_kstr(&r.w, "id", c);
+        CHECK(!strcmp(result(g_reader, &r), "forbidden"), "a read-only token cannot cancel");
+    }
 }
 
 static int model_storage(const char *name, char *storage, size_t n) {
-    char path[96];
-    nmzp_json *j;
-    snprintf(path, sizeof path, "/v1/models/%s", name);
-    j = get_json(path);
-    if (!j) return -1;
-    snprintf(storage, n, "%s", nmzp_json_get_str(j, "storage") ? nmzp_json_get_str(j, "storage") : "?");
-    nmzp_json_free(j);
+    nmzp_val *v = get("models.describe", "name", name);
+    if (!v) return -1;
+    snprintf(storage, n, "%s", nmzp_get_str(v, "storage") ? nmzp_get_str(v, "storage") : "?");
+    nmzp_val_free(v);
     return 0;
+}
+
+/* make it-xor's metadata look like a 0.1 store's (the description as JSON text, no desc_mp) */
+static void make_old_meta(void) {
+    char path[1200], models[1100];
+    size_t n;
+    char *text;
+    nmzp_json *j;
+    path_in(models, sizeof models, "models");
+    plat_join(path, sizeof path, models, "it-xor.meta.json");
+    text = plat_read_file(path, 1 << 20, &n);
+    j = text ? nmzp_json_parse(text, n, 16, NULL, 0) : NULL;
+    if (j) {
+        nmzp_buf b;
+        nmzp_jw w;
+        double d = 0;
+        nmzp_buf_init(&b);
+        nmzp_jw_init(&w, &b);
+        nmzp_jw_obj(&w);
+        nmzp_jw_kstr(&w, "owner", nmzp_json_get_str(j, "owner"));
+        nmzp_json_get_num(j, "created", &d);
+        nmzp_jw_kint(&w, "created", (long long)d);
+        nmzp_json_get_num(j, "updated", &d);
+        nmzp_jw_kint(&w, "updated", (long long)d);
+        nmzp_json_get_num(j, "version", &d);
+        nmzp_jw_kint(&w, "version", (long long)d);
+        nmzp_jw_kstr(&w, "desc", "\"params\":17,\"sequence\":false");
+        nmzp_jw_kstr(&w, "desc_short", "\"params\":17");
+        nmzp_jw_end_obj(&w);
+        plat_write_file(path, b.data, b.len);
+        nmzp_buf_free(&b);
+    }
+    CHECK(j != NULL, "it-xor's metadata to rewrite");
+    nmzp_json_free(j);
+    free(text);
 }
 
 static void t_restart(void) {
     char st[16];
-    double v1 = 0, v2 = 0;
-    nmzp_json *j;
-    CHECK(status_of(g_admin, "POST", "/v1/models", "{\"name\": \"it-client\", \"args\": [\"2\", \"3\", \"1\"], \"save\": \"client\"}") == 201,
-          "a client model");
-    j = get_json("/v1/models/it-xor");
-    nmzp_json_get_num(j, "version", &v1);
-    nmzp_json_free(j);
+    long long v1 = 0, v2 = 0;
+    nmzp_val *v;
+    make_xor("it-client", "client");
+    v = get("models.describe", "name", "it-xor");
+    nmzp_get_int(v, "version", &v1);
+    nmzp_val_free(v);
     proc_stop(&g_proc);
+    make_old_meta();
     CHECK(start_server("storage.max_model_mb", "1") == 0, "the server starts again (with max_model_mb = 1)");
     CHECK(model_storage("it-xor", st, sizeof st) == 0 && !strcmp(st, "server"), "a server model survives a restart");
-    j = get_json("/v1/models/it-xor");
-    nmzp_json_get_num(j, "version", &v2);
-    nmzp_json_free(j);
-    CHECK(v1 >= 1 && v1 == v2, "with its version (%g, then %g)", v1, v2);
+    v = get("models.describe", "name", "it-xor");
+    nmzp_get_int(v, "version", &v2);
+    {
+        long long params = 0;
+        CHECK(nmzp_get_int(v, "params", &params) && params == 17 && nmzp_get(v, "layers") && nmzp_get(v, "config"),
+              "a 0.1 store's model is described afresh (params %lld)", params);
+    }
+    nmzp_val_free(v);
+    CHECK(v1 >= 1 && v1 == v2, "with its version (%lld, then %lld)", v1, v2);
     CHECK(model_storage("it-client", st, sizeof st) != 0, "a client model does not survive a restart");
-    CHECK(status_of(g_admin, "GET", "/v1/datasets/it-xor", NULL) == 200, "datasets survive a restart");
-    CHECK(status_of(g_reader, "GET", "/v1/models", NULL) == 200, "the tokens still work");
+    v = get("datasets.describe", "name", "it-xor");
+    CHECK(v != NULL, "datasets survive a restart");
+    nmzp_val_free(v);
+    {
+        req r;
+        begin(&r, "models.list");
+        CHECK(!strcmp(result(g_reader, &r), "ok"), "the tokens still work");
+    }
     { /* 361 k parameters = 1.4 MiB of weights: refused once built, before it is stored */
-        nmzp_response r;
-        int code = req(g_admin, "POST", "/v1/models", NULL, "{\"name\":\"it-big\",\"args\":[\"600\",\"600\",\"1\"]}", 0, &r);
-        CHECK(code == 413 && r.body.data && strstr(r.body.data, "max_model_mb"), "a model over max_model_mb: %d", code);
-        nmzp_response_free(&r);
-        CHECK(status_of(g_admin, "GET", "/v1/models/it-big", NULL) == 404, "and it is not stored");
+        req r;
+        nmzp_error e;
+        nmzp_val *x = NULL;
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-big");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "600");
+        nmzp_mw_str(&r.w, "600");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_admin, &r, &x, &e) == 1 && !strcmp(e.name, "payload_too_large") && strstr(e.message, "max_model_mb"),
+              "a model over max_model_mb: %s", e.name);
+        nmzp_val_free(x);
+        begin(&r, "models.describe");
+        nmzp_mw_kstr(&r.w, "name", "it-big");
+        CHECK(!strcmp(result(g_admin, &r), "not_found"), "and it is not stored");
     }
 }
 
 static void t_log(void) {
     size_t n;
     char *text = plat_read_file(g_log, (size_t)64 << 20, &n);
-    CHECK(text && strstr(text, "event=request") && strstr(text, "status=200"), "request lines in the log");
+    CHECK(text && strstr(text, "event=request") && strstr(text, "result=ok"), "request lines in the log");
+    CHECK(text && strstr(text, "event=connection") && strstr(text, "permissions="), "connection lines in the log");
     CHECK(text && strstr(text, "event=job") && strstr(text, "state=succeeded"), "job lines in the log");
     CHECK(text && !strstr(text, g_admin) && !strstr(text, g_reader), "no token in the log");
     free(text);
 }
 
 static int t_gpu(void) {
-    nmzp_json *caps = get_json("/v1/capabilities"), *j;
-    const nmzp_json *b;
+    nmzp_val *caps = get("server.capabilities", NULL, NULL), *j;
+    const nmzp_val *b;
     size_t i;
     int cuda = 0, k;
-    char ida[24], idb[24], path[64], names[4096];
-    nmzp_response r;
-    b = nmzp_json_get(caps, "backends");
+    char ida[24], idb[24], st[24], names[4096];
+    b = nmzp_get(caps, "backends");
     for (i = 0; b && i < b->n; i++) {
         int av = 0;
-        if (nmzp_json_get_str(b->items[i], "name") && !strcmp(nmzp_json_get_str(b->items[i], "name"), "cuda") &&
-            nmzp_json_get_bool(b->items[i], "available", &av) && av)
+        if (nmzp_get_str(b->items[i], "name") && !strcmp(nmzp_get_str(b->items[i], "name"), "cuda") &&
+            nmzp_get_bool(b->items[i], "available", &av) && av)
             cuda = 1;
     }
-    nmzp_json_free(caps);
+    nmzp_val_free(caps);
     if (!cuda) {
         printf("no usable GPU on this server: the GPU checks are skipped\n");
         return 77;
@@ -494,65 +860,56 @@ static int t_gpu(void) {
         int rep;
         for (rep = 0; rep < 8; rep++)
             for (k = 0; nm[k]; k++) w += (size_t)snprintf(names + w, sizeof names - w, "%s\n", nm[k]);
-        CHECK(req(g_admin, "PUT", "/v1/datasets/it-names?format=text&overwrite=1", "text/plain", names, w, &r) / 100 == 2,
-              "upload names");
-        nmzp_response_free(&r);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-names", "text", names, w, NULL), "ok"), "upload names");
     }
-    CHECK(status_of(g_admin, "POST", "/v1/models",
-                    "{\"name\": \"it-gpu\", \"preset\": \"names-gpt\", \"dataset\": \"it-names\", \"overwrite\": true}") / 100 == 2,
-          "a Transformer for the GPU");
-    CHECK(status_of(g_admin, "POST", "/v1/models",
-                    "{\"name\": \"it-cpu\", \"preset\": \"names-lstm\", \"dataset\": \"it-names\", \"overwrite\": true}") / 100 == 2,
-          "an LSTM for the CPU");
     {
-        nmzp_json *jj;
-        CHECK(req(g_admin, "POST", "/v1/jobs", NULL,
-                  "{\"model\": \"it-gpu\", \"dataset\": \"it-names\", \"device\": \"cuda\", \"options\": {\"epochs\": 3, \"patience\": 0}}", 0, &r) == 202,
-              "a GPU job");
-        jj = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
-        snprintf(ida, sizeof ida, "%s", nmzp_json_get_str(jj, "id") ? nmzp_json_get_str(jj, "id") : "");
-        nmzp_json_free(jj);
-        nmzp_response_free(&r);
-        CHECK(req(g_admin, "POST", "/v1/jobs", NULL,
-                  "{\"model\": \"it-cpu\", \"dataset\": \"it-names\", \"device\": \"cpu\", \"options\": {\"epochs\": 3, \"patience\": 0}}", 0, &r) == 202,
-              "a CPU job beside it");
-        jj = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
-        snprintf(idb, sizeof idb, "%s", nmzp_json_get_str(jj, "id") ? nmzp_json_get_str(jj, "id") : "");
-        nmzp_json_free(jj);
-        nmzp_response_free(&r);
+        req r;
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-gpu");
+        nmzp_mw_kstr(&r.w, "preset", "names-gpt");
+        nmzp_mw_kstr(&r.w, "dataset", "it-names");
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "a Transformer for the GPU");
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-cpu");
+        nmzp_mw_kstr(&r.w, "preset", "names-lstm");
+        nmzp_mw_kstr(&r.w, "dataset", "it-names");
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "an LSTM for the CPU");
     }
+    submit("it-gpu", "it-names", 3, 0, "cuda", ida, sizeof ida);
+    submit("it-cpu", "it-names", 3, 0, "cpu", idb, sizeof idb);
     for (k = 0; k < 1200; k++) { /* 120 s */
-        int done = 0;
-        snprintf(path, sizeof path, "/v1/jobs/%s", ida);
-        j = get_json(path);
-        done += j && strcmp(nmzp_json_get_str(j, "state"), "queued") && strcmp(nmzp_json_get_str(j, "state"), "running");
-        nmzp_json_free(j);
-        snprintf(path, sizeof path, "/v1/jobs/%s", idb);
-        j = get_json(path);
-        done += j && strcmp(nmzp_json_get_str(j, "state"), "queued") && strcmp(nmzp_json_get_str(j, "state"), "running");
-        nmzp_json_free(j);
-        if (done == 2) break;
+        char sa[24], sb[24];
+        job_state(ida, sa, sizeof sa);
+        job_state(idb, sb, sizeof sb);
+        if (strcmp(sa, "queued") && strcmp(sa, "running") && strcmp(sb, "queued") && strcmp(sb, "running")) break;
         nmzp_sleep_ms(100);
     }
-    snprintf(path, sizeof path, "/v1/jobs/%s", ida);
-    j = get_json(path);
+    j = get("jobs.status", "id", ida);
     {
         double peak = 0;
-        CHECK(j && !strcmp(nmzp_json_get_str(j, "state"), "succeeded"), "the GPU job succeeded: %s",
-              j && nmzp_json_get(j, "error") && nmzp_json_get_str(nmzp_json_get(j, "error"), "message")
-                  ? nmzp_json_get_str(nmzp_json_get(j, "error"), "message")
-                  : "");
-        CHECK(j && nmzp_json_get_str(j, "device") && !strcmp(nmzp_json_get_str(j, "device"), "cuda"), "it ran on cuda");
-        CHECK(j && nmzp_json_get_num(j, "gpu_memory_peak_mb", &peak) && peak > 0, "it reports its GPU memory");
+        CHECK(j && !strcmp(nmzp_get_str(j, "state"), "succeeded"), "the GPU job succeeded: %s",
+              j && nmzp_get_str(nmzp_get(j, "error"), "message") ? nmzp_get_str(nmzp_get(j, "error"), "message") : "");
+        CHECK(j && nmzp_get_str(j, "device") && !strcmp(nmzp_get_str(j, "device"), "cuda"), "it ran on cuda");
+        CHECK(j && nmzp_get_num(j, "gpu_memory_peak_mb", &peak) && peak > 0, "it reports its GPU memory");
     }
-    nmzp_json_free(j);
-    snprintf(path, sizeof path, "/v1/jobs/%s", idb);
-    j = get_json(path);
-    CHECK(j && !strcmp(nmzp_json_get_str(j, "state"), "succeeded") && !strcmp(nmzp_json_get_str(j, "device"), "cpu"),
-          "the CPU job beside it succeeded");
-    nmzp_json_free(j);
-    CHECK(status_of(g_admin, "POST", "/v1/models/it-gpu/generate", "{\"count\": 3, \"device\": \"cuda\"}") == 200,
-          "generate on the GPU");
+    nmzp_val_free(j);
+    CHECK(!strcmp(job_state(idb, st, sizeof st), "succeeded"), "the CPU job beside it succeeded (%s)", st);
+    j = get("jobs.status", "id", idb);
+    CHECK(j && nmzp_get_str(j, "device") && !strcmp(nmzp_get_str(j, "device"), "cpu"), "it ran on the CPU");
+    nmzp_val_free(j);
+    {
+        req r;
+        nmzp_val *v = NULL;
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-gpu");
+        nmzp_mw_kint(&r.w, "count", 3);
+        nmzp_mw_kstr(&r.w, "device", "cuda");
+        CHECK(call(g_admin, &r, &v, NULL) == 0 && nmzp_get_str(v, "device") && !strcmp(nmzp_get_str(v, "device"), "cuda"),
+              "generate on the GPU");
+        nmzp_val_free(v);
+    }
     return 0;
 }
 
@@ -561,7 +918,6 @@ static int t_gpu(void) {
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     char tokens[1100];
-    nmzp_response r;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server") && i + 1 < argc) snprintf(g_server, sizeof g_server, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--conformance") && i + 1 < argc) snprintf(g_conf, sizeof g_conf, "%s", argv[++i]);
@@ -578,13 +934,11 @@ int main(int argc, char **argv) {
     path_in(g_log, sizeof g_log, "server.log");
     path_in(tokens, sizeof tokens, "tokens.conf");
     {
-        char text[600], h1[65], h2[65];
+        char text[600], h1[65];
         char models[1100], sets[1100];
         nmzp_sha256_hex(g_admin, strlen(g_admin), h1);
-        nmzp_sha256_hex(g_reader, strlen(g_reader), h2);
         snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n", h1, g_reader);
         plat_write_file(tokens, text, strlen(text));
-        (void)h2;
         /* a fresh start: no models or datasets from an earlier run */
         path_in(models, sizeof models, "models");
         path_in(sets, sizeof sets, "datasets");
@@ -614,15 +968,15 @@ int main(int argc, char **argv) {
     }
     if (g_conf[0]) {
         proc cp;
-        char url[64], out[1100];
+        char host[64], out[1100];
         const char *cargv[10];
         int code = -1;
-        snprintf(url, sizeof url, "http://127.0.0.1:%d", g_port);
+        snprintf(host, sizeof host, "127.0.0.1:%d", g_port);
         path_in(out, sizeof out, "conformance.log");
         plat_remove(out);
         cargv[0] = g_conf;
-        cargv[1] = "--url";
-        cargv[2] = url;
+        cargv[1] = "--host";
+        cargv[2] = host;
         cargv[3] = "--token";
         cargv[4] = g_admin;
         cargv[5] = "--read-token";
@@ -637,12 +991,18 @@ int main(int argc, char **argv) {
             free(t);
         }
     }
-    CHECK(req(g_admin, "PUT", "/v1/datasets/it-xor?format=csv&overwrite=1", "text/csv", k_xor, 0, &r) / 100 == 2, "upload xor");
-    nmzp_response_free(&r);
-    make_xor("it-xor");
-    CHECK(status_of(g_admin, "POST", "/v1/jobs", "{\"model\": \"it-xor\", \"dataset\": \"it-xor\"}") == 202, "train it-xor");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-xor", "csv", k_xor, strlen(k_xor), NULL), "ok"), "upload xor");
+    make_xor("it-xor", NULL);
+    {
+        char id[24], st[24];
+        int k;
+        submit("it-xor", "it-xor", 0, 0, NULL, id, sizeof id);
+        for (k = 0; k < 300 && strcmp(job_state(id, st, sizeof st), "succeeded"); k++) nmzp_sleep_ms(100);
+        CHECK(!strcmp(st, "succeeded"), "train it-xor: %s", st);
+    }
     t_malformed();
     t_concurrent_clients();
+    t_inflight();
     t_concurrent_jobs();
     t_cancel_queued();
     t_restart();

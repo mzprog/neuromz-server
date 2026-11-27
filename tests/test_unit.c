@@ -45,31 +45,41 @@ static void test_config(void) {
     /* precedence: default < file < environment < flag */
     snprintf(path, sizeof path, "test_unit.conf");
     f = plat_fopen(path, "wb");
-    fputs("[network]\nport = 9100\nmax_clients = 7\n[jobs]\nqueue_size = 3\n", f);
+    fputs("[network]\nport = 9100\nmax_connections = 7\n[jobs]\nqueue_size = 3\n", f);
     fclose(f);
-    plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CLIENTS", "8");
+    plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CONNECTIONS", "8");
     plat_setenv("NEUROMZ_SERVER_JOBS_QUEUE_SIZE", "5");
     flags[0].key = "jobs.queue_size";
     flags[0].value = "6";
     flags[0].flag = "--set";
     CHECK(config_load(&c, path, flags, 1, err, sizeof err) == 0);
-    CHECK(c.port == 9100 && c.max_clients == 8 && c.queue_size == 6 && c.max_epochs == 10000);
+    CHECK(c.port == 9100 && c.max_connections == 8 && c.queue_size == 6 && c.max_epochs == 10000);
     {
         FILE *o = plat_fopen("test_unit.out", "wb");
         config_print(&c, o);
         fclose(o);
         text = plat_read_file("test_unit.out", 1 << 20, &n);
-        CHECK(text && strstr(text, "test_unit.conf:2") && strstr(text, "env NEUROMZ_SERVER_NETWORK_MAX_CLIENTS") &&
+        CHECK(text && strstr(text, "test_unit.conf:2") && strstr(text, "env NEUROMZ_SERVER_NETWORK_MAX_CONNECTIONS") &&
               strstr(text, "flag --set") && strstr(text, "# default"));
         free(text);
     }
     flags[0].key = "jobs.nope";
     CHECK(config_load(&c, path, flags, 1, err, sizeof err) != 0 && strstr(err, "unknown key"));
-    plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CLIENTS", "zero");
-    CHECK(config_load(&c, path, NULL, 0, err, sizeof err) != 0 && strstr(err, "NEUROMZ_SERVER_NETWORK_MAX_CLIENTS"));
-    plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CLIENTS", "64");
+    plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CONNECTIONS", "zero");
+    CHECK(config_load(&c, path, NULL, 0, err, sizeof err) != 0 && strstr(err, "NEUROMZ_SERVER_NETWORK_MAX_CONNECTIONS"));
+    plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CONNECTIONS", "64");
     plat_setenv("NEUROMZ_SERVER_JOBS_QUEUE_SIZE", "16");
     CHECK(config_load(&c, "no-such-file.conf", NULL, 0, err, sizeof err) != 0);
+    /* a 0.1 file: renamed keys still work, HTTP-only ones are ignored, both are reported */
+    CHECK(config_parse_text(&c, "[network]\nmax_clients = 9\ncors_origins = *\nkeep_alive_s = 5\n[limits]\nmax_json_kb = 1\n",
+                            "old.conf", err, sizeof err) == 0);
+    CHECK(c.max_connections == 9);
+    CHECK(strstr(config_warnings(), "old.conf:2: [network] max_clients is now [network] max_connections") &&
+          strstr(config_warnings(), "cors_origins is gone") && strstr(config_warnings(), "max_json_kb is gone"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 65\n", "t.conf", err, sizeof err) != 0); /* 1..64 */
+    CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 2\nmax_inflight_per_connection = 3\n[network]\nidle_timeout_s = 60\n",
+                            "t.conf", err, sizeof err) == 0 &&
+          c.max_frame_mb == 2 && c.max_inflight == 3 && c.idle_timeout_s == 60);
     /* the example file parses and gives the defaults */
     {
         FILE *o = plat_fopen("test_unit.example", "wb");
@@ -81,6 +91,23 @@ static void test_config(void) {
     plat_remove(path);
     plat_remove("test_unit.out");
     plat_remove("test_unit.example");
+}
+
+/* a client's HELLO proof for token over the nonces (PROTOCOL.md §6.1) */
+static void prove(const char *token, const unsigned char ns[32], const unsigned char nc[32], unsigned char kid[8],
+                  unsigned char proof[32]) {
+    unsigned char key[32];
+    nmzp_auth_key(token, strlen(token), key);
+    nmzp_auth_key_id(key, kid);
+    nmzp_auth_proof(key, 0, ns, nc, proof);
+}
+
+static int verify(const char *token, user *u) {
+    unsigned char ns[32], nc[32], kid[8], proof[32], key[32];
+    nmzp_random(ns, 32);
+    nmzp_random(nc, 32);
+    prove(token ? token : "", ns, nc, kid, proof);
+    return auth_verify(kid, ns, nc, proof, u, key);
 }
 
 static void test_auth(void) {
@@ -97,10 +124,22 @@ static void test_auth(void) {
         CHECK(auth_load_text(text, "tokens", err, sizeof err) == 0);
     }
     CHECK(auth_count() == 3);
-    CHECK(auth_check("alice-secret-token-1", &u) && !strcmp(u.name, "alice") && (u.perms & PERM_TRAIN) && !(u.perms & PERM_ADMIN));
-    CHECK(auth_check("bob-plain-token-123456", &u) && u.perms == PERM_READ);
-    CHECK(auth_check("root-token-0000000000", &u) && (u.perms & PERM_ADMIN) && (u.perms & PERM_READ));
-    CHECK(!auth_check("alice-secret-token-2", &u) && !auth_check("", &u) && !auth_check(NULL, &u));
+    CHECK(verify("alice-secret-token-1", &u) && !strcmp(u.name, "alice") && (u.perms & PERM_TRAIN) && !(u.perms & PERM_ADMIN));
+    CHECK(verify("bob-plain-token-123456", &u) && u.perms == PERM_READ);
+    CHECK(verify("root-token-0000000000", &u) && (u.perms & PERM_ADMIN) && (u.perms & PERM_READ));
+    CHECK(!verify("alice-secret-token-2", &u) && !verify("", &u));
+    { /* the right key id with a proof over other nonces; the key K for the server's proof */
+        unsigned char ns[32], nc[32], kid[8], proof[32], key[32], expect[32];
+        memset(ns, 1, 32);
+        memset(nc, 2, 32);
+        prove("alice-secret-token-1", ns, nc, kid, proof);
+        nc[0] = 3;
+        CHECK(!auth_verify(kid, ns, nc, proof, &u, key));
+        nc[0] = 2;
+        CHECK(auth_verify(kid, ns, nc, proof, &u, key));
+        nmzp_auth_key("alice-secret-token-1", 20, expect);
+        CHECK(!memcmp(key, expect, 32)); /* K = the tokens file's sha256 */
+    }
     CHECK(auth_load_text("alice read\n", "t", err, sizeof err) != 0 && strstr(err, "t:1"));
     CHECK(auth_load_text("alice write sometoken-1234567890\n", "t", err, sizeof err) != 0 && strstr(err, "permissions"));
     CHECK(auth_load_text("alice read short\n", "t", err, sizeof err) != 0 && strstr(err, "16 characters"));
@@ -109,7 +148,7 @@ static void test_auth(void) {
     CHECK(auth_parse_perms("", &p) != 0 && auth_parse_perms("read,,", &p) != 0);
     CHECK(auth_new_token("carol", "read", token, sizeof token, line, sizeof line) == 0 && !strncmp(token, "nmz_", 4));
     CHECK(strstr(line, "carol") && strstr(line, "sha256:") && !strstr(line, token));
-    CHECK(auth_load_text(line, "new", err, sizeof err) == 0 && auth_check(token, &u) && !strcmp(u.name, "carol"));
+    CHECK(auth_load_text(line, "new", err, sizeof err) == 0 && verify(token, &u) && !strcmp(u.name, "carol"));
     CHECK(auth_new_token("a b", "read", token, sizeof token, line, sizeof line) != 0);
     auth_free();
 }
@@ -119,7 +158,7 @@ static void test_paths(void) {
     user u;
     api_error e;
     nmzp_buf b;
-    nmzp_jw w;
+    nmzp_mw w;
     /* a store in a scratch directory, with one allowed root */
     snprintf(base, sizeof base, "test_unit_store");
     memset(&g_srv, 0, sizeof g_srv);
@@ -145,25 +184,25 @@ static void test_paths(void) {
     snprintf(u.name, sizeof u.name, "tester");
     u.perms = PERM_READ | PERM_TRAIN;
     nmzp_buf_init(&b);
-    nmzp_jw_init(&w, &b);
-    CHECK(store_register_dataset("ok", &u, "mnist/a.csv", "csv", NULL, 0, &w, &e) == 0);
-    CHECK(store_register_dataset("up", &u, "../test_unit_outside.csv", "csv", NULL, 0, &w, &e) != 0 && e.status == 403);
-    CHECK(store_register_dataset("up2", &u, "mnist/../../test_unit_outside.csv", "csv", NULL, 0, &w, &e) != 0);
-    CHECK(store_register_dataset("abs", &u, "/etc/passwd", "csv", NULL, 0, &w, &e) != 0 && e.status == 403);
-    CHECK(store_register_dataset("drive", &u, "C:/Windows/win.ini", "csv", NULL, 0, &w, &e) != 0 && e.status == 403);
-    CHECK(store_register_dataset("back", &u, "mnist\\a.csv", "csv", NULL, 0, &w, &e) != 0 && e.status == 403);
-    CHECK(store_register_dataset("none", &u, "mnist/nope.csv", "csv", NULL, 0, &w, &e) != 0 && e.status == 404);
-    CHECK(store_register_dataset("../x", &u, "mnist/a.csv", "csv", NULL, 0, &w, &e) != 0 && e.status == 400);
-    CHECK(store_put_dataset("..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.status == 400);
-    CHECK(store_put_dataset("nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.status == 400);
-    CHECK(store_put_dataset("data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.status == 400);
+    nmzp_mw_init(&w, &b);
+    CHECK(store_register_dataset("ok", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) == 0);
+    CHECK(store_register_dataset("up", &u, "../test_unit_outside.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset("up2", &u, "mnist/../../test_unit_outside.csv", "csv", NULL, 0, NULL, &w, &e) != 0);
+    CHECK(store_register_dataset("abs", &u, "/etc/passwd", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset("drive", &u, "C:/Windows/win.ini", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset("back", &u, "mnist\\a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset("none", &u, "mnist/nope.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_NOT_FOUND);
+    CHECK(store_register_dataset("../x", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(store_put_dataset("..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(store_put_dataset("nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(store_put_dataset("data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
     CHECK(store_put_dataset("data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
-    CHECK(store_put_dataset("data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.status == 409);
+    CHECK(store_put_dataset("data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
     {
         user other;
         snprintf(other.name, sizeof other.name, "mallory");
         other.perms = PERM_READ | PERM_TRAIN;
-        CHECK(store_delete_dataset("data1", &other, &e) != 0 && e.status == 403);
+        CHECK(store_delete_dataset("data1", &other, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
     }
     CHECK(store_delete_dataset("data1", &u, &e) == 0);
     CHECK(store_delete_dataset("ok", &u, &e) == 0 && plat_exists(file)); /* a registered file stays */
