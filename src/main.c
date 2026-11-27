@@ -1,0 +1,229 @@
+/* main.c — neuromz-server: flags, configuration, start-up and shutdown.
+ *
+ *   neuromz-server [--config PATH] [--port N] [--bind ADDR] ...   run in the foreground
+ *   neuromz-server --print-config | --example-config | --new-token NAME PERMS
+ *   neuromz-server --install-service | --uninstall-service          (Windows)
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "server.h"
+#include "service.h"
+
+server g_srv;
+
+static void usage(FILE *f) {
+    fprintf(f,
+            "neuromz-server %s — hosts NeuroMZ models and runs training and inference jobs (protocol %s)\n\n"
+            "usage: neuromz-server [options]\n"
+            "  --config PATH            the configuration file (default: see --print-config)\n"
+            "  --port N  --bind ADDR    where to listen (default 127.0.0.1:%d)\n"
+            "  --backend auto|cpu|cuda  the default device\n"
+            "  --models-dir D  --datasets-dir D  --tokens-file F  --log-file F  --log-level L\n"
+            "  --no-auth                no tokens (only for a server nobody else can reach)\n"
+            "  --set SECTION.KEY=VALUE  any configuration key (see --example-config)\n"
+            "  --port-file PATH         write the port actually bound (with --port 0) to PATH\n"
+            "  --print-config           the effective configuration and where each value came from\n"
+            "  --example-config         a complete, commented server.conf\n"
+            "  --new-token NAME PERMS   a new token (PERMS: read, train, admin) and its line for the tokens file\n"
+            "  --foreground             run in this console until Ctrl+C or SIGTERM (the default)\n"
+#if defined(_WIN32)
+            "  --install-service        register the Windows service NeuroMZServer (as administrator)\n"
+            "  --uninstall-service      remove it\n"
+#endif
+            "  --version  --help\n",
+            SERVER_VERSION, NMZP_PROTOCOL, NMZP_DEFAULT_PORT);
+}
+
+#define MAX_FLAGS 64
+
+typedef struct options {
+    const char *config, *port_file;
+    config_flag flags[MAX_FLAGS];
+    int n_flags;
+    char store[MAX_FLAGS][1200]; /* SECTION.KEY of --set */
+    int print_config, example, service, install, uninstall;
+    const char *new_token_name, *new_token_perms;
+} options;
+
+static options g_opt;
+
+static int add_flag(options *o, const char *key, const char *value, const char *flag) {
+    if (o->n_flags >= MAX_FLAGS) return -1;
+    o->flags[o->n_flags].key = key;
+    o->flags[o->n_flags].value = value;
+    o->flags[o->n_flags].flag = flag;
+    o->n_flags++;
+    return 0;
+}
+
+static int parse_args(int argc, char **argv, options *o) {
+    static const struct {
+        const char *flag, *key;
+    } shortcuts[] = {{"--port", "network.port"},          {"--bind", "network.bind"},
+                     {"--backend", "compute.backend"},    {"--models-dir", "storage.models_dir"},
+                     {"--datasets-dir", "storage.datasets_dir"}, {"--tokens-file", "auth.tokens_file"},
+                     {"--log-file", "logging.file"},      {"--log-level", "logging.level"},
+                     {NULL, NULL}};
+    int i, k;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int matched = 0;
+        for (k = 0; shortcuts[k].flag; k++)
+            if (!strcmp(a, shortcuts[k].flag)) {
+                if (i + 1 >= argc) return fprintf(stderr, "error: %s needs a value\n", a), -1;
+                if (add_flag(o, shortcuts[k].key, argv[++i], shortcuts[k].flag)) return -1;
+                matched = 1;
+            }
+        if (matched) continue;
+        if (!strcmp(a, "--config") && i + 1 < argc) o->config = argv[++i];
+        else if (!strcmp(a, "--port-file") && i + 1 < argc) o->port_file = argv[++i];
+        else if (!strcmp(a, "--set") && i + 1 < argc) {
+            const char *kv = argv[++i], *eq = strchr(kv, '=');
+            size_t kl = eq ? (size_t)(eq - kv) : 0;
+            if (!eq || !kl || kl >= sizeof o->store[0]) return fprintf(stderr, "error: --set SECTION.KEY=VALUE\n"), -1;
+            memcpy(o->store[o->n_flags], kv, kl);
+            o->store[o->n_flags][kl] = '\0';
+            if (add_flag(o, o->store[o->n_flags], eq + 1, "--set")) return -1;
+        } else if (!strcmp(a, "--no-auth")) {
+            if (add_flag(o, "auth.enabled", "false", "--no-auth")) return -1;
+        } else if (!strcmp(a, "--print-config")) o->print_config = 1;
+        else if (!strcmp(a, "--example-config")) o->example = 1;
+        else if (!strcmp(a, "--foreground")) {
+        } else if (!strcmp(a, "--service")) o->service = 1;
+        else if (!strcmp(a, "--install-service")) o->install = 1;
+        else if (!strcmp(a, "--uninstall-service")) o->uninstall = 1;
+        else if (!strcmp(a, "--new-token") && i + 2 < argc) {
+            o->new_token_name = argv[++i];
+            o->new_token_perms = argv[++i];
+        } else if (!strcmp(a, "--version")) {
+            printf("neuromz-server %s (protocol %s, library %s)\n", SERVER_VERSION, NMZP_PROTOCOL, NMZ_VERSION_STRING);
+            exit(0);
+        } else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
+            usage(stdout);
+            exit(0);
+        } else {
+            fprintf(stderr, "error: unknown or incomplete option '%s'\n", a);
+            usage(stderr);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* GPU and threads, before the library starts CUDA or OpenMP */
+static void compute_setup(void) {
+    char v[16];
+    if (g_srv.cfg.cuda_device > 0 && !plat_getenv("CUDA_VISIBLE_DEVICES")) {
+        snprintf(v, sizeof v, "%d", g_srv.cfg.cuda_device);
+        plat_setenv("CUDA_VISIBLE_DEVICES", v);
+    }
+    if (g_srv.cfg.cpu_threads > 0 && !plat_getenv("OMP_NUM_THREADS")) {
+        snprintf(v, sizeof v, "%d", g_srv.cfg.cpu_threads);
+        plat_setenv("OMP_NUM_THREADS", v);
+    }
+}
+
+int server_run(int service_mode) {
+    char err[1200];
+    nmz_device_info di;
+    int rc = 0;
+    if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, sizeof err)) {
+        fprintf(stderr, "error: %s\n", err);
+        return 2;
+    }
+    if (service_mode && !g_srv.cfg.log_file[0]) { /* a service has no console: log next to the state */
+        char st[CFG_PATH];
+        config_state_dir(st, sizeof st);
+        plat_mkdirs(st);
+        plat_join(g_srv.cfg.log_file, sizeof g_srv.cfg.log_file, st, "server.log");
+    }
+    if (log_open(g_srv.cfg.log_file, log_level_parse(g_srv.cfg.log_level))) {
+        fprintf(stderr, "error: cannot open the log file %s\n", g_srv.cfg.log_file);
+        return 2;
+    }
+    compute_setup();
+    if (nmzp_net_init()) {
+        log_line(LOG_ERROR, "start", "message=%s", log_quote("the socket library did not start"));
+        return 1;
+    }
+    g_srv.started = nmzp_now();
+    /* the devices: CUDA is probed once; "auto" means it if usable */
+    memset(&di, 0, sizeof di);
+    g_srv.cuda_usable = nmz_backend_query("cuda", &di) == NMZ_OK;
+    snprintf(g_srv.cuda_reason, sizeof g_srv.cuda_reason, "%s", g_srv.cuda_usable ? "" : di.note);
+    if (!strcmp(g_srv.cfg.backend, "cuda") && !g_srv.cuda_usable) {
+        log_line(LOG_ERROR, "start", "message=%s reason=%s", log_quote("[compute] backend = cuda, but CUDA is not usable"),
+                 log_quote(g_srv.cuda_reason));
+        fprintf(stderr, "error: [compute] backend = cuda, but CUDA is not usable: %s\n", g_srv.cuda_reason);
+        return 1;
+    }
+    snprintf(g_srv.default_device, sizeof g_srv.default_device, "%s",
+             !strcmp(g_srv.cfg.backend, "auto") ? (g_srv.cuda_usable ? "cuda" : "cpu") : g_srv.cfg.backend);
+    if (g_srv.cuda_usable && g_srv.cfg.max_vram_mb > 0 && nmz_backend_select_thread("cuda") == NMZ_OK) {
+        nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
+        nmz_backend_select_thread(NULL);
+    }
+    if (g_srv.cfg.auth_enabled && auth_load(g_srv.cfg.tokens_file, 1, err, sizeof err)) {
+        log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
+        fprintf(stderr, "error: %s\n", err);
+        return 2;
+    }
+    if (store_init(err, sizeof err) || jobs_start(err, sizeof err)) {
+        log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
+        fprintf(stderr, "error: %s\n", err);
+        return 1;
+    }
+    if (!service_mode) plat_on_stop(&g_srv.stop);
+    log_line(LOG_INFO, "start",
+             "version=%s protocol=%s library=%s device=%s cuda=%s auth=%s tokens=%d max_concurrent=%d config=%s",
+             SERVER_VERSION, NMZP_PROTOCOL, NMZ_VERSION_STRING, g_srv.default_device,
+             g_srv.cuda_usable ? log_quote(di.device) : log_quote(g_srv.cuda_reason), g_srv.cfg.auth_enabled ? "on" : "off",
+             auth_count(), g_srv.cfg.max_concurrent,
+             log_quote(g_srv.cfg.n_files ? g_srv.cfg.files[g_srv.cfg.n_files - 1] : "(defaults)"));
+    if (!g_srv.cfg.auth_enabled && strcmp(g_srv.cfg.bind, "127.0.0.1") && strcmp(g_srv.cfg.bind, "::1"))
+        log_line(LOG_WARN, "start", "message=%s", log_quote("authentication is off on an address other machines can reach"));
+    if (g_opt.port_file) service_write_port_later(g_opt.port_file);
+    if (httpd_run(err, sizeof err)) {
+        log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
+        fprintf(stderr, "error: %s\n", err);
+        rc = 1;
+    }
+    log_line(LOG_INFO, "stop", "message=%s", log_quote("stopping: cancelling running jobs"));
+    jobs_stop();
+    store_shutdown();
+    auth_free();
+    log_line(LOG_INFO, "stop", "message=%s", log_quote("stopped"));
+    log_close();
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (parse_args(argc, argv, &g_opt)) return 2;
+    if (g_opt.example) {
+        config_example(stdout);
+        return 0;
+    }
+    if (g_opt.new_token_name) {
+        char token[80], line[256];
+        if (auth_new_token(g_opt.new_token_name, g_opt.new_token_perms, token, sizeof token, line, sizeof line)) {
+            fprintf(stderr, "error: --new-token NAME PERMISSIONS (read, train, admin; NAME without spaces)\n");
+            return 2;
+        }
+        printf("token (give it to the user; it is not stored): %s\nline for the tokens file:\n%s\n", token, line);
+        return 0;
+    }
+    if (g_opt.print_config) {
+        char err[1200];
+        if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            return 2;
+        }
+        config_print(&g_srv.cfg, stdout);
+        return 0;
+    }
+    if (g_opt.install) return service_install(g_opt.config);
+    if (g_opt.uninstall) return service_uninstall();
+    if (g_opt.service) return service_dispatch();
+    return server_run(0);
+}
