@@ -1,0 +1,15 @@
+# build trees
+/build*/
+/out/
+# editors
+.vs/
+.vscode/
+.idea/
+# what a server makes: never committed
+*.nmz
+*.meta.json
+*.data
+*.tmp
+*.log
+tokens.conf
+*.token
