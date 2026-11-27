@@ -1,5 +1,5 @@
 # neuromz-server — a daemon that hosts NeuroMZ models and runs training and
-# inference jobs over the NeuroMZ protocol (HTTP + JSON).
+# inference jobs over the NeuroMZ protocol 2 (its own binary protocol on TCP).
 #
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   [-DNMZ_CUDA=ON]
 #   cmake --build build                               build/neuromz-server
@@ -9,12 +9,12 @@
 #   NMZ_LIBRARY_TAG / -DNMZ_LOCAL_PATH=../neuromz             the NeuroMZ library
 #   NMZP_TAG        / -DNMZP_LOCAL_PATH=../neuromz-protocol    the protocol (wire library, conformance suite)
 cmake_minimum_required(VERSION 3.21)
-project(neuromz_server VERSION 0.1.0 DESCRIPTION "NeuroMZ server: models, training jobs, inference over HTTP" LANGUAGES C)
+project(neuromz_server VERSION 0.2.0 DESCRIPTION "NeuroMZ server: models, training jobs, inference over the NeuroMZ protocol 2" LANGUAGES C)
 
 set(NMZ_LIBRARY_TAG "v2.2.0" CACHE STRING "Release tag of the NeuroMZ library")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_TAG "v1.0.0" CACHE STRING "Release tag of neuromz-protocol")
+set(NMZP_TAG "v2.0.0" CACHE STRING "Release tag of neuromz-protocol")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")
 option(NMZ_CUDA "Build the library's CUDA backend (jobs on NVIDIA GPUs)" OFF)
@@ -68,7 +68,7 @@ else()
                                               -Wmissing-prototypes -Wvla $<$<BOOL:${NMZS_WERROR}>:-Werror>>)
 endif()
 
-set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/httpd.c src/jobs.c src/log.c src/plat.c src/store.c
+set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/log.c src/plat.c src/store.c
                  src/work.c)
 add_library(nmzs_core STATIC ${NMZS_SOURCES})
 set_target_properties(nmzs_core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

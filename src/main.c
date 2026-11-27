@@ -142,6 +142,10 @@ int server_run(int service_mode) {
         fprintf(stderr, "error: cannot open the log file %s\n", g_srv.cfg.log_file);
         return 2;
     }
+    if (config_warnings()[0]) { /* keys of a 0.1 configuration */
+        fprintf(stderr, "neuromz-server: %s", config_warnings());
+        log_line(LOG_WARN, "start", "message=%s", log_quote(config_warnings()));
+    }
     compute_setup();
     if (nmzp_net_init()) {
         log_line(LOG_ERROR, "start", "message=%s", log_quote("the socket library did not start"));
@@ -187,7 +191,7 @@ int server_run(int service_mode) {
     if (!g_srv.cfg.auth_enabled && strcmp(g_srv.cfg.bind, "127.0.0.1") && strcmp(g_srv.cfg.bind, "::1"))
         log_line(LOG_WARN, "start", "message=%s", log_quote("authentication is off on an address other machines can reach"));
     if (g_opt.port_file) service_write_port_later(g_opt.port_file);
-    if (httpd_run(err, sizeof err)) {
+    if (conn_run(err, sizeof err)) {
         log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
         fprintf(stderr, "error: %s\n", err);
         rc = 1;
@@ -223,6 +227,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         config_print(&g_srv.cfg, stdout);
+        if (config_warnings()[0]) fprintf(stderr, "%s", config_warnings());
         return 0;
     }
     if (g_opt.install) return service_install(g_opt.config);
