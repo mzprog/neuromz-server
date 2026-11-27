@@ -27,7 +27,7 @@ typedef struct server_config {
     /* [jobs] */
     int max_concurrent, queue_size, keep_finished_hours;
     /* [limits] */
-    int max_upload_mb, max_json_kb, max_epochs, header_timeout_s, body_timeout_s;
+    int max_upload_mb, max_json_kb, max_layer_size, max_epochs, header_timeout_s, body_timeout_s;
     /* [trace] */
     int trace_enabled, trace_max_events;
     /* [logging] */

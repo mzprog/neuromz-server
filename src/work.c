@@ -54,11 +54,41 @@ static int data_path(const char *name, char *path, size_t n, char *err, size_t e
     return 0;
 }
 
+/* Before the library allocates anything: every number in the description's
+ * layer specs and input shape (the arguments that are not options or their
+ * values) at most max_layer_size (decision S10). 0 = fine, -1 = refused. */
+static int check_sizes(char *const *args, int n, api_error *e) {
+    int i;
+    for (i = 0; i < n; i++) {
+        const char *p = args[i];
+        if (p[0] == '-' && p[1] == '-') { /* an option; its value, if it has one, is checked by the library */
+            i++;
+            continue;
+        }
+        while (*p) {
+            if (*p >= '0' && *p <= '9') {
+                double v = 0;
+                while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+                if (v > g_srv.cfg.max_layer_size)
+                    return api_fail(e, 422, "invalid_argument",
+                                    "'%.60s': %.0f is larger than this server allows in a model ([limits] "
+                                    "max_layer_size = %d)",
+                                    args[i], v, g_srv.cfg.max_layer_size);
+            } else {
+                p++;
+            }
+        }
+    }
+    return 0;
+}
+
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_jw *lines, api_error *e) {
     nmz_model_env env;
     build_ctx b;
     nmz_status s;
     (void)u;
+    *out = NULL;
+    if (check_sizes(args, n, e)) return -1;
     memset(&env, 0, sizeof env);
     b.lines = lines;
     env.print = collect_line;
@@ -67,8 +97,20 @@ int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_jw *
     *out = NULL;
     s = nmz_model_new(n, args, &env, out);
     if (s != NMZ_OK) {
+        if (s == NMZ_ERR_NOMEM) return api_fail(e, 413, "payload_too_large", "the model does not fit in memory: %s", nmz_last_error());
         if (s == NMZ_ERR_IO) return api_fail(e, 422, "invalid_argument", "%s", nmz_last_error());
         return api_fail(e, 422, "invalid_argument", "%s", nmz_last_error()[0] ? nmz_last_error() : "the model was not built");
+    }
+    { /* the weights alone, against the largest model the store keeps */
+        double mib = (double)nmz_net_param_count(*out) * sizeof(float) / 1048576.0;
+        if (mib > g_srv.cfg.max_model_mb) {
+            long long params = (long long)nmz_net_param_count(*out);
+            nmz_net_free(*out);
+            *out = NULL;
+            return api_fail(e, 413, "payload_too_large",
+                            "the model has %lld parameters (%.0f MiB), over this server's max_model_mb = %d", params, mib,
+                            g_srv.cfg.max_model_mb);
+        }
     }
     return 0;
 }

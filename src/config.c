@@ -72,6 +72,9 @@ static const key k_keys[] = {
      "How long finished jobs (and their results) stay listed. Jobs are not kept across restarts."},
     {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
     {"limits", "max_json_kb", T_INT, "1024", 1, 1000000, NULL, F(max_json_kb), "The largest JSON request body, in KiB."},
+    {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
+     "The largest number in a model description (units, filters, kernel, embedding and input\n"
+     "sizes), checked before the model is built; a built model above max_model_mb is refused too."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
     {"limits", "header_timeout_s", T_INT, "10", 1, 3600, NULL, F(header_timeout_s),

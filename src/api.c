@@ -240,6 +240,7 @@ static void h_capabilities(response *rs) {
     nmzp_jw_obj(&w);
     nmzp_jw_kint(&w, "max_upload_mb", g_srv.cfg.max_upload_mb);
     nmzp_jw_kint(&w, "max_json_kb", g_srv.cfg.max_json_kb);
+    nmzp_jw_kint(&w, "max_layer_size", g_srv.cfg.max_layer_size);
     nmzp_jw_kint(&w, "max_model_mb", g_srv.cfg.max_model_mb);
     nmzp_jw_kint(&w, "max_epochs", g_srv.cfg.max_epochs);
     nmzp_jw_kint(&w, "max_concurrent_jobs", g_srv.cfg.max_concurrent);
