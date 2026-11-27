@@ -488,6 +488,14 @@ const char *plat_home(void) {
     return h ? h : "";
 }
 
+int plat_stderr_is_terminal(void) {
+#if defined(_WIN32)
+    return _isatty(_fileno(stderr)) != 0;
+#else
+    return isatty(STDERR_FILENO) != 0;
+#endif
+}
+
 int plat_is_root(void) {
 #if defined(_WIN32)
     return 0;

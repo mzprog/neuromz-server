@@ -87,6 +87,7 @@ int plat_exe_path(char *out, size_t n);
 /* ~ (POSIX $HOME, Windows %USERPROFILE%), "" if unknown */
 const char *plat_home(void);
 int plat_is_root(void); /* POSIX: euid 0; Windows: 0 */
+int plat_stderr_is_terminal(void); /* a person can read what goes to stderr (not a log, a journal or a pipe) */
 /* SIGINT/SIGTERM (POSIX), Ctrl+C/close (Windows console) set *flag */
 void plat_on_stop(volatile int *flag);
 

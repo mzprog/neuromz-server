@@ -11,7 +11,8 @@
 # Syntax: [section], key = value, comments start with # or ; (also after a
 # value, following a space); quote a value that contains # ("a # b").
 # Paths marked (state) default to a directory per system: Linux
-# ~/.local/share/neuromz (root: /var/lib/neuromz), Windows %ProgramData%\NeuroMZ.
+# ~/.local/share/neuromz (root: /var/lib/neuromz; under systemd: its StateDirectory),
+# Windows %ProgramData%\NeuroMZ.
 
 [network]
 

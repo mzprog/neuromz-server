@@ -164,7 +164,10 @@ int server_run(int service_mode) {
         nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
         nmz_backend_select_thread(NULL);
     }
-    if (g_srv.cfg.auth_enabled && auth_load(g_srv.cfg.tokens_file, 1, err, sizeof err)) {
+    /* a new admin token is shown once, on a terminal: a service, systemd's journal or a
+     * redirected stderr would keep it in a log, so there the tokens file must exist */
+    if (g_srv.cfg.auth_enabled &&
+        auth_load(g_srv.cfg.tokens_file, !service_mode && plat_stderr_is_terminal(), err, sizeof err)) {
         log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
         fprintf(stderr, "error: %s\n", err);
         return 2;

@@ -98,8 +98,10 @@ void config_state_dir(char *out, size_t n) {
     const char *pd = plat_getenv("ProgramData");
     snprintf(out, n, "%s\\NeuroMZ", pd && *pd ? pd : "C:\\ProgramData");
 #else
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (plat_is_root() || !*plat_home())
+    const char *xdg = getenv("XDG_DATA_HOME"), *sd = getenv("STATE_DIRECTORY");
+    if (sd && *sd) /* systemd's StateDirectory= (the first, if several) */
+        snprintf(out, n, "%.*s", (int)(strchr(sd, ':') ? (size_t)(strchr(sd, ':') - sd) : strlen(sd)), sd);
+    else if (plat_is_root() || !*plat_home())
         snprintf(out, n, "/var/lib/neuromz");
     else if (xdg && *xdg)
         snprintf(out, n, "%s/neuromz", xdg);
@@ -117,7 +119,10 @@ static void computed_default(const char *def, char *out, size_t n) {
 #if defined(_WIN32)
         plat_join(out, n, st, "tokens.conf");
 #else
-        if (plat_is_root() || !*plat_home()) snprintf(out, n, "/etc/neuromz/tokens.conf");
+        const char *cd = getenv("CONFIGURATION_DIRECTORY"); /* systemd's ConfigurationDirectory= */
+        if (cd && *cd)
+            snprintf(out, n, "%.*s/tokens.conf", (int)(strchr(cd, ':') ? (size_t)(strchr(cd, ':') - cd) : strlen(cd)), cd);
+        else if (plat_is_root() || !*plat_home()) snprintf(out, n, "/etc/neuromz/tokens.conf");
         else snprintf(out, n, "%s/.config/neuromz/tokens.conf", plat_home());
 #endif
     } else
@@ -442,7 +447,8 @@ void config_example(FILE *f) {
                "# Syntax: [section], key = value, comments start with # or ; (also after a\n"
                "# value, following a space); quote a value that contains # (\"a # b\").\n"
                "# Paths marked (state) default to a directory per system: Linux\n"
-               "# ~/.local/share/neuromz (root: /var/lib/neuromz), Windows %%ProgramData%%\\NeuroMZ.\n");
+               "# ~/.local/share/neuromz (root: /var/lib/neuromz; under systemd: its StateDirectory),\n"
+               "# Windows %%ProgramData%%\\NeuroMZ.\n");
     for (k = 0; k < N_KEYS; k++) {
         const char *h = k_keys[k].help;
         if (strcmp(last, k_keys[k].section)) {

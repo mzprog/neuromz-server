@@ -164,7 +164,10 @@ int auth_load(const char *path, int create, char *err, size_t errn) {
     if (!plat_exists(path)) {
         char token[80], line[256], dir[CFG_PATH], body[600];
         if (!create) {
-            snprintf(err, errn, "the tokens file %s does not exist", path);
+            snprintf(err, errn,
+                     "the tokens file %s does not exist: add a token with `neuromz-server --new-token NAME PERMS` "
+                     "(it prints the line for the file), or start the server once in a console",
+                     path);
             return -1;
         }
         snprintf(dir, sizeof dir, "%s", path);
