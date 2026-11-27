@@ -17,28 +17,33 @@
 [network]
 
 # Address to listen on. 127.0.0.1 (the default) accepts this machine only; 0.0.0.0 every
-# IPv4 interface. There is no TLS: on a network, put a reverse proxy in front (README).
+# IPv4 interface. Tokens never travel (a challenge and response), but the rest of the
+# protocol is not encrypted: on an untrusted network use an SSH tunnel or a VPN (README).
 bind = 127.0.0.1
 
 # TCP port (0 = any free port).
 # 0..65535
 port = 8470
 
-# Connections at once (each SSE progress stream holds one); more are refused with 503.
+# Connections at once; more get too_many_connections at once (a client keeps one
+# connection for all its requests and subscriptions).
 # 1..100000
-max_clients = 64
+max_connections = 64
 
-# Seconds an idle kept-alive connection stays open.
+# Seconds a connection with nothing in flight may stay silent before it is closed (clients
+# that want to stay send PING).
+# 10..86400
+idle_timeout_s = 300
+
+# Seconds a client has to send its HELLO after the greeting.
 # 1..3600
-keep_alive_s = 30
-
-# Browser origins allowed to call the API (comma-separated, or *); empty = none.
-cors_origins = ""
+handshake_timeout_s = 10
 
 [auth]
 
-# Require a bearer token on every request but /v1/health. If the tokens file does not
-# exist, the server creates it with one admin token and prints the token once.
+# Require a token: the client proves it holds one in the handshake (HMAC-SHA256 over the
+# server's nonce), without sending it. If the tokens file does not exist and the server
+# runs in a console, it creates the file with one admin token and prints the token once.
 enabled = true
 
 # One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-
@@ -105,7 +110,7 @@ client_model_hours = 24
 # 1..256
 max_concurrent = 2
 
-# Jobs that may wait; more get 429 queue_full.
+# Jobs that may wait; more get queue_full.
 # 0..100000
 queue_size = 16
 
@@ -115,13 +120,18 @@ keep_finished_hours = 24
 
 [limits]
 
+# The largest frame a client may send, in MiB: a request's arguments must fit in one
+# frame (files and datasets travel in chunks and are bounded by max_upload_mb).
+# 1..64
+max_frame_mb = 4
+
+# Requests one connection may have in flight at once; one more gets too_many_requests.
+# 1..256
+max_inflight_per_connection = 8
+
 # The largest model or dataset upload, in MiB.
 # 1..100000
 max_upload_mb = 64
-
-# The largest JSON request body, in KiB.
-# 1..1000000
-max_json_kb = 1024
 
 # The largest number in a model description (units, filters, kernel, embedding and input
 # sizes), checked before the model is built; a built model above max_model_mb is refused too.
@@ -132,17 +142,9 @@ max_layer_size = 16384
 # 1..100000000
 max_epochs = 10000
 
-# Seconds for a request head to arrive (slow clients are dropped).
-# 1..3600
-header_timeout_s = 10
-
-# Seconds for a request body to arrive.
-# 1..86400
-body_timeout_s = 120
-
 [trace]
 
-# Allow POST /v1/models/NAME/trace.
+# Allow models.trace (one sample forward and backward, every value).
 enabled = true
 
 # Events per trace at most.
