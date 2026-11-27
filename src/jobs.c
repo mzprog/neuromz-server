@@ -280,6 +280,7 @@ static void run_job(job *j) {
         plat_lock(&g_mu);
         snprintf(j->config, sizeof j->config, "%s", cfg);
         j->epochs = o.max_epochs;
+        push_state(j, "state"); /* running: with its device and configuration */
         plat_unlock(&g_mu);
     }
     o.on_epoch = on_epoch;
@@ -369,10 +370,9 @@ static void worker(void *arg) {
             plat_cond_wait(&g_work, &g_mu, 1000);
             continue;
         }
-        j->state = J_RUNNING;
+        j->state = J_RUNNING; /* announced by run_job once its device and options are known */
         j->started = nmzp_now();
         j->t0 = nmzp_clock();
-        push_state(j, "state");
         plat_unlock(&g_mu);
         run_job(j);
         plat_lock(&g_mu);
