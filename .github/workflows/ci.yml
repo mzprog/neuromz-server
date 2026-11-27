@@ -1,0 +1,141 @@
+# CI for the server: Linux (GCC, Clang; Release, and ASan + UBSan with the
+# protocol's parser tests and a longer fuzz phase against the live server),
+# Windows (MSVC), and the CUDA build compiled on Linux and Windows (no GPU on
+# the runners: the gpu test reports "skipped", auto falls back to the CPU).
+# Every build runs the integration test, which starts the server on a random
+# port and runs the protocol's conformance suite against it. The library and
+# the protocol come from GitHub at the tags CMakeLists.txt pins.
+name: CI
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.cc }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{ matrix.cc }}
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test (unit, integration with the conformance suite, example config)
+        run: ctest --test-dir build --output-on-failure
+      - name: The server's output and log, if a test failed
+        if: failure()
+        run: tail -n 60 build/it/server.out build/it/server.log build/it/conformance.log || true
+
+  sanitize:
+    name: Linux ${{ matrix.cc }} ASan + UBSan (and fuzzing)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      NMZS_FUZZ: "3000"
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure (the protocol's parser tests and fuzzer included)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DNMZS_SANITIZE=ON -DNMZP_BUILD_TESTS=ON -DCMAKE_C_COMPILER=${{ matrix.cc }}
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test (with 3000 mutated requests against the live server)
+        run: ctest --test-dir build --output-on-failure
+      - name: Fuzz the request and JSON parsers with a fresh seed
+        run: ./build/_deps/neuromz_protocol-build/fuzz_wire 1000000 ${{ github.run_id }}
+      - name: The server's output and log, if a test failed
+        if: failure()
+        run: tail -n 80 build/it/server.out build/it/server.log build/it/conformance.log || true
+
+  windows:
+    name: Windows MSVC
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build
+        run: cmake --build build --config Release -j 4
+      - name: Test (unit, integration with the conformance suite, example config)
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: The server's output and log, if a test failed
+        if: failure()
+        shell: bash
+        run: tail -n 60 build/it/server.out build/it/server.log build/it/conformance.log || true
+
+  cuda-linux:
+    name: Linux CUDA ${{ matrix.cuda }} (compile; tests without a GPU)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ["13.5.0"]
+    steps:
+      - uses: actions/checkout@v5
+      - name: CUDA ${{ matrix.cuda }} (nvcc, nvvm, runtime, headers)
+        run: |
+          set -euo pipefail
+          base=https://developer.download.nvidia.com/compute/cuda/redist
+          curl -fsSL "$base/redistrib_${{ matrix.cuda }}.json" -o redist.json
+          mkdir -p "$HOME/cuda"
+          for pkg in cuda_nvcc cuda_cudart cuda_crt cccl libnvvm; do
+            rel=$(python3 -c "import json; print(json.load(open('redist.json'))['$pkg']['linux-x86_64']['relative_path'])")
+            curl -fsSL "$base/$rel" -o pkg.tar.xz
+            tar -xf pkg.tar.xz --strip-components=1 -C "$HOME/cuda"
+          done
+          [ -e "$HOME/cuda/lib64" ] || ln -s lib "$HOME/cuda/lib64"
+          echo "CUDA=$HOME/cuda" >> "$GITHUB_ENV"
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNMZ_CUDA=ON -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" -DCUDAToolkit_ROOT="$CUDA"
+      - name: Build
+        run: cmake --build build -j 4
+      - name: "Test (no GPU here: jobs run on the CPU, the gpu test is skipped)"
+        run: ctest --test-dir build --output-on-failure
+
+  cuda-windows:
+    name: Windows MSVC CUDA ${{ matrix.cuda }} (compile; tests without a GPU)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ["13.5.0"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: CUDA ${{ matrix.cuda }} (nvcc, nvvm, runtime, headers)
+        shell: pwsh
+        run: |
+          $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $m = Invoke-RestMethod "$base/redistrib_${{ matrix.cuda }}.json"
+          $root = Join-Path $env:RUNNER_TEMP "cuda"
+          New-Item -ItemType Directory -Force $root | Out-Null
+          foreach ($p in "cuda_nvcc", "cuda_cudart", "cuda_crt", "cccl", "libnvvm") {
+            $rel = $m.$p.'windows-x86_64'.relative_path
+            Invoke-WebRequest "$base/$rel" -OutFile pkg.zip
+            Expand-Archive pkg.zip -DestinationPath unpacked -Force
+            $top = Get-ChildItem unpacked | Select-Object -First 1
+            Copy-Item (Join-Path $top.FullName "*") $root -Recurse -Force
+            Remove-Item unpacked, pkg.zip -Recurse -Force
+          }
+          "CUDA=$root" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNMZ_CUDA=ON "-DCMAKE_CUDA_COMPILER=$env:CUDA/bin/nvcc.exe" "-DCUDAToolkit_ROOT=$env:CUDA"
+      - name: Build
+        run: cmake --build build -j 4
+      - name: "Test (no GPU here: jobs run on the CPU, the gpu test is skipped)"
+        run: ctest --test-dir build --output-on-failure
