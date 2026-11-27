@@ -328,29 +328,32 @@ static int count_state(const char *state) {
     return n;
 }
 
-static void submit(const char *model, int epochs, char *id, size_t n) {
-    nmzp_response r;
-    char body[300];
-    nmzp_json *j;
-    snprintf(body, sizeof body,
-             "{\"model\": \"%s\", \"dataset\": \"it-xor\", \"options\": {\"epochs\": %d, \"target_loss\": 0}}", model,
-             epochs);
-    id[0] = '\0';
-    CHECK(req(g_admin, "POST", "/v1/jobs", NULL, body, 0, &r) == 202, "submit a job for %s: %d", model, r.status);
-    j = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
-    if (nmzp_json_get_str(j, "id")) snprintf(id, n, "%s", nmzp_json_get_str(j, "id"));
-    nmzp_json_free(j);
-    nmzp_response_free(&r);
-}
-
 static void t_concurrent_jobs(void) {
-    char ids[4][24], path[64];
+    char ids[4][24], path[64], *mid;
     int i, max_running = 0, done = 0, k;
+    size_t w = 0;
+    nmzp_response r;
+    /* jobs long enough to be seen running (XOR's 4 rows finish between two polls):
+     * 400 rows at batch 1, 300 epochs — a fraction of a second each, seconds under ASan */
+    mid = malloc(4000);
+    for (i = 0; i < 400; i++) w += (size_t)snprintf(mid + w, 4000 - w, "%d,%d,%d\n", i & 1, (i >> 1) & 1, (i ^ (i >> 1)) & 1);
+    CHECK(req(g_admin, "PUT", "/v1/datasets/it-mid?format=csv&overwrite=1", "text/csv", mid, w, &r) / 100 == 2, "upload it-mid");
+    nmzp_response_free(&r);
+    free(mid);
     for (i = 0; i < 4; i++) {
-        char name[32];
+        char name[32], body[300];
+        nmzp_json *j;
         snprintf(name, sizeof name, "it-par%d", i);
         make_xor(name);
-        submit(name, 4000, ids[i], sizeof ids[i]);
+        snprintf(body, sizeof body,
+                 "{\"model\": \"%s\", \"dataset\": \"it-mid\", \"options\": {\"epochs\": 300, \"batch\": 1, \"target_loss\": 0}}",
+                 name);
+        ids[i][0] = '\0';
+        CHECK(req(g_admin, "POST", "/v1/jobs", NULL, body, 0, &r) == 202, "submit a job for %s: %d", name, r.status);
+        j = nmzp_json_parse(r.body.data, r.body.len, 64, NULL, 0);
+        if (nmzp_json_get_str(j, "id")) snprintf(ids[i], sizeof ids[i], "%.23s", nmzp_json_get_str(j, "id"));
+        nmzp_json_free(j);
+        nmzp_response_free(&r);
     }
     for (k = 0; k < 600 && done < 4; k++) { /* 60 s */
         int running = count_state("running");
