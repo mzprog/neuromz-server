@@ -341,16 +341,24 @@ typedef struct load_arg {
     char why[80]; /* the first failure */
 } load_arg;
 
+/* one request of a worker thread: 1 = answered; else its error into why (once). Threads
+ * do not use result(), whose strings live in a buffer they would share. */
+static int hammer_one(const char *token, req *r, const char *what, load_arg *a) {
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    int rc = call(token, r, &v, &e);
+    nmzp_val_free(v);
+    if (rc != 0 && !a->why[0]) snprintf(a->why, sizeof a->why, "%s: %.40s %.20s", what, e.name, e.message);
+    return rc == 0;
+}
+
 static void hammer(void *arg) {
     load_arg *a = (load_arg *)arg;
     int i;
     for (i = 0; i < a->n; i++) {
         req r;
-        const char *res;
         begin(&r, "server.capabilities");
-        res = result(g_admin, &r);
-        a->ok += !strcmp(res, "ok");
-        if (strcmp(res, "ok") && !a->why[0]) snprintf(a->why, sizeof a->why, "capabilities: %s", res);
+        a->ok += hammer_one(g_admin, &r, "capabilities", a);
         begin(&r, "models.predict");
         nmzp_mw_kstr(&r.w, "name", "it-xor");
         nmzp_mw_key(&r.w, "inputs");
@@ -364,9 +372,7 @@ static void hammer(void *arg) {
         nmzp_mw_int(&r.w, 1);
         nmzp_mw_end_arr(&r.w);
         nmzp_mw_end_arr(&r.w);
-        res = result(g_reader, &r);
-        a->ok += !strcmp(res, "ok");
-        if (strcmp(res, "ok") && !a->why[0]) snprintf(a->why, sizeof a->why, "predict: %s", res);
+        a->ok += hammer_one(g_reader, &r, "predict", a);
     }
 }
 
