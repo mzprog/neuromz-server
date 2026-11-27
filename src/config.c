@@ -27,17 +27,21 @@ typedef struct key {
 static const key k_keys[] = {
     {"network", "bind", T_STR, "127.0.0.1", 0, 0, NULL, F(bind),
      "Address to listen on. 127.0.0.1 (the default) accepts this machine only; 0.0.0.0 every\n"
-     "IPv4 interface. There is no TLS: on a network, put a reverse proxy in front (README)."},
+     "IPv4 interface. Tokens never travel (a challenge and response), but the rest of the\n"
+     "protocol is not encrypted: on an untrusted network use an SSH tunnel or a VPN (README)."},
     {"network", "port", T_INT, "8470", 0, 65535, NULL, F(port), "TCP port (0 = any free port)."},
-    {"network", "max_clients", T_INT, "64", 1, 100000, NULL, F(max_clients),
-     "Connections at once (each SSE progress stream holds one); more are refused with 503."},
-    {"network", "keep_alive_s", T_INT, "30", 1, 3600, NULL, F(keep_alive_s),
-     "Seconds an idle kept-alive connection stays open."},
-    {"network", "cors_origins", T_STR, "", 0, 0, NULL, F(cors_origins),
-     "Browser origins allowed to call the API (comma-separated, or *); empty = none."},
+    {"network", "max_connections", T_INT, "64", 1, 100000, NULL, F(max_connections),
+     "Connections at once; more get too_many_connections at once (a client keeps one\n"
+     "connection for all its requests and subscriptions)."},
+    {"network", "idle_timeout_s", T_INT, "300", 10, 86400, NULL, F(idle_timeout_s),
+     "Seconds a connection with nothing in flight may stay silent before it is closed (clients\n"
+     "that want to stay send PING)."},
+    {"network", "handshake_timeout_s", T_INT, "10", 1, 3600, NULL, F(handshake_timeout_s),
+     "Seconds a client has to send its HELLO after the greeting."},
     {"auth", "enabled", T_BOOL, "true", 0, 0, NULL, F(auth_enabled),
-     "Require a bearer token on every request but /v1/health. If the tokens file does not\n"
-     "exist, the server creates it with one admin token and prints the token once."},
+     "Require a token: the client proves it holds one in the handshake (HMAC-SHA256 over the\n"
+     "server's nonce), without sending it. If the tokens file does not exist and the server\n"
+     "runs in a console, it creates the file with one admin token and prints the token once."},
     {"auth", "tokens_file", T_STR, "@tokens", 0, 0, NULL, F(tokens_file),
      "One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-\n"
      "separated), the token as sha256:HEX (preferred) or plain text. `neuromz-server\n"
@@ -67,20 +71,21 @@ static const key k_keys[] = {
      "How long a save=client model is kept after its last use."},
     {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
     {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
-     "Jobs that may wait; more get 429 queue_full."},
+     "Jobs that may wait; more get queue_full."},
     {"jobs", "keep_finished_hours", T_INT, "24", 0, 100000, NULL, F(keep_finished_hours),
      "How long finished jobs (and their results) stay listed. Jobs are not kept across restarts."},
+    {"limits", "max_frame_mb", T_INT, "4", 1, 64, NULL, F(max_frame_mb),
+     "The largest frame a client may send, in MiB: a request's arguments must fit in one\n"
+     "frame (files and datasets travel in chunks and are bounded by max_upload_mb)."},
+    {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
+     "Requests one connection may have in flight at once; one more gets too_many_requests."},
     {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
-    {"limits", "max_json_kb", T_INT, "1024", 1, 1000000, NULL, F(max_json_kb), "The largest JSON request body, in KiB."},
     {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
      "The largest number in a model description (units, filters, kernel, embedding and input\n"
      "sizes), checked before the model is built; a built model above max_model_mb is refused too."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
-    {"limits", "header_timeout_s", T_INT, "10", 1, 3600, NULL, F(header_timeout_s),
-     "Seconds for a request head to arrive (slow clients are dropped)."},
-    {"limits", "body_timeout_s", T_INT, "120", 1, 86400, NULL, F(body_timeout_s), "Seconds for a request body to arrive."},
-    {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow POST /v1/models/NAME/trace."},
+    {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow models.trace (one sample forward and backward, every value)."},
     {"trace", "max_events", T_INT, "2000", 1, 10000000, NULL, F(trace_max_events), "Events per trace at most."},
     {"logging", "level", T_ENUM, "info", 0, 0, "debug|info|warn|error", F(log_level),
      "info logs one line per request and per job event."},
@@ -92,6 +97,31 @@ static const key k_keys[] = {
 
 /* where each value came from, parallel to k_keys */
 static char g_source[N_KEYS][CFG_PATH + 32];
+
+/* 0.1's HTTP-era keys: renamed ones still set their new key, removed ones
+ * are ignored; both are reported (config_warnings) so a 0.1 file keeps working */
+static const struct {
+    const char *section, *name, *now;
+} k_old[] = {{"network", "max_clients", "max_connections"},
+             {"limits", "header_timeout_s", NULL},
+             {"network", "keep_alive_s", NULL},
+             {"network", "cors_origins", NULL},
+             {"limits", "max_json_kb", NULL},
+             {"limits", "body_timeout_s", NULL}};
+static char g_warnings[1024];
+
+const char *config_warnings(void) { return g_warnings; }
+
+static void warn_old(const char *file, int line, int k) {
+    size_t used = strlen(g_warnings);
+    if (k_old[k].now)
+        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s (0.2.0)\n", file, line,
+                 k_old[k].section, k_old[k].name, k_old[k].section, k_old[k].now);
+    else
+        snprintf(g_warnings + used, sizeof g_warnings - used,
+                 "%s:%d: [%s] %s is gone in 0.2.0 (it was for HTTP; protocol 2 has no HTTP): ignored\n", file, line,
+                 k_old[k].section, k_old[k].name);
+}
 
 void config_state_dir(char *out, size_t n) {
 #if defined(_WIN32)
@@ -290,6 +320,16 @@ int config_parse_text(server_config *c, const char *text, const char *name, char
             }
         }
         if ((k = find_key(section, s)) < 0) {
+            size_t q;
+            for (q = 0; q < sizeof k_old / sizeof k_old[0]; q++)
+                if (!strcmp(k_old[q].section, section) && !strcmp(k_old[q].name, s)) break;
+            if (q < sizeof k_old / sizeof k_old[0]) {
+                warn_old(name, line_no, (int)q);
+                if (!k_old[q].now) continue;
+                k = find_key(section, k_old[q].now);
+            }
+        }
+        if (k < 0) {
             snprintf(err, errn, "%s:%d: unknown key '%s' in [%s]", name, line_no, s, section);
             return -1;
         }

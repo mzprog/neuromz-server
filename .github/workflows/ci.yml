@@ -1,5 +1,6 @@
 # CI for the server: Linux (GCC, Clang; Release, and ASan + UBSan with the
-# protocol's parser tests and a longer fuzz phase against the live server),
+# protocol's own tests and a longer phase of mutated frames against the live
+# server),
 # Windows (MSVC), and the CUDA build compiled on Linux and Windows (no GPU on
 # the runners: the gpu test reports "skipped", auto falls back to the CPU).
 # Every build runs the integration test, which starts the server on a random
@@ -75,9 +76,9 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DNMZS_SANITIZE=ON -DNMZP_BUILD_TESTS=ON -DCMAKE_C_COMPILER=${{ matrix.cc }} $NMZP_ARG
       - name: Build
         run: cmake --build build -j 4 -- -k
-      - name: Test (with 3000 mutated requests against the live server)
+      - name: Test (with 3000 mutated frames against the live server)
         run: ctest --test-dir build --output-on-failure
-      - name: Fuzz the request and JSON parsers with a fresh seed
+      - name: Fuzz the frame parser and the payload decoder with a fresh seed
         run: $(find build/_deps -name fuzz_wire -type f | head -n 1) 1000000 ${{ github.run_id }}
       - name: The server's output and log, if a test failed
         if: failure()

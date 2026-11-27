@@ -1,20 +1,23 @@
-/* auth.c — bearer tokens. The tokens file has one line per token:
+/* auth.c — tokens and the handshake's proof (PROTOCOL.md §6). The tokens
+ * file has one line per token:
  *
  *   # NAME   PERMISSIONS   TOKEN
  *   alice    read,train    sha256:5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
  *   ci       read          plain-text-token-also-works
  *
- * A presented token is hashed (SHA-256) and compared with every entry's
- * hash in constant time, without stopping at a match, so neither the
- * comparison nor the position of the entry shows in the timing (decision
- * S8). Plain-text entries are hashed when the file is read. */
+ * The hash is the key K of the challenge and response: a client proves it
+ * knows the token with HMAC-SHA256(K, label || Ns || Nc), and the token
+ * never travels. The client's key id is compared with every entry's, and
+ * the proof in constant time (decision S8). Plain-text entries are hashed
+ * when the file is read. */
 #include <stdlib.h>
 #include <string.h>
 
 #include "server.h"
 
 typedef struct token_entry {
-    unsigned char hash[32];
+    unsigned char hash[32]; /* K = SHA-256(token) */
+    unsigned char kid[8];   /* its key id */
     user u;
 } token_entry;
 
@@ -135,6 +138,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
             nmzp_sha256_update(&h, f[2], strlen(f[2]));
             nmzp_sha256_final(&h, t[n].hash);
         }
+        nmzp_auth_key_id(t[n].hash, t[n].kid);
         n++;
     }
     plat_lock(&g_mu);
@@ -200,22 +204,28 @@ int auth_load(const char *path, int create, char *err, size_t errn) {
     }
 }
 
-int auth_check(const char *token, user *u) {
-    unsigned char h[32];
-    nmzp_sha256 s;
+int auth_verify(const unsigned char key_id[8], const unsigned char ns[32], const unsigned char nc[32],
+                const unsigned char proof[32], user *u, unsigned char key[32]) {
     int i, found = -1;
-    if (!token) return 0;
-    nmzp_sha256_init(&s);
-    nmzp_sha256_update(&s, token, strlen(token));
-    nmzp_sha256_final(&s, h);
     plat_lock(&g_mu);
     for (i = 0; i < g_n; i++) { /* every entry, no early exit */
-        int eq = nmzp_ct_equal(h, g_tokens[i].hash, 32);
-        found = eq && found < 0 ? i : found;
+        unsigned char expect[32];
+        int ok;
+        if (!nmzp_ct_equal(key_id, g_tokens[i].kid, 8)) continue; /* key ids are public: they travel in the clear */
+        nmzp_auth_proof(g_tokens[i].hash, 0, ns, nc, expect);
+        ok = nmzp_ct_equal(expect, proof, 32);
+        found = ok && found < 0 ? i : found;
     }
-    if (found >= 0 && u) *u = g_tokens[found].u;
+    if (found >= 0) {
+        if (u) *u = g_tokens[found].u;
+        if (key) memcpy(key, g_tokens[found].hash, 32);
+    }
     plat_unlock(&g_mu);
     return found >= 0;
+}
+
+void auth_perms_text(unsigned p, char *out, size_t n) {
+    snprintf(out, n, "%s%s%s", p & PERM_READ ? "read" : "", p & PERM_TRAIN ? ",train" : "", p & PERM_ADMIN ? ",admin" : "");
 }
 
 void auth_free(void) {

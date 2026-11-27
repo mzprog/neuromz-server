@@ -2,8 +2,58 @@
 
 All notable changes to neuromz-server. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The server is 0.x
-until the web client has used it; the protocol it speaks has its own
+until the web stack (through the PHP client) has used it; the protocol it speaks has its own
 version ([neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
+
+## [0.2.0] — 2026-11-27
+
+The server of the NeuroMZ protocol **2.0** (neuromz-protocol 2.0.0), on
+the NeuroMZ library 2.2.0. **HTTP is removed completely**: the server's
+only listener is protocol 2, a binary protocol of its own over TCP; it
+answers an HTTP client with a protocol error and closes. Clients must speak
+protocol 2 (`neuromz` 2.3.0 or later). Design: [`docs/DESIGN.md`](docs/DESIGN.md)
+S1–S21.
+
+### Added
+- **The protocol 2.0, all of it**: the greeting (magic, version, nonce,
+  capabilities), the HELLO checked by its HMAC-SHA256 proof against the
+  tokens file's SHA-256 keys, and the server's own proof in WELCOME;
+  frames read and checked from their header; a thread per request, so a
+  connection carries several requests at once and gets their answers in
+  any order; uploads collected from DATA frames and checked against their
+  END (size and SHA-256), the size refused before the first byte when it is
+  too large; downloads and traces in DATA frames with their END;
+  subscriptions to jobs (numbered events replayed with `after`, live batch
+  events, PING when quiet, ABORT to unsubscribe); ABORT of uploads and
+  downloads; PING and PONG; idle and handshake timeouts; errors with the
+  protocol's numeric codes.
+- Inputs as raw float32 (`bin`) for `models.predict` and `models.trace`;
+  outputs as float32 with their shape.
+- Configuration: `[network] max_connections`, `idle_timeout_s`,
+  `handshake_timeout_s`; `[limits] max_frame_mb`,
+  `max_inflight_per_connection`.
+- Tests: the integration test drives the server with protocol 2 —
+  malformed frames, HTTP, a slow handshake, a 4 GiB frame, eight requests
+  in flight on one connection, a 0.1 store's metadata, mutated frames;
+  the conformance suite (25 areas) runs against it.
+
+### Changed
+- The tokens file is unchanged, but it is now the secret of the handshake
+  (its hashes are the keys): keep it readable by the server only.
+- Times in answers are ints (seconds since 1970); the store's metadata
+  keeps the model descriptions encoded (`desc_mp`); a 0.1 store is
+  described afresh once at the first start.
+- `[network] max_clients` is now `max_connections` (the old name still
+  works).
+- The log has a line per connection (its session, user, permissions,
+  client, or why it was refused) and request lines with the operation and
+  its result.
+
+### Removed
+- HTTP/1.1, CORS, Server-Sent Events, bearer tokens on requests.
+- `[network] keep_alive_s`, `cors_origins`, `[limits] max_json_kb`,
+  `header_timeout_s`, `body_timeout_s` (reported and ignored when a 0.1
+  file still has them).
 
 ## [0.1.0] — 2026-11-27
 
@@ -63,4 +113,5 @@ S1–S19.
 - **CI**: GCC, Clang and MSVC with warnings as errors; ASan + UBSan on
   Linux; CUDA builds on Linux and Windows.
 
+[0.2.0]: https://github.com/mzprog/neuromz-server/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mzprog/neuromz-server/releases/tag/v0.1.0

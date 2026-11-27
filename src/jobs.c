@@ -1,4 +1,4 @@
-/* jobs.c — the training queue (PROTOCOL.md §7).
+/* jobs.c — the training queue (PROTOCOL.md §12.4) and its events (§9).
  *
  * Jobs wait in submission order; max_concurrent worker threads take them.
  * Each worker selects its job's device for itself (nmz_backend_select_thread)
@@ -21,7 +21,8 @@ static const char *const k_state[] = {"queued", "running", "succeeded", "failed"
 typedef struct jevent {
     long id;
     char type[8];
-    char *data;
+    unsigned char *data; /* the event's data: an encoded map */
+    size_t n;
 } jevent;
 
 typedef struct job {
@@ -30,7 +31,8 @@ typedef struct job {
     unsigned owner_perms;
     int state, claimed, retry_alone, watchers;
     long long created, started, finished;
-    char *body; /* the request, parsed again by the worker */
+    unsigned char *body; /* the request (an encoded map), decoded again by the worker */
+    size_t body_n;
     char config[600];
     /* progress */
     int epoch, epochs, batch, batches, batches_done;
@@ -55,80 +57,82 @@ static plat_thread *g_workers;
 
 /* ------------------------------------------------------------ objects */
 
-static void num_or_null(nmzp_jw *w, const char *k, double v, int have) {
-    if (have && isfinite(v)) nmzp_jw_knum(w, k, v);
-    else nmzp_jw_knull(w, k);
+static void num_or_null(nmzp_mw *w, const char *k, double v, int have) {
+    if (have && isfinite(v)) nmzp_mw_kfloat(w, k, v);
+    else nmzp_mw_knil(w, k);
 }
 
-static void job_object(const job *j, nmzp_jw *w) { /* lock held */
-    char t[32];
-    nmzp_jw_obj(w);
-    nmzp_jw_kstr(w, "id", j->id);
-    nmzp_jw_kstr(w, "type", "train");
-    nmzp_jw_kstr(w, "state", k_state[j->state]);
-    nmzp_jw_kstr(w, "owner", j->owner);
-    nmzp_jw_kstr(w, "model", j->model);
-    nmzp_jw_kstr(w, "dataset", j->dataset);
-    nmzp_jw_kstr(w, "validation", j->validation[0] ? j->validation : NULL);
-    nmzp_jw_kstr(w, "device_requested", j->device_req);
-    nmzp_jw_kstr(w, "device", j->device[0] ? j->device : NULL);
-    nmzp_jw_kstr(w, "save", j->save);
-    nmzp_time_rfc3339(j->created, t);
-    nmzp_jw_kstr(w, "created", t);
-    if (j->started) nmzp_time_rfc3339(j->started, t);
-    nmzp_jw_kstr(w, "started", j->started ? t : NULL);
-    if (j->finished) nmzp_time_rfc3339(j->finished, t);
-    nmzp_jw_kstr(w, "finished", j->finished ? t : NULL);
-    nmzp_jw_kstr(w, "config", j->config[0] ? j->config : NULL);
-    nmzp_jw_key(w, "progress");
+static void time_or_nil(nmzp_mw *w, const char *k, long long t) {
+    if (t) nmzp_mw_kint(w, k, t);
+    else nmzp_mw_knil(w, k);
+}
+
+static void job_object(const job *j, nmzp_mw *w) { /* lock held */
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "id", j->id);
+    nmzp_mw_kstr(w, "type", "train");
+    nmzp_mw_kstr(w, "state", k_state[j->state]);
+    nmzp_mw_kstr(w, "owner", j->owner);
+    nmzp_mw_kstr(w, "model", j->model);
+    nmzp_mw_kstr(w, "dataset", j->dataset);
+    nmzp_mw_kstr(w, "validation", j->validation[0] ? j->validation : NULL);
+    nmzp_mw_kstr(w, "device_requested", j->device_req);
+    nmzp_mw_kstr(w, "device", j->device[0] ? j->device : NULL);
+    nmzp_mw_kstr(w, "save", j->save);
+    time_or_nil(w, "created", j->created);
+    time_or_nil(w, "started", j->started);
+    time_or_nil(w, "finished", j->finished);
+    nmzp_mw_kstr(w, "config", j->config[0] ? j->config : NULL);
+    nmzp_mw_key(w, "progress");
     if (j->started) {
-        nmzp_jw_obj(w);
-        nmzp_jw_kint(w, "epoch", j->epoch);
-        nmzp_jw_kint(w, "epochs", j->epochs);
-        nmzp_jw_kint(w, "batch", j->batch);
-        nmzp_jw_kint(w, "batches", j->batches);
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "epoch", j->epoch);
+        nmzp_mw_kint(w, "epochs", j->epochs);
+        nmzp_mw_kint(w, "batch", j->batch);
+        nmzp_mw_kint(w, "batches", j->batches);
         num_or_null(w, "loss", j->loss, j->epoch > 0 || j->batch > 0);
         num_or_null(w, "accuracy", j->acc, j->epoch > 0);
         num_or_null(w, "val_loss", j->vloss, j->epoch > 0);
         num_or_null(w, "val_accuracy", j->vacc, j->epoch > 0);
-        nmzp_jw_knum(w, "learning_rate", j->lr);
-        nmzp_jw_knum(w, "elapsed_s", j->state == J_RUNNING ? nmzp_clock() - j->t0 : j->elapsed);
-        nmzp_jw_end_obj(w);
+        nmzp_mw_kfloat(w, "learning_rate", j->lr);
+        nmzp_mw_kfloat(w, "elapsed_s", j->state == J_RUNNING ? nmzp_clock() - j->t0 : j->elapsed);
+        nmzp_mw_end_map(w);
     } else {
-        nmzp_jw_null(w);
+        nmzp_mw_nil(w);
     }
-    nmzp_jw_key(w, "result");
+    nmzp_mw_key(w, "result");
     if (j->has_result) {
-        nmzp_jw_obj(w);
-        nmzp_jw_kint(w, "epochs", j->res.epochs);
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "epochs", j->res.epochs);
         num_or_null(w, "loss", j->res.loss, 1);
         num_or_null(w, "accuracy", j->res.accuracy, 1);
         num_or_null(w, "val_loss", j->res.val_loss, 1);
         num_or_null(w, "val_accuracy", j->res.val_accuracy, 1);
-        nmzp_jw_kbool(w, "converged", j->res.converged);
-        nmzp_jw_kbool(w, "stopped", j->res.stopped);
-        nmzp_jw_kint(w, "best_epoch", j->res.best_epoch);
-        nmzp_jw_end_obj(w);
+        nmzp_mw_kbool(w, "converged", j->res.converged);
+        nmzp_mw_kbool(w, "stopped", j->res.stopped);
+        nmzp_mw_kint(w, "best_epoch", j->res.best_epoch);
+        nmzp_mw_end_map(w);
     } else {
-        nmzp_jw_null(w);
+        nmzp_mw_nil(w);
     }
-    nmzp_jw_key(w, "error");
+    nmzp_mw_key(w, "error");
     if (j->err_code[0]) {
-        nmzp_jw_obj(w);
-        nmzp_jw_kstr(w, "code", j->err_code);
-        nmzp_jw_kstr(w, "message", j->err_msg);
-        nmzp_jw_end_obj(w);
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "code", nmzp_error_code(j->err_code) ? nmzp_error_code(j->err_code) : NMZP_E_INTERNAL);
+        nmzp_mw_kstr(w, "name", j->err_code);
+        nmzp_mw_kstr(w, "message", j->err_msg);
+        nmzp_mw_end_map(w);
     } else {
-        nmzp_jw_null(w);
+        nmzp_mw_nil(w);
     }
-    nmzp_jw_kstr(w, "output_model", j->output_model[0] ? j->output_model : NULL);
-    if (j->gpu_peak_mb > 0) nmzp_jw_knum(w, "gpu_memory_peak_mb", j->gpu_peak_mb);
-    else nmzp_jw_knull(w, "gpu_memory_peak_mb");
-    nmzp_jw_end_obj(w);
+    nmzp_mw_kstr(w, "output_model", j->output_model[0] ? j->output_model : NULL);
+    if (j->gpu_peak_mb > 0) nmzp_mw_kfloat(w, "gpu_memory_peak_mb", j->gpu_peak_mb);
+    else nmzp_mw_knil(w, "gpu_memory_peak_mb");
+    nmzp_mw_end_map(w);
 }
 
-/* a numbered event (lock held); data = JSON text */
-static void push_event(job *j, const char *type, const char *data) {
+/* a numbered event (lock held); data = an encoded map */
+static void push_event(job *j, const char *type, const void *data, size_t n) {
     if (j->n_ev == j->cap_ev) {
         int nc = j->cap_ev ? j->cap_ev * 2 : 16;
         jevent *ne = realloc(j->ev, (size_t)nc * sizeof *ne);
@@ -138,22 +142,20 @@ static void push_event(job *j, const char *type, const char *data) {
     }
     j->ev[j->n_ev].id = j->n_ev + 1;
     snprintf(j->ev[j->n_ev].type, sizeof j->ev[j->n_ev].type, "%s", type);
-    {
-        size_t n = strlen(data) + 1;
-        if (!(j->ev[j->n_ev].data = malloc(n))) return;
-        memcpy(j->ev[j->n_ev].data, data, n);
-    }
+    if (!(j->ev[j->n_ev].data = malloc(n ? n : 1))) return;
+    memcpy(j->ev[j->n_ev].data, data, n);
+    j->ev[j->n_ev].n = n;
     j->n_ev++;
     plat_cond_broadcast(&g_events);
 }
 
 static void push_state(job *j, const char *type) { /* lock held */
     nmzp_buf b;
-    nmzp_jw w;
+    nmzp_mw w;
     nmzp_buf_init(&b);
-    nmzp_jw_init(&w, &b);
+    nmzp_mw_init(&w, &b);
     job_object(j, &w);
-    if (!b.oom) push_event(j, type, b.data);
+    if (!nmzp_mw_done(&w)) push_event(j, type, b.data, b.len);
     nmzp_buf_free(&b);
     log_line(j->state == J_FAILED ? LOG_WARN : LOG_INFO, "job",
              "id=%s state=%s model=%s dataset=%s device=%s save=%s user=%s%s%s", j->id, k_state[j->state], j->model,
@@ -186,7 +188,7 @@ static void finish(job *j, int state) { /* lock held */
 }
 
 static void fail_job(job *j, const api_error *e) { /* lock held */
-    snprintf(j->err_code, sizeof j->err_code, "%s", e->code);
+    snprintf(j->err_code, sizeof j->err_code, "%s", api_error_name(e));
     snprintf(j->err_msg, sizeof j->err_msg, "%s", e->message);
     finish(j, J_FAILED);
 }
@@ -196,10 +198,10 @@ static void fail_job(job *j, const api_error *e) { /* lock held */
 static int on_epoch(const nmz_epoch_info *info, void *ud) {
     job *j = (job *)ud;
     nmzp_buf b;
-    nmzp_jw w;
+    nmzp_mw w;
     int stop;
     nmzp_buf_init(&b);
-    nmzp_jw_init(&w, &b);
+    nmzp_mw_init(&w, &b);
     plat_lock(&g_mu);
     j->epoch = info->epoch;
     j->loss = info->loss;
@@ -207,18 +209,18 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     j->vloss = info->val_loss;
     j->vacc = info->val_accuracy;
     j->lr = info->learning_rate;
-    nmzp_jw_obj(&w);
-    nmzp_jw_kint(&w, "epoch", info->epoch);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "epoch", info->epoch);
     num_or_null(&w, "loss", info->loss, 1);
     num_or_null(&w, "accuracy", info->accuracy, 1);
     num_or_null(&w, "val_loss", info->val_loss, 1);
     num_or_null(&w, "val_accuracy", info->val_accuracy, 1);
-    nmzp_jw_knum(&w, "learning_rate", info->learning_rate);
-    nmzp_jw_kint(&w, "clipped_batches", info->clipped_batches);
-    nmzp_jw_kbool(&w, "improved", info->improved);
-    nmzp_jw_knum(&w, "elapsed_s", nmzp_clock() - j->t0);
-    nmzp_jw_end_obj(&w);
-    if (!b.oom) push_event(j, "epoch", b.data);
+    nmzp_mw_kfloat(&w, "learning_rate", info->learning_rate);
+    nmzp_mw_kint(&w, "clipped_batches", info->clipped_batches);
+    nmzp_mw_kbool(&w, "improved", info->improved);
+    nmzp_mw_kfloat(&w, "elapsed_s", nmzp_clock() - j->t0);
+    nmzp_mw_end_map(&w);
+    if (!nmzp_mw_done(&w)) push_event(j, "epoch", b.data, b.len);
     stop = j->cancel || g_stopping;
     plat_unlock(&g_mu);
     nmzp_buf_free(&b);
@@ -249,18 +251,17 @@ static void run_job(job *j) {
     nmz_dataset *ds = NULL, *vds = NULL;
     nmz_train_opts o;
     nmz_train_result res;
-    nmzp_json *req = NULL;
+    nmzp_val *req = NULL;
     char path[CFG_PATH], used[8], storage[8];
     long version, limit = 0;
     int header = -1, hb, on_gpu = 0, requeue = 0;
-    double d;
     nmz_status s;
     user owner;
     memset(&e, 0, sizeof e);
     memset(&res, 0, sizeof res);
     snprintf(owner.name, sizeof owner.name, "%s", j->owner);
     owner.perms = j->owner_perms;
-    req = nmzp_json_parse(j->body, strlen(j->body), 64, NULL, 0);
+    req = nmzp_decode(j->body, j->body_n, NULL, 0);
     if (work_device(j->device_req, used, sizeof used, &e)) goto failed;
     on_gpu = !strcmp(used, "cuda");
     plat_lock(&g_mu);
@@ -270,8 +271,11 @@ static void run_job(job *j) {
     if (store_model_file(j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e)) goto failed;
     o = *nmz_net_train_config(net);
     if (work_options(req, &o, &e)) goto failed;
-    if (nmzp_json_get_num(req, "limit", &d) && d > 0) limit = (long)d;
-    if (nmzp_json_get_bool(req, "header", &hb)) header = hb;
+    {
+        long long lv;
+        if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
+    }
+    if (nmzp_get_bool(req, "header", &hb)) header = hb;
     if (work_data(net, j->dataset, (int)limit, header, o.seq_len, &ds, &e)) goto failed;
     if (j->validation[0] && work_data(net, j->validation, 0, header, o.seq_len, &vds, &e)) goto failed;
     {
@@ -292,7 +296,7 @@ static void run_job(job *j) {
         requeue = g_running_gpu > 1 && !j->retry_alone && !j->cancel;
         plat_unlock(&g_mu);
         if (requeue) goto done; /* wait for the GPU to be free, then once more */
-        api_fail(&e, 507, "out_of_memory", "%s", nmz_last_error());
+        api_fail(&e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
         goto failed;
     }
     if (s != NMZ_OK) {
@@ -325,7 +329,7 @@ static void run_job(job *j) {
     goto done;
 failed:
     plat_lock(&g_mu);
-    if (j->cancel && j->state == J_RUNNING && !e.code[0]) finish(j, J_CANCELLED);
+    if (j->cancel && j->state == J_RUNNING && !e.code) finish(j, J_CANCELLED);
     else fail_job(j, &e);
     plat_unlock(&g_mu);
 done:
@@ -350,7 +354,7 @@ done:
     nmz_dataset_free(ds);
     nmz_dataset_free(vds);
     nmz_net_free(net);
-    nmzp_json_free(req);
+    nmzp_val_free(req);
 }
 
 /* the oldest runnable job (lock held) */
@@ -414,6 +418,13 @@ void jobs_stop(void) {
     free(g_workers);
     g_workers = NULL;
     plat_lock(&g_mu);
+    for (i = 0; i < 100; i++) { /* subscriptions see the end and leave (10 s at most) before the jobs go */
+        int watched = 0;
+        for (j = g_jobs; j; j = j->next) watched += j->watchers;
+        if (!watched) break;
+        plat_cond_broadcast(&g_events);
+        plat_cond_wait(&g_events, &g_mu, 100);
+    }
     while (g_jobs) {
         j = g_jobs;
         g_jobs = j->next;
@@ -432,74 +443,46 @@ int jobs_running_on_gpu(void) {
 
 /* ------------------------------------------------------------ the API */
 
-int jobs_submit(const nmzp_json *req, const user *u, nmzp_jw *w, api_error *e) {
-    const char *type = nmzp_json_get_str(req, "type"), *model = nmzp_json_get_str(req, "model");
-    const char *dataset = nmzp_json_get_str(req, "dataset"), *validation = nmzp_json_get_str(req, "validation");
-    const char *device = nmzp_json_get_str(req, "device"), *save = nmzp_json_get_str(req, "save");
+int jobs_submit(const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e) {
+    const char *model = nmzp_get_str(req, "model");
+    const char *dataset = nmzp_get_str(req, "dataset"), *validation = nmzp_get_str(req, "validation");
+    const char *device = nmzp_get_str(req, "device"), *save = nmzp_get_str(req, "save");
     char path[CFG_PATH], format[16], labels[CFG_PATH], storage[8];
     long version;
     nmz_train_opts probe = nmz_train_defaults();
     nmzp_buf body;
-    nmzp_jw bw;
+    nmzp_mw bw;
     job *j, *it;
     int queued = 0, writes;
-    if (type && strcmp(type, "train")) return api_fail(e, 400, "bad_request", "type must be \"train\"");
-    if (!model || !dataset) return api_fail(e, 400, "bad_request", "\"model\" and \"dataset\" are required");
+    if (!model || !dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" and \"dataset\" are required");
     if (!nmzp_name_valid(model) || !nmzp_name_valid(dataset) || (validation && !nmzp_name_valid(validation)))
-        return api_fail(e, 400, "invalid_name", "a model or dataset name is not valid");
+        return api_fail(e, NMZP_E_INVALID_NAME, "a model or dataset name is not valid");
     if (!device) device = g_srv.cfg.backend;
     if (strcmp(device, "auto") && strcmp(device, "cpu") && strcmp(device, "cuda"))
-        return api_fail(e, 400, "bad_request", "device must be auto, cpu or cuda");
+        return api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
     if (!strcmp(device, "cuda") && !g_srv.cuda_usable)
-        return api_fail(e, 503, "unavailable", "the cuda device is not available on this server: %s", g_srv.cuda_reason);
+        return api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
     if (!save) save = g_srv.cfg.default_save;
-    if (strcmp(save, "server") && strcmp(save, "client")) return api_fail(e, 400, "bad_request", "save must be server or client");
+    if (strcmp(save, "server") && strcmp(save, "client")) return api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
     if (!strcmp(save, "server") ? !g_srv.cfg.allow_server : !g_srv.cfg.allow_client)
-        return api_fail(e, 403, "save_not_allowed", "this server does not allow save=%s", save);
+        return api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
     if (store_model_file(model, path, sizeof path, &version, storage, e)) return -1;
     if (store_dataset_files(dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
     if (validation && store_dataset_files(validation, path, sizeof path, format, sizeof format, labels, sizeof labels, e))
         return -1;
     if (work_options(req, &probe, e)) return -1; /* the options are checked now, applied by the worker */
-    if (!(j = calloc(1, sizeof *j))) return api_fail(e, 500, "internal", "out of memory");
-    /* the worker reads the request again: keep it as text */
+    if (!(j = calloc(1, sizeof *j))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    /* the worker decodes the request again: keep it, encoded */
     nmzp_buf_init(&body);
-    nmzp_jw_init(&bw, &body);
-    nmzp_jw_obj(&bw);
-    if (nmzp_json_get(req, "options")) {
-        const nmzp_json *op = nmzp_json_get(req, "options");
-        size_t k;
-        nmzp_jw_key(&bw, "options");
-        nmzp_jw_obj(&bw);
-        for (k = 0; k < op->n; k++) {
-            const nmzp_json *v = op->items[k];
-            if (v->type == NMZP_JSON_NUMBER) nmzp_jw_knum(&bw, v->key, v->number);
-            else if (v->type == NMZP_JSON_STRING) nmzp_jw_kstr(&bw, v->key, v->string);
-            else if (v->type == NMZP_JSON_TRUE || v->type == NMZP_JSON_FALSE) nmzp_jw_kbool(&bw, v->key, v->type == NMZP_JSON_TRUE);
-        }
-        nmzp_jw_end_obj(&bw);
-    }
-    if (nmzp_json_get(req, "args")) {
-        const nmzp_json *a = nmzp_json_get(req, "args");
-        size_t k;
-        nmzp_jw_key(&bw, "args");
-        nmzp_jw_arr(&bw);
-        for (k = 0; k < a->n; k++) nmzp_jw_str(&bw, nmzp_json_str(a->items[k]) ? nmzp_json_str(a->items[k]) : "");
-        nmzp_jw_end_arr(&bw);
-    }
-    {
-        double d;
-        int b;
-        if (nmzp_json_get_num(req, "limit", &d)) nmzp_jw_knum(&bw, "limit", d);
-        if (nmzp_json_get_bool(req, "header", &b)) nmzp_jw_kbool(&bw, "header", b);
-    }
-    nmzp_jw_end_obj(&bw);
-    if (body.oom) {
+    nmzp_mw_init(&bw, &body);
+    nmzp_mw_val(&bw, req);
+    if (nmzp_mw_done(&bw)) {
         nmzp_buf_free(&body);
         free(j);
-        return api_fail(e, 500, "internal", "out of memory");
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
-    j->body = body.data;
+    j->body = (unsigned char *)body.data;
+    j->body_n = body.len;
     snprintf(j->owner, sizeof j->owner, "%s", u->name);
     j->owner_perms = u->perms;
     snprintf(j->model, sizeof j->model, "%s", model);
@@ -515,7 +498,7 @@ int jobs_submit(const nmzp_json *req, const user *u, nmzp_jw *w, api_error *e) {
         plat_unlock(&g_mu);
         free(j->body);
         free(j);
-        return api_fail(e, 429, "queue_full", "%d jobs are waiting already; try again later", queued);
+        return api_fail(e, NMZP_E_QUEUE_FULL, "%d jobs are waiting already; try again later", queued);
     }
     snprintf(j->id, sizeof j->id, "j%d", ++g_seq);
     /* a job that will write the model claims it (one writer at a time) */
@@ -538,38 +521,38 @@ int jobs_submit(const nmzp_json *req, const user *u, nmzp_jw *w, api_error *e) {
     return 0;
 }
 
-int jobs_json(const char *id, nmzp_jw *w, api_error *e) {
+int jobs_json(const char *id, nmzp_mw *w, api_error *e) {
     job *j;
     plat_lock(&g_mu);
     j = find(id);
     if (j) job_object(j, w);
     plat_unlock(&g_mu);
-    return j ? 0 : api_fail(e, 404, "not_found", "no job %s", id);
+    return j ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
 }
 
-void jobs_list_json(const char *state, nmzp_jw *w) {
+void jobs_list_json(const char *state, nmzp_mw *w) {
     job *j;
-    nmzp_jw_obj(w);
-    nmzp_jw_key(w, "items");
-    nmzp_jw_arr(w);
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "items");
+    nmzp_mw_arr(w);
     plat_lock(&g_mu);
     for (j = g_jobs; j; j = j->next)
         if (!state || !*state || !strcmp(state, k_state[j->state])) job_object(j, w);
     plat_unlock(&g_mu);
-    nmzp_jw_end_arr(w);
-    nmzp_jw_end_obj(w);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_end_map(w);
 }
 
-int jobs_cancel(const char *id, const user *u, nmzp_jw *w, api_error *e) {
+int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
     int r = 0;
     plat_lock(&g_mu);
     j = find(id);
-    if (!j) r = api_fail(e, 404, "not_found", "no job %s", id);
+    if (!j) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
     else if (!(u->perms & PERM_ADMIN) && strcmp(u->name, j->owner))
-        r = api_fail(e, 403, "forbidden", "the job %s belongs to %s", id, j->owner);
+        r = api_fail(e, NMZP_E_FORBIDDEN, "the job %s belongs to %s", id, j->owner);
     else if (j->state != J_QUEUED && j->state != J_RUNNING)
-        r = api_fail(e, 409, "conflict", "the job %s has already %s", id, k_state[j->state]);
+        r = api_fail(e, NMZP_E_CONFLICT, "the job %s has already %s", id, k_state[j->state]);
     else {
         j->cancel = 1;
         if (j->state == J_QUEUED) finish(j, J_CANCELLED);
@@ -587,8 +570,8 @@ int jobs_model_file(const char *id, char *path, size_t n, api_error *e) {
     j = find(id);
     if (j) snprintf(out, sizeof out, "%s", j->output_model);
     plat_unlock(&g_mu);
-    if (!j) return api_fail(e, 404, "not_found", "no job %s", id);
-    if (!out[0]) return api_fail(e, 404, "not_found", "the job %s has no trained model", id);
+    if (!j) return api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
+    if (!out[0]) return api_fail(e, NMZP_E_NOT_FOUND, "the job %s has no trained model", id);
     return store_model_file(out, path, n, NULL, NULL, e);
 }
 
@@ -607,58 +590,118 @@ void jobs_sweep(long long now) {
     plat_unlock(&g_mu);
 }
 
-/* ------------------------------------------------------- the stream */
+/* ------------------------------------------------------ subscriptions */
 
-int jobs_stream(const char *id, long last_id, nmzp_socket s, const char *headers, api_error *e) {
+/* an EVENT payload: {"event", "seq", "data"}, the data already encoded */
+static int event_payload(nmzp_buf *b, const char *type, long seq, const void *data, size_t n) {
+    nmzp_mw w;
+    nmzp_buf_clear(b);
+    nmzp_mw_init(&w, b);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "event", type);
+    nmzp_mw_kint(&w, "seq", seq);
+    nmzp_mw_key(&w, "data");
+    nmzp_mw_raw(&w, data, n);
+    nmzp_mw_end_map(&w);
+    return nmzp_mw_done(&w);
+}
+
+static int batch_payload(nmzp_buf *b, const job *j) { /* lock held */
+    nmzp_buf d;
+    nmzp_mw w;
+    int r;
+    nmzp_buf_init(&d);
+    nmzp_mw_init(&w, &d);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "epoch", j->epoch + 1);
+    nmzp_mw_kint(&w, "batch", j->batch);
+    nmzp_mw_kint(&w, "batches", j->batches);
+    num_or_null(&w, "loss", j->loss, 1);
+    nmzp_mw_kfloat(&w, "learning_rate", j->lr);
+    nmzp_mw_end_map(&w);
+    r = nmzp_mw_done(&w) || event_payload(b, "batch", 0, d.data, d.len);
+    nmzp_buf_free(&d);
+    return r;
+}
+
+int jobs_subscribe(const char *id, long long after, sub_sink *s, api_error *e) {
     job *j;
-    nmzp_buf b;
+    nmzp_buf b, head;
+    nmzp_mw w;
     long sent_seq = -1;
-    double last_send = nmzp_clock(), last_batch = 0;
-    int sent = 0, done = 0;
+    int sent = 0, r = 0;
+    double last_send, last_batch = 0;
     plat_lock(&g_mu);
     j = find(id);
     if (!j) {
         plat_unlock(&g_mu);
-        return api_fail(e, 404, "not_found", "no job %s", id);
+        api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
+        return 1; /* the caller answers with the error */
     }
     j->watchers++;
     nmzp_buf_init(&b);
-    nmzp_buf_printf(&b,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n"
-                    "Connection: close\r\nX-NeuroMZ-Protocol: %s\r\n%s\r\nretry: 2000\n\n",
-                    NMZP_PROTOCOL, headers ? headers : "");
-    while (sent < j->n_ev && j->ev[sent].id <= last_id) sent++;
-    for (;;) {
+    nmzp_buf_init(&head);
+    nmzp_mw_init(&w, &head);
+    nmzp_mw_map(&w);
+    nmzp_mw_key(&w, "job");
+    job_object(j, &w);
+    nmzp_mw_end_map(&w);
+    while (sent < j->n_ev && j->ev[sent].id <= after) sent++;
+    sent_seq = j->batch_seq; /* live batch events from now on */
+    plat_unlock(&g_mu);
+    if (nmzp_mw_done(&w) || s->send(s->user, NMZP_RESPONSE, NMZP_MORE, head.data, head.len)) r = -1;
+    nmzp_buf_free(&head);
+    last_send = nmzp_clock();
+    plat_lock(&g_mu);
+    while (!r) {
         double now;
-        while (sent < j->n_ev) {
-            char idbuf[24];
-            snprintf(idbuf, sizeof idbuf, "%ld", j->ev[sent].id);
-            nmzp_sse_write(&b, j->ev[sent].type, idbuf, j->ev[sent].data);
-            if (!strcmp(j->ev[sent].type, "end")) done = 1;
+        if (*s->abort) { /* unsubscribed (ABORT), or the connection is closing */
+            r = 1;
+            break;
+        }
+        if (sent < j->n_ev) { /* the numbered events, in order; the payload is built under the lock */
+            int last = !strcmp(j->ev[sent].type, "end");
+            int bad = event_payload(&b, j->ev[sent].type, j->ev[sent].id, j->ev[sent].data, j->ev[sent].n);
             sent++;
-        }
-        now = nmzp_clock();
-        if (!done && j->state == J_RUNNING && j->batch_seq != sent_seq && now - last_batch >= 0.25) {
-            nmzp_buf_printf(&b, "event: batch\ndata: {\"epoch\":%d,\"batch\":%d,\"batches\":%d,\"loss\":%.9g,\"learning_rate\":%.9g}\n\n",
-                            j->epoch + 1, j->batch, j->batches, isfinite(j->loss) ? j->loss : 0.0, j->lr);
-            sent_seq = j->batch_seq;
-            last_batch = now;
-        }
-        if (!b.len && now - last_send >= 15) nmzp_buf_str(&b, ": ping\n\n");
-        if (b.len) {
-            int r;
             plat_unlock(&g_mu);
-            r = nmzp_send_all(s, b.data, b.len);
-            nmzp_buf_clear(&b);
+            if (bad || s->send(s->user, NMZP_EVENT, last ? 0 : NMZP_MORE, b.data, b.len)) r = -1;
             last_send = nmzp_clock();
             plat_lock(&g_mu);
-            if (r) break; /* the client went away */
+            if (last) break; /* the subscription's last frame went out */
+            continue;
         }
-        if (done || g_srv.stop || g_stopping) break;
+        now = nmzp_clock();
+        if (j->state == J_RUNNING && j->batch_seq != sent_seq && now - last_batch >= 0.25) { /* live: at most 4 a second */
+            int bad = batch_payload(&b, j);
+            sent_seq = j->batch_seq;
+            last_batch = now;
+            plat_unlock(&g_mu);
+            if (bad || s->send(s->user, NMZP_EVENT, NMZP_MORE, b.data, b.len)) r = -1;
+            last_send = nmzp_clock();
+            plat_lock(&g_mu);
+            continue;
+        }
+        if (now - last_send >= 30) { /* quiet: a PING shows whether the client is still there */
+            plat_unlock(&g_mu);
+            if (s->ping && s->ping(s->user)) r = -1;
+            last_send = nmzp_clock();
+            plat_lock(&g_mu);
+            continue;
+        }
+        if (g_stopping && j->state != J_RUNNING && j->state != J_QUEUED && sent >= j->n_ev) {
+            r = 2; /* stopping, and nothing more will come */
+            break;
+        }
         plat_cond_wait(&g_events, &g_mu, j->state == J_RUNNING ? 250 : 1000);
     }
     j->watchers--;
+    plat_cond_broadcast(&g_events);
     plat_unlock(&g_mu);
     nmzp_buf_free(&b);
-    return 0;
+    if (r == 2) {
+        api_fail(e, NMZP_E_SHUTTING_DOWN, "the server is stopping");
+        return 1;
+    }
+    if (r == 1) api_fail(e, NMZP_E_CANCELLED, "unsubscribed");
+    return r;
 }

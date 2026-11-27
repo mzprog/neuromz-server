@@ -8,16 +8,18 @@
 #   sudo chown root:neuromz /etc/neuromz/tokens.conf && sudo chmod 640 /etc/neuromz/tokens.conf
 #   sudo install -m 644 dist/neuromz-server.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now neuromz-server
-#   journalctl -u neuromz-server -f              # the log (one line per request and job event)
+#   journalctl -u neuromz-server -f              # the log (one line per connection, request and job event)
 #
 # Models and datasets go to /var/lib/neuromz (StateDirectory: the server uses
 # it when the configuration does not name other directories); the tokens
 # file defaults to /etc/neuromz/tokens.conf (ConfigurationDirectory). The
-# server listens on 127.0.0.1:8470 unless server.conf says otherwise; put a
-# reverse proxy in front for TLS (README).
+# server listens on 127.0.0.1:8470 (protocol 2, TCP) unless server.conf says
+# otherwise; there is no TLS yet: other machines reach it on a trusted
+# network, through an SSH tunnel or a VPN (README, "On a network"). The
+# tokens file is the secret of the handshake: keep it 640 root:neuromz.
 
 [Unit]
-Description=NeuroMZ server (models, training and inference jobs over HTTP)
+Description=NeuroMZ server (models, training and inference jobs over the NeuroMZ protocol 2)
 Documentation=https://github.com/mzprog/neuromz-server
 After=network-online.target
 Wants=network-online.target

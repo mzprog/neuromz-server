@@ -12,8 +12,7 @@
 typedef struct server_config {
     /* [network] */
     char bind[64];
-    int port, max_clients, keep_alive_s;
-    char cors_origins[512];
+    int port, max_connections, idle_timeout_s, handshake_timeout_s;
     /* [auth] */
     int auth_enabled;
     char tokens_file[CFG_PATH];
@@ -27,7 +26,7 @@ typedef struct server_config {
     /* [jobs] */
     int max_concurrent, queue_size, keep_finished_hours;
     /* [limits] */
-    int max_upload_mb, max_json_kb, max_layer_size, max_epochs, header_timeout_s, body_timeout_s;
+    int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs;
     /* [trace] */
     int trace_enabled, trace_max_events;
     /* [logging] */
@@ -55,6 +54,8 @@ void config_print(const server_config *c, FILE *f);
 void config_example(FILE *f);
 /* Parse INI text into c (for the tests): 0 = ok. `name` labels messages. */
 int config_parse_text(server_config *c, const char *text, const char *name, char *err, size_t errn);
+/* keys of 0.1 that 0.2 renamed or removed, met while loading: one line each ("" = none) */
+const char *config_warnings(void);
 /* the directory the default state lives in (models, datasets, tokens) */
 void config_state_dir(char *out, size_t n);
 
