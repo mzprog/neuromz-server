@@ -10,6 +10,9 @@
  *      running); cancelling a queued job
  *   5. a restart: server models and datasets survive, client models do not
  *   6. the structured log: a line per request and per job event
+ *   7. fuzz: mutated API requests (JSON bodies, heads, chunked bodies,
+ *      uploads) against the live server — NMZS_FUZZ=N requests (default
+ *      300; CI's sanitizer builds send more) — then it must still answer
  *   --gpu: jobs on the GPU (exit 77 = skipped when the server has none) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,6 +140,21 @@ static int raw(const char *data, size_t n, int read_back) {
 
 static int server_alive(void) { return status_of(NULL, "GET", "/v1/health", NULL) == 200; }
 
+static void remove_in(const char *name, void *dir) {
+    char full[1200];
+    if (!plat_join(full, sizeof full, (const char *)dir, name)) plat_remove(full);
+}
+
+/* send raw bytes and read until the server answers or closes, at most ms */
+static void raw_quick(const char *data, size_t n, int ms) {
+    char err[200], buf[4096];
+    nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
+    if (s == NMZP_NO_SOCKET) return;
+    nmzp_send_all(s, data, n);
+    if (ms > 0) nmzp_recv(s, buf, sizeof buf, ms);
+    nmzp_close(s);
+}
+
 /* --------------------------------------------------------------- tests */
 
 static void t_malformed(void) {
@@ -165,6 +183,14 @@ static void t_malformed(void) {
     }
     CHECK(raw("POST /v1/models HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 66, 1) == 400,
           "a malformed chunked body");
+    { /* sizes are checked before the library builds anything */
+        nmzp_response r;
+        int st = req(g_admin, "POST", "/v1/models", NULL, "{\"name\":\"it-huge\",\"args\":[\"2\",\"1000000:relu\",\"1\"]}",
+                     0, &r);
+        CHECK(st == 422 && r.body.data && strstr(r.body.data, "max_layer_size"), "a layer of a million units: %d", st);
+        nmzp_response_free(&r);
+        CHECK(status_of(g_admin, "GET", "/v1/models/it-huge", NULL) == 404, "a refused model is not stored");
+    }
     CHECK(server_alive(), "the server survived the malformed requests");
 }
 
@@ -198,6 +224,92 @@ static void t_concurrent_clients(void) {
 }
 
 static const char k_xor[] = "0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
+
+/* ------------------------------------------------------------------ fuzz */
+
+static unsigned long long g_rng = 88172645463325252ULL;
+static unsigned rnd(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 7;
+    g_rng ^= g_rng << 17;
+    return (unsigned)(g_rng >> 16);
+}
+
+/* valid requests of every kind, as the seeds of the mutations */
+static size_t fuzz_seed(int k, char *out, size_t cap) {
+    static const char *const bodies[][3] = {
+        {"POST", "/v1/models", "{\"name\":\"fz-a\",\"args\":[\"2\",\"4\",\"1\"],\"overwrite\":true}"},
+        {"POST", "/v1/models",
+         "{\"name\":\"fz-b\",\"input\":\"2\",\"layers\":[\"4:tanh\",\"1:sigmoid\"],\"loss\":\"mse\","
+         "\"options\":{\"lr\":0.5,\"batch\":4},\"save\":\"client\",\"overwrite\":true}"},
+        {"POST", "/v1/models", "{\"name\":\"fz-t\",\"args\":[\"text\",\"embed:4\",\"gru:8\",\"vocab\",\"--data\",\"fz-txt\"]}"},
+        {"POST", "/v1/jobs",
+         "{\"type\":\"train\",\"model\":\"it-xor\",\"dataset\":\"it-xor\",\"save\":\"client\","
+         "\"options\":{\"epochs\":3,\"lr\":0.5}}"},
+        {"POST", "/v1/jobs", "{\"type\":\"train\",\"model\":\"it-xor\",\"dataset\":\"it-xor\",\"args\":[\"--epochs\",\"2\"]}"},
+        {"POST", "/v1/models/it-xor/predict", "{\"inputs\":[[1,0],[0,1]]}"},
+        {"POST", "/v1/models/it-xor/predict", "{\"dataset\":\"it-xor\",\"sample\":2}"},
+        {"POST", "/v1/models/it-xor/test", "{\"dataset\":\"it-xor\",\"limit\":0}"},
+        {"POST", "/v1/models/it-xor/trace", "{\"inputs\":[1,0],\"target\":[1]}"},
+        {"POST", "/v1/models/fz-t/generate", "{\"count\":2,\"length\":8,\"seed\":3,\"temperature\":0.8}"},
+        {"POST", "/v1/datasets", "{\"name\":\"fz-p\",\"path\":\"../../etc/passwd\",\"format\":\"text\"}"},
+        {"PUT", "/v1/datasets/fz-d?format=csv&overwrite=true", "0,0,0\n0,1,1\n1,0,1\n1,1,0\n"},
+        {"PUT", "/v1/datasets/fz-txt?format=text&overwrite=true", "anna\nbob\ncarla\ndavid\n"},
+        {"PUT", "/v1/models/fz-m/file?overwrite=true", "\x89NMZ\r\n\x1a\n\x02\x00\x00\x00garbage"},
+        {"GET", "/v1/jobs?state=running&access_token=it-admin-token-0123456789abcdef", NULL},
+        {"GET", "/v1/jobs/j1/events", NULL},
+        {"DELETE", "/v1/models/fz-a", NULL},
+        {"OPTIONS", "/v1/models", NULL},
+    };
+    const int nb = (int)(sizeof bodies / sizeof bodies[0]);
+    const char *m = bodies[k % nb][0], *path = bodies[k % nb][1], *body = bodies[k % nb][2];
+    int w;
+    if (k % (nb + 1) == nb) { /* a chunked body */
+        const char *js = "{\"name\":\"fz-c\",\"args\":[\"2\",\"3\",\"1\"],\"overwrite\":true}";
+        w = snprintf(out, cap,
+                     "POST /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: "
+                     "application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n",
+                     g_admin, (unsigned)strlen(js), js);
+    } else if (body) {
+        w = snprintf(out, cap,
+                     "%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\n"
+                     "Content-Length: %u\r\n\r\n%s",
+                     m, path, g_admin, m[0] == 'P' && m[1] == 'U' ? "application/octet-stream" : "application/json",
+                     (unsigned)strlen(body), body);
+    } else {
+        w = snprintf(out, cap, "%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nOrigin: http://x\r\n\r\n", m,
+                     path, g_admin);
+    }
+    return w > 0 && (size_t)w < cap ? (size_t)w : 0;
+}
+
+static void t_fuzz(void) {
+    static const char k_ins[] = "\r\n:{}[]\",\\0x;%-9e.";
+    char buf[1400];
+    const char *env = getenv("NMZS_FUZZ");
+    int iters = env && atoi(env) > 0 ? atoi(env) : 300, i;
+    for (i = 0; i < iters; i++) {
+        size_t n = fuzz_seed((int)(rnd() % 1000), buf, sizeof buf - 64);
+        int m, muts = (int)(rnd() % 6);
+        for (m = 0; m < muts && n; m++) {
+            unsigned op = rnd() % 4;
+            size_t at = rnd() % n;
+            if (op == 0) buf[at] = (char)rnd(); /* flip a byte */
+            else if (op == 1) memmove(buf + at, buf + at + 1, n - at - 1), n--; /* delete */
+            else if (op == 2 && n + 1 < sizeof buf) { /* insert */
+                memmove(buf + at + 1, buf + at, n - at);
+                buf[at] = k_ins[rnd() % (sizeof k_ins - 1)];
+                n++;
+            } else {
+                n = at; /* truncate */
+            }
+        }
+        /* read the answer (or give up quickly), or hang up at once */
+        raw_quick(buf, n, rnd() % 3 ? 400 : 0);
+    }
+    CHECK(server_alive(), "the server survived %d mutated requests", iters);
+    printf("fuzz: %d mutated requests, the server still answers\n", iters);
+}
 
 static void make_xor(const char *name) {
     char body[200];
@@ -325,7 +437,7 @@ static void t_restart(void) {
     nmzp_json_get_num(j, "version", &v1);
     nmzp_json_free(j);
     proc_stop(&g_proc);
-    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    CHECK(start_server("storage.max_model_mb", "1") == 0, "the server starts again (with max_model_mb = 1)");
     CHECK(model_storage("it-xor", st, sizeof st) == 0 && !strcmp(st, "server"), "a server model survives a restart");
     j = get_json("/v1/models/it-xor");
     nmzp_json_get_num(j, "version", &v2);
@@ -334,6 +446,13 @@ static void t_restart(void) {
     CHECK(model_storage("it-client", st, sizeof st) != 0, "a client model does not survive a restart");
     CHECK(status_of(g_admin, "GET", "/v1/datasets/it-xor", NULL) == 200, "datasets survive a restart");
     CHECK(status_of(g_reader, "GET", "/v1/models", NULL) == 200, "the tokens still work");
+    { /* 361 k parameters = 1.4 MiB of weights: refused once built, before it is stored */
+        nmzp_response r;
+        int code = req(g_admin, "POST", "/v1/models", NULL, "{\"name\":\"it-big\",\"args\":[\"600\",\"600\",\"1\"]}", 0, &r);
+        CHECK(code == 413 && r.body.data && strstr(r.body.data, "max_model_mb"), "a model over max_model_mb: %d", code);
+        nmzp_response_free(&r);
+        CHECK(status_of(g_admin, "GET", "/v1/models/it-big", NULL) == 404, "and it is not stored");
+    }
 }
 
 static void t_log(void) {
@@ -473,6 +592,7 @@ int main(int argc, char **argv) {
             snprintf(dirs[1], sizeof dirs[1], "%s", sets);
             for (d = 0; d < 2; d++) {
                 plat_mkdirs(dirs[d]);
+                plat_list_dir(dirs[d], "", remove_in, dirs[d]); /* a failed run must not leave models behind */
             }
         }
     }
@@ -524,6 +644,7 @@ int main(int argc, char **argv) {
     t_cancel_queued();
     t_restart();
     t_log();
+    t_fuzz();
     CHECK(server_alive(), "the server is still up");
     proc_stop(&g_proc);
     printf("%d checks, %d failed\n", g_checks, g_fails);
