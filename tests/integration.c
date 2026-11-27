@@ -358,7 +358,7 @@ static void t_concurrent_jobs(void) {
         done = 0;
         for (i = 0; i < 4; i++) {
             nmzp_json *j;
-            snprintf(path, sizeof path, "/v1/jobs/%s", ids[i]);
+            snprintf(path, sizeof path, "/v1/jobs/%.23s", ids[i]);
             j = get_json(path);
             done += nmzp_json_get_str(j, "state") && !strcmp(nmzp_json_get_str(j, "state"), "succeeded");
             nmzp_json_free(j);
