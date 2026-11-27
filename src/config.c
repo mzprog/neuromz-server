@@ -1,0 +1,463 @@
+/* config.c — the configuration schema and its three sources. One table
+ * (k_keys) defines every key: its section, type, default, limits and
+ * help; the parser, the environment, the flags, --print-config and the
+ * example file all come from it. */
+#include "config.h"
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "plat.h"
+
+typedef enum { T_STR, T_INT, T_BOOL, T_ENUM, T_LIST } ktype;
+
+typedef struct key {
+    const char *section, *name;
+    ktype type;
+    const char *def;     /* default; "@models" etc. = computed from the state directory */
+    long lo, hi;         /* T_INT */
+    const char *choices; /* T_ENUM, T_LIST: "a|b|c" */
+    size_t off, size;    /* the field in server_config */
+    const char *help;
+} key;
+
+#define F(field) offsetof(server_config, field), sizeof(((server_config *)0)->field)
+
+static const key k_keys[] = {
+    {"network", "bind", T_STR, "127.0.0.1", 0, 0, NULL, F(bind),
+     "Address to listen on. 127.0.0.1 (the default) accepts this machine only; 0.0.0.0 every\n"
+     "IPv4 interface. There is no TLS: on a network, put a reverse proxy in front (README)."},
+    {"network", "port", T_INT, "8470", 0, 65535, NULL, F(port), "TCP port (0 = any free port)."},
+    {"network", "max_clients", T_INT, "64", 1, 100000, NULL, F(max_clients),
+     "Connections at once (each SSE progress stream holds one); more are refused with 503."},
+    {"network", "keep_alive_s", T_INT, "30", 1, 3600, NULL, F(keep_alive_s),
+     "Seconds an idle kept-alive connection stays open."},
+    {"network", "cors_origins", T_STR, "", 0, 0, NULL, F(cors_origins),
+     "Browser origins allowed to call the API (comma-separated, or *); empty = none."},
+    {"auth", "enabled", T_BOOL, "true", 0, 0, NULL, F(auth_enabled),
+     "Require a bearer token on every request but /v1/health. If the tokens file does not\n"
+     "exist, the server creates it with one admin token and prints the token once."},
+    {"auth", "tokens_file", T_STR, "@tokens", 0, 0, NULL, F(tokens_file),
+     "One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-\n"
+     "separated), the token as sha256:HEX (preferred) or plain text. `neuromz-server\n"
+     "--new-token NAME PERMISSIONS` prints a new line to add."},
+    {"compute", "backend", T_ENUM, "auto", 0, 0, "auto|cpu|cuda", F(backend),
+     "The device for jobs and inference that do not ask for one: auto = the GPU if usable."},
+    {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
+     "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
+    {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),
+     "Threads for one CPU job (OpenMP builds; sets OMP_NUM_THREADS); 0 = the library's default."},
+    {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
+     "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
+     "A job that does not fit waits for the others, then fails cleanly if it still does not."},
+    {"storage", "models_dir", T_STR, "@models", 0, 0, NULL, F(models_dir), "Where the stored models live."},
+    {"storage", "datasets_dir", T_STR, "@datasets", 0, 0, NULL, F(datasets_dir), "Where uploaded datasets live."},
+    {"storage", "dataset_roots", T_STR, "", 0, 0, NULL, F(dataset_roots),
+     "Directories whose files may be registered as datasets by path (separated by ;); empty = none."},
+    {"storage", "default_save", T_ENUM, "server", 0, 0, "server|client", F(default_save),
+     "Where a model goes when a request does not say: server = the model store, client = kept\n"
+     "for the client to download, then forgotten."},
+    {"storage", "allowed_save", T_LIST, "server,client", 0, 0, "server|client", F(allow_server),
+     "The save choices clients may make (one or both)."},
+    {"storage", "max_model_mb", T_INT, "512", 1, 1000000, NULL, F(max_model_mb), "The largest model file stored, in MiB."},
+    {"storage", "quota_per_user_mb", T_INT, "0", 0, 100000000, NULL, F(quota_per_user_mb),
+     "Storage per user (their models and datasets), in MiB; 0 = no quota."},
+    {"storage", "client_model_hours", T_INT, "24", 1, 100000, NULL, F(client_model_hours),
+     "How long a save=client model is kept after its last use."},
+    {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
+    {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
+     "Jobs that may wait; more get 429 queue_full."},
+    {"jobs", "keep_finished_hours", T_INT, "24", 0, 100000, NULL, F(keep_finished_hours),
+     "How long finished jobs (and their results) stay listed. Jobs are not kept across restarts."},
+    {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
+    {"limits", "max_json_kb", T_INT, "1024", 1, 1000000, NULL, F(max_json_kb), "The largest JSON request body, in KiB."},
+    {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
+     "The most epochs a job may run (its own options and the model's stored configuration)."},
+    {"limits", "header_timeout_s", T_INT, "10", 1, 3600, NULL, F(header_timeout_s),
+     "Seconds for a request head to arrive (slow clients are dropped)."},
+    {"limits", "body_timeout_s", T_INT, "120", 1, 86400, NULL, F(body_timeout_s), "Seconds for a request body to arrive."},
+    {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow POST /v1/models/NAME/trace."},
+    {"trace", "max_events", T_INT, "2000", 1, 10000000, NULL, F(trace_max_events), "Events per trace at most."},
+    {"logging", "level", T_ENUM, "info", 0, 0, "debug|info|warn|error", F(log_level),
+     "info logs one line per request and per job event."},
+    {"logging", "file", T_STR, "", 0, 0, NULL, F(log_file),
+     "Append the log to this file; empty = standard error (the Windows service: server.log in the\n"
+     "state directory)."},
+};
+#define N_KEYS (sizeof k_keys / sizeof k_keys[0])
+
+/* where each value came from, parallel to k_keys */
+static char g_source[N_KEYS][CFG_PATH + 32];
+
+void config_state_dir(char *out, size_t n) {
+#if defined(_WIN32)
+    const char *pd = plat_getenv("ProgramData");
+    snprintf(out, n, "%s\\NeuroMZ", pd && *pd ? pd : "C:\\ProgramData");
+#else
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (plat_is_root() || !*plat_home())
+        snprintf(out, n, "/var/lib/neuromz");
+    else if (xdg && *xdg)
+        snprintf(out, n, "%s/neuromz", xdg);
+    else
+        snprintf(out, n, "%s/.local/share/neuromz", plat_home());
+#endif
+}
+
+static void computed_default(const char *def, char *out, size_t n) {
+    char st[CFG_PATH];
+    config_state_dir(st, sizeof st);
+    if (!strcmp(def, "@models")) plat_join(out, n, st, "models");
+    else if (!strcmp(def, "@datasets")) plat_join(out, n, st, "datasets");
+    else if (!strcmp(def, "@tokens")) {
+#if defined(_WIN32)
+        plat_join(out, n, st, "tokens.conf");
+#else
+        if (plat_is_root() || !*plat_home()) snprintf(out, n, "/etc/neuromz/tokens.conf");
+        else snprintf(out, n, "%s/.config/neuromz/tokens.conf", plat_home());
+#endif
+    } else
+        snprintf(out, n, "%s", def);
+}
+
+static int choice_ok(const char *choices, const char *v, size_t vl) {
+    const char *p = choices;
+    while (p && *p) {
+        const char *bar = strchr(p, '|');
+        size_t l = bar ? (size_t)(bar - p) : strlen(p);
+        if (l == vl && !strncmp(p, v, l)) return 1;
+        p = bar ? bar + 1 : NULL;
+    }
+    return 0;
+}
+
+/* set key k from text; 0 = ok, else a message */
+static int set_value(server_config *c, size_t k, const char *v, char *err, size_t errn) {
+    const key *K = &k_keys[k];
+    char *field = (char *)c + K->off;
+    switch (K->type) {
+    case T_STR:
+    case T_ENUM:
+        if (K->type == T_ENUM && !choice_ok(K->choices, v, strlen(v))) {
+            snprintf(err, errn, "[%s] %s: must be one of %s, got '%s'", K->section, K->name, K->choices, v);
+            return -1;
+        }
+        if (strlen(v) >= K->size) {
+            snprintf(err, errn, "[%s] %s: too long", K->section, K->name);
+            return -1;
+        }
+        memcpy(field, v, strlen(v) + 1);
+        return 0;
+    case T_INT: {
+        char *end;
+        long n = strtol(v, &end, 10);
+        if (!*v || *end || n < K->lo || n > K->hi) {
+            snprintf(err, errn, "[%s] %s: must be an integer in %ld..%ld, got '%s'", K->section, K->name, K->lo, K->hi, v);
+            return -1;
+        }
+        *(int *)field = (int)n;
+        return 0;
+    }
+    case T_BOOL:
+        if (!strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "on") || !strcmp(v, "1")) *(int *)field = 1;
+        else if (!strcmp(v, "false") || !strcmp(v, "no") || !strcmp(v, "off") || !strcmp(v, "0")) *(int *)field = 0;
+        else {
+            snprintf(err, errn, "[%s] %s: must be true or false, got '%s'", K->section, K->name, v);
+            return -1;
+        }
+        return 0;
+    case T_LIST: { /* allowed_save: the two flags that follow allow_server */
+        const char *p = v;
+        int srv = 0, cli = 0;
+        while (*p) {
+            const char *comma = strchr(p, ',');
+            size_t l = comma ? (size_t)(comma - p) : strlen(p);
+            while (l && (*p == ' ')) p++, l--;
+            while (l && p[l - 1] == ' ') l--;
+            if (!choice_ok(K->choices, p, l)) {
+                snprintf(err, errn, "[%s] %s: items must be %s, got '%s'", K->section, K->name, K->choices, v);
+                return -1;
+            }
+            if (l == 6 && !strncmp(p, "server", 6)) srv = 1;
+            if (l == 6 && !strncmp(p, "client", 6)) cli = 1;
+            if (!comma) break;
+            p = comma + 1;
+        }
+        if (!srv && !cli) {
+            snprintf(err, errn, "[%s] %s: allow at least one of server, client", K->section, K->name);
+            return -1;
+        }
+        c->allow_server = srv;
+        c->allow_client = cli;
+        return 0;
+    }
+    }
+    return -1;
+}
+
+static long find_key(const char *section, const char *name) {
+    size_t k;
+    for (k = 0; k < N_KEYS; k++)
+        if (!strcmp(k_keys[k].section, section) && !strcmp(k_keys[k].name, name)) return (long)k;
+    return -1;
+}
+
+static char *trim(char *s) {
+    char *e;
+    while (*s == ' ' || *s == '\t') s++;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = '\0';
+    return s;
+}
+
+int config_parse_text(server_config *c, const char *text, const char *name, char *err, size_t errn) {
+    char section[32] = "";
+    const char *p = text;
+    int line_no = 0;
+    if (!strncmp(p, "\xEF\xBB\xBF", 3)) p += 3; /* a UTF-8 BOM */
+    while (*p) {
+        char line[4096], *s, *eq, *v;
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        long k;
+        line_no++;
+        if (len >= sizeof line) {
+            snprintf(err, errn, "%s:%d: the line is too long", name, line_no);
+            return -1;
+        }
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? nl + 1 : p + len;
+        s = trim(line);
+        if (!*s || *s == '#' || *s == ';') continue;
+        if (*s == '[') {
+            char *close = strchr(s, ']');
+            if (!close || close[1] || close - s - 1 >= (long)sizeof section || close == s + 1) {
+                snprintf(err, errn, "%s:%d: a bad section header '%s'", name, line_no, s);
+                return -1;
+            }
+            memcpy(section, s + 1, (size_t)(close - s - 1));
+            section[close - s - 1] = '\0';
+            {
+                size_t q;
+                int known = 0;
+                for (q = 0; q < N_KEYS; q++) known |= !strcmp(k_keys[q].section, section);
+                if (!known) {
+                    snprintf(err, errn, "%s:%d: unknown section [%s]", name, line_no, section);
+                    return -1;
+                }
+            }
+            continue;
+        }
+        eq = strchr(s, '=');
+        if (!eq) {
+            snprintf(err, errn, "%s:%d: expected KEY = VALUE, got '%s'", name, line_no, s);
+            return -1;
+        }
+        *eq = '\0';
+        v = trim(eq + 1);
+        s = trim(s);
+        if (!section[0]) {
+            snprintf(err, errn, "%s:%d: '%s' before any [section]", name, line_no, s);
+            return -1;
+        }
+        if (*v == '"') { /* "quoted value" (may hold # and spaces) */
+            char *close = strrchr(v + 1, '"');
+            if (!close) {
+                snprintf(err, errn, "%s:%d: an unterminated quote", name, line_no);
+                return -1;
+            }
+            *close = '\0';
+            v++;
+        } else { /* an inline comment: " # ..." */
+            char *h = v;
+            while ((h = strchr(h, '#')) != NULL) {
+                if (h > v && (h[-1] == ' ' || h[-1] == '\t')) {
+                    *h = '\0';
+                    v = trim(v);
+                    break;
+                }
+                h++;
+            }
+        }
+        if ((k = find_key(section, s)) < 0) {
+            snprintf(err, errn, "%s:%d: unknown key '%s' in [%s]", name, line_no, s, section);
+            return -1;
+        }
+        {
+            char msg[400];
+            if (set_value(c, (size_t)k, v, msg, sizeof msg)) {
+                snprintf(err, errn, "%s:%d: %s", name, line_no, msg);
+                return -1;
+            }
+        }
+        snprintf(g_source[k], sizeof g_source[k], "%s:%d", name, line_no);
+    }
+    return 0;
+}
+
+static int load_file(server_config *c, const char *path, char *err, size_t errn) {
+    size_t n;
+    char *text = plat_read_file(path, 1 << 20, &n);
+    int r;
+    if (!text) {
+        snprintf(err, errn, "cannot read the configuration file %s", path);
+        return -1;
+    }
+    r = config_parse_text(c, text, path, err, errn);
+    free(text);
+    if (r == 0 && c->n_files < 2) snprintf(c->files[c->n_files++], CFG_PATH, "%s", path);
+    return r;
+}
+
+int config_load(server_config *c, const char *explicit_path, const config_flag *flags, int n_flags, char *err,
+                size_t errn) {
+    size_t k;
+    int i;
+    memset(c, 0, sizeof *c);
+    for (k = 0; k < N_KEYS; k++) {
+        char def[CFG_PATH], msg[300];
+        computed_default(k_keys[k].def, def, sizeof def);
+        if (set_value(c, k, def, msg, sizeof msg)) {
+            snprintf(err, errn, "internal: default of %s: %s", k_keys[k].name, msg);
+            return -1;
+        }
+        snprintf(g_source[k], sizeof g_source[k], "default");
+    }
+    if (explicit_path) {
+        if (load_file(c, explicit_path, err, errn)) return -1;
+    } else {
+        char paths[2][CFG_PATH];
+        int np = 0;
+#if defined(_WIN32)
+        char st[CFG_PATH];
+        config_state_dir(st, sizeof st);
+        plat_join(paths[np++], CFG_PATH, st, "server.conf");
+#else
+        snprintf(paths[np++], CFG_PATH, "/etc/neuromz/server.conf");
+        if (*plat_home()) snprintf(paths[np++], CFG_PATH, "%s/.config/neuromz/server.conf", plat_home());
+#endif
+        for (i = 0; i < np; i++) {
+            snprintf(c->searched[c->n_searched++], CFG_PATH, "%s", paths[i]);
+            if (plat_exists(paths[i]) && load_file(c, paths[i], err, errn)) return -1;
+        }
+    }
+    for (k = 0; k < N_KEYS; k++) { /* NEUROMZ_SERVER_NETWORK_PORT */
+        char name[96], msg[400];
+        const char *v;
+        size_t j;
+        snprintf(name, sizeof name, "NEUROMZ_SERVER_%s_%s", k_keys[k].section, k_keys[k].name);
+        for (j = 0; name[j]; j++)
+            if (name[j] >= 'a' && name[j] <= 'z') name[j] = (char)(name[j] - 32);
+        if (!(v = plat_getenv(name))) continue;
+        if (set_value(c, k, v, msg, sizeof msg)) {
+            snprintf(err, errn, "%s: %s", name, msg);
+            return -1;
+        }
+        snprintf(g_source[k], sizeof g_source[k], "env %s", name);
+    }
+    for (i = 0; i < n_flags; i++) {
+        char sec[32], msg[400];
+        const char *dot = strchr(flags[i].key, '.');
+        long kk;
+        if (!dot || (size_t)(dot - flags[i].key) >= sizeof sec) {
+            snprintf(err, errn, "%s: expected SECTION.KEY=VALUE, got '%s'", flags[i].flag, flags[i].key);
+            return -1;
+        }
+        memcpy(sec, flags[i].key, (size_t)(dot - flags[i].key));
+        sec[dot - flags[i].key] = '\0';
+        if ((kk = find_key(sec, dot + 1)) < 0) {
+            snprintf(err, errn, "%s: unknown key %s", flags[i].flag, flags[i].key);
+            return -1;
+        }
+        if (set_value(c, (size_t)kk, flags[i].value, msg, sizeof msg)) {
+            snprintf(err, errn, "%s: %s", flags[i].flag, msg);
+            return -1;
+        }
+        snprintf(g_source[kk], sizeof g_source[kk], "flag %s", flags[i].flag);
+    }
+    if (strcmp(c->default_save, "server") ? !c->allow_client : !c->allow_server) {
+        snprintf(err, errn, "[storage] default_save = %s is not in allowed_save", c->default_save);
+        return -1;
+    }
+    return 0;
+}
+
+static void value_text(const server_config *c, size_t k, char *out, size_t n) {
+    const key *K = &k_keys[k];
+    const char *field = (const char *)c + K->off;
+    switch (K->type) {
+    case T_STR:
+    case T_ENUM: snprintf(out, n, "%s", field); break;
+    case T_INT: snprintf(out, n, "%d", *(const int *)field); break;
+    case T_BOOL: snprintf(out, n, "%s", *(const int *)field ? "true" : "false"); break;
+    case T_LIST:
+        snprintf(out, n, "%s%s%s", c->allow_server ? "server" : "", c->allow_server && c->allow_client ? "," : "",
+                 c->allow_client ? "client" : "");
+        break;
+    }
+}
+
+static int needs_quotes(const char *v) { return !*v || strchr(v, '#') || v[0] == ' ' || v[strlen(v) - 1] == ' '; }
+
+void config_print(const server_config *c, FILE *f) {
+    size_t k;
+    int i;
+    const char *last = "";
+    fprintf(f, "# neuromz-server: the effective configuration (defaults < file < environment < flags)\n");
+    for (i = 0; i < c->n_files; i++) fprintf(f, "# file read: %s\n", c->files[i]);
+    if (!c->n_files) {
+        for (i = 0; i < c->n_searched; i++) fprintf(f, "# not found: %s\n", c->searched[i]);
+        if (!c->n_searched) fprintf(f, "# no file read\n");
+    }
+    for (k = 0; k < N_KEYS; k++) {
+        char v[CFG_PATH + 8], line[CFG_PATH + 64];
+        if (strcmp(last, k_keys[k].section)) {
+            fprintf(f, "\n[%s]\n", k_keys[k].section);
+            last = k_keys[k].section;
+        }
+        value_text(c, k, v, sizeof v);
+        snprintf(line, sizeof line, needs_quotes(v) ? "%s = \"%s\"" : "%s = %s", k_keys[k].name, v);
+        fprintf(f, "%-48s # %s\n", line, g_source[k]);
+    }
+}
+
+void config_example(FILE *f) {
+    size_t k;
+    const char *last = "";
+    fprintf(f, "# server.conf — neuromz-server configuration (every key, with its default).\n"
+               "#\n"
+               "# Read from --config PATH, else Linux: /etc/neuromz/server.conf, then\n"
+               "# ~/.config/neuromz/server.conf (its values win); Windows:\n"
+               "# %%ProgramData%%\\NeuroMZ\\server.conf. Precedence: defaults < this file <\n"
+               "# environment variables NEUROMZ_SERVER_<SECTION>_<KEY> (e.g.\n"
+               "# NEUROMZ_SERVER_NETWORK_PORT=9000) < command-line flags (--port 9000, or\n"
+               "# --set network.port=9000). `neuromz-server --print-config` shows the\n"
+               "# effective values and where each came from.\n"
+               "#\n"
+               "# Syntax: [section], key = value, comments start with # or ; (also after a\n"
+               "# value, following a space); quote a value that contains # (\"a # b\").\n"
+               "# Paths marked (state) default to a directory per system: Linux\n"
+               "# ~/.local/share/neuromz (root: /var/lib/neuromz), Windows %%ProgramData%%\\NeuroMZ.\n");
+    for (k = 0; k < N_KEYS; k++) {
+        const char *h = k_keys[k].help;
+        if (strcmp(last, k_keys[k].section)) {
+            fprintf(f, "\n[%s]\n", k_keys[k].section);
+            last = k_keys[k].section;
+        }
+        fprintf(f, "\n");
+        while (*h) {
+            const char *nl = strchr(h, '\n');
+            size_t l = nl ? (size_t)(nl - h) : strlen(h);
+            fprintf(f, "# %.*s\n", (int)l, h);
+            h = nl ? nl + 1 : h + l;
+        }
+        if (k_keys[k].type == T_ENUM) fprintf(f, "# one of: %s\n", k_keys[k].choices);
+        if (k_keys[k].type == T_INT) fprintf(f, "# %ld..%ld\n", k_keys[k].lo, k_keys[k].hi);
+        if (k_keys[k].def[0] == '@')
+            fprintf(f, "# default (state): %s\n# %s =\n", k_keys[k].def + 1, k_keys[k].name);
+        else
+            fprintf(f, needs_quotes(k_keys[k].def) ? "%s = \"%s\"\n" : "%s = %s\n", k_keys[k].name, k_keys[k].def);
+    }
+}

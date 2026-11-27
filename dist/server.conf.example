@@ -1,0 +1,154 @@
+# server.conf — neuromz-server configuration (every key, with its default).
+#
+# Read from --config PATH, else Linux: /etc/neuromz/server.conf, then
+# ~/.config/neuromz/server.conf (its values win); Windows:
+# %ProgramData%\NeuroMZ\server.conf. Precedence: defaults < this file <
+# environment variables NEUROMZ_SERVER_<SECTION>_<KEY> (e.g.
+# NEUROMZ_SERVER_NETWORK_PORT=9000) < command-line flags (--port 9000, or
+# --set network.port=9000). `neuromz-server --print-config` shows the
+# effective values and where each came from.
+#
+# Syntax: [section], key = value, comments start with # or ; (also after a
+# value, following a space); quote a value that contains # ("a # b").
+# Paths marked (state) default to a directory per system: Linux
+# ~/.local/share/neuromz (root: /var/lib/neuromz), Windows %ProgramData%\NeuroMZ.
+
+[network]
+
+# Address to listen on. 127.0.0.1 (the default) accepts this machine only; 0.0.0.0 every
+# IPv4 interface. There is no TLS: on a network, put a reverse proxy in front (README).
+bind = 127.0.0.1
+
+# TCP port (0 = any free port).
+# 0..65535
+port = 8470
+
+# Connections at once (each SSE progress stream holds one); more are refused with 503.
+# 1..100000
+max_clients = 64
+
+# Seconds an idle kept-alive connection stays open.
+# 1..3600
+keep_alive_s = 30
+
+# Browser origins allowed to call the API (comma-separated, or *); empty = none.
+cors_origins = ""
+
+[auth]
+
+# Require a bearer token on every request but /v1/health. If the tokens file does not
+# exist, the server creates it with one admin token and prints the token once.
+enabled = true
+
+# One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-
+# separated), the token as sha256:HEX (preferred) or plain text. `neuromz-server
+# --new-token NAME PERMISSIONS` prints a new line to add.
+# default (state): tokens
+# tokens_file =
+
+[compute]
+
+# The device for jobs and inference that do not ask for one: auto = the GPU if usable.
+# one of: auto|cpu|cuda
+backend = auto
+
+# Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set).
+# 0..63
+cuda_device = 0
+
+# Threads for one CPU job (OpenMP builds; sets OMP_NUM_THREADS); 0 = the library's default.
+# 0..1024
+cpu_threads = 0
+
+# GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.
+# A job that does not fit waits for the others, then fails cleanly if it still does not.
+# 0..10000000
+max_vram_mb = 0
+
+[storage]
+
+# Where the stored models live.
+# default (state): models
+# models_dir =
+
+# Where uploaded datasets live.
+# default (state): datasets
+# datasets_dir =
+
+# Directories whose files may be registered as datasets by path (separated by ;); empty = none.
+dataset_roots = ""
+
+# Where a model goes when a request does not say: server = the model store, client = kept
+# for the client to download, then forgotten.
+# one of: server|client
+default_save = server
+
+# The save choices clients may make (one or both).
+allowed_save = server,client
+
+# The largest model file stored, in MiB.
+# 1..1000000
+max_model_mb = 512
+
+# Storage per user (their models and datasets), in MiB; 0 = no quota.
+# 0..100000000
+quota_per_user_mb = 0
+
+# How long a save=client model is kept after its last use.
+# 1..100000
+client_model_hours = 24
+
+[jobs]
+
+# Jobs that train at the same time.
+# 1..256
+max_concurrent = 2
+
+# Jobs that may wait; more get 429 queue_full.
+# 0..100000
+queue_size = 16
+
+# How long finished jobs (and their results) stay listed. Jobs are not kept across restarts.
+# 0..100000
+keep_finished_hours = 24
+
+[limits]
+
+# The largest model or dataset upload, in MiB.
+# 1..100000
+max_upload_mb = 64
+
+# The largest JSON request body, in KiB.
+# 1..1000000
+max_json_kb = 1024
+
+# The most epochs a job may ask for.
+# 1..100000000
+max_epochs = 1000
+
+# Seconds for a request head to arrive (slow clients are dropped).
+# 1..3600
+header_timeout_s = 10
+
+# Seconds for a request body to arrive.
+# 1..86400
+body_timeout_s = 120
+
+[trace]
+
+# Allow POST /v1/models/NAME/trace.
+enabled = true
+
+# Events per trace at most.
+# 1..10000000
+max_events = 2000
+
+[logging]
+
+# info logs one line per request and per job event.
+# one of: debug|info|warn|error
+level = info
+
+# Append the log to this file; empty = standard error (the Windows service: server.log in the
+# state directory).
+file = ""

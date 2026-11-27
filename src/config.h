@@ -1,0 +1,61 @@
+/* config.h — the server's configuration: INI files, environment variables
+ * and command-line flags, in that order of precedence over the defaults
+ * (DESIGN decision S5). Every value remembers where it came from, for
+ * --print-config. */
+#ifndef NMZS_CONFIG_H
+#define NMZS_CONFIG_H
+
+#include <stdio.h>
+
+#define CFG_PATH 1024
+
+typedef struct server_config {
+    /* [network] */
+    char bind[64];
+    int port, max_clients, keep_alive_s;
+    char cors_origins[512];
+    /* [auth] */
+    int auth_enabled;
+    char tokens_file[CFG_PATH];
+    /* [compute] */
+    char backend[8];
+    int cuda_device, cpu_threads, max_vram_mb;
+    /* [storage] */
+    char models_dir[CFG_PATH], datasets_dir[CFG_PATH], dataset_roots[2048];
+    char default_save[8];
+    int allow_server, allow_client, max_model_mb, quota_per_user_mb, client_model_hours;
+    /* [jobs] */
+    int max_concurrent, queue_size, keep_finished_hours;
+    /* [limits] */
+    int max_upload_mb, max_json_kb, max_epochs, header_timeout_s, body_timeout_s;
+    /* [trace] */
+    int trace_enabled, trace_max_events;
+    /* [logging] */
+    char log_level[8], log_file[CFG_PATH];
+    /* where the values came from */
+    char files[2][CFG_PATH]; /* the config files read ("" = none) */
+    int n_files;
+    char searched[3][CFG_PATH]; /* the default places looked at */
+    int n_searched;
+} server_config;
+
+/* one command-line override: "section.key" = value, from flag */
+typedef struct config_flag {
+    const char *key, *value, *flag;
+} config_flag;
+
+/* Defaults, then the file(s) (explicit, or the default places), then
+ * NEUROMZ_SERVER_<SECTION>_<KEY> variables, then the flags. 0 = ok; else
+ * a message ("server.conf:12: [network] port: ...") in err. */
+int config_load(server_config *c, const char *explicit_path, const config_flag *flags, int n_flags, char *err,
+                size_t errn);
+/* The effective configuration with the source of every value. */
+void config_print(const server_config *c, FILE *f);
+/* A complete example file: every key, its default and what it does. */
+void config_example(FILE *f);
+/* Parse INI text into c (for the tests): 0 = ok. `name` labels messages. */
+int config_parse_text(server_config *c, const char *text, const char *name, char *err, size_t errn);
+/* the directory the default state lives in (models, datasets, tokens) */
+void config_state_dir(char *out, size_t n);
+
+#endif
