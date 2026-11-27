@@ -1,0 +1,530 @@
+/* plat.c — threads, locks, files and signals for Windows and POSIX. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+
+#include "plat.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <io.h>
+#include <shellapi.h>
+#include <wchar.h>
+#else
+#include <dirent.h>
+#include <limits.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#endif
+
+/* ------------------------------------------------------------ threads */
+
+typedef struct start_args {
+    plat_thread_fn fn;
+    void *arg;
+} start_args;
+
+#if defined(_WIN32)
+static DWORD WINAPI trampoline(LPVOID p) {
+    start_args a = *(start_args *)p;
+    free(p);
+    a.fn(a.arg);
+    return 0;
+}
+#else
+static void *trampoline(void *p) {
+    start_args a = *(start_args *)p;
+    free(p);
+    a.fn(a.arg);
+    return NULL;
+}
+#endif
+
+static start_args *pack(plat_thread_fn fn, void *arg) {
+    start_args *a = malloc(sizeof *a);
+    if (a) a->fn = fn, a->arg = arg;
+    return a;
+}
+
+int plat_thread_start(plat_thread *t, plat_thread_fn fn, void *arg) {
+    start_args *a = pack(fn, arg);
+    if (!a) return -1;
+#if defined(_WIN32)
+    t->h = CreateThread(NULL, 0, trampoline, a, 0, NULL);
+    if (!t->h) {
+        free(a);
+        return -1;
+    }
+#else
+    t->ok = pthread_create(&t->t, NULL, trampoline, a) == 0;
+    if (!t->ok) {
+        free(a);
+        return -1;
+    }
+#endif
+    return 0;
+}
+
+void plat_thread_join(plat_thread *t) {
+#if defined(_WIN32)
+    if (t->h) {
+        WaitForSingleObject(t->h, INFINITE);
+        CloseHandle(t->h);
+        t->h = NULL;
+    }
+#else
+    if (t->ok) pthread_join(t->t, NULL);
+    t->ok = 0;
+#endif
+}
+
+int plat_thread_detached(plat_thread_fn fn, void *arg) {
+    start_args *a = pack(fn, arg);
+    if (!a) return -1;
+#if defined(_WIN32)
+    {
+        HANDLE h = CreateThread(NULL, 0, trampoline, a, 0, NULL);
+        if (!h) {
+            free(a);
+            return -1;
+        }
+        CloseHandle(h);
+    }
+#else
+    {
+        pthread_t t;
+        pthread_attr_t at;
+        int r;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        r = pthread_create(&t, &at, trampoline, a);
+        pthread_attr_destroy(&at);
+        if (r) {
+            free(a);
+            return -1;
+        }
+    }
+#endif
+    return 0;
+}
+
+#if defined(_WIN32)
+void plat_mutex_init(plat_mutex *m) { InitializeSRWLock(m); }
+void plat_mutex_destroy(plat_mutex *m) { (void)m; }
+void plat_lock(plat_mutex *m) { AcquireSRWLockExclusive(m); }
+void plat_unlock(plat_mutex *m) { ReleaseSRWLockExclusive(m); }
+void plat_cond_init(plat_cond *c) { InitializeConditionVariable(c); }
+void plat_cond_destroy(plat_cond *c) { (void)c; }
+void plat_cond_wait(plat_cond *c, plat_mutex *m, int ms) {
+    SleepConditionVariableSRW(c, m, ms < 0 ? INFINITE : (DWORD)ms, 0);
+}
+void plat_cond_broadcast(plat_cond *c) { WakeAllConditionVariable(c); }
+#else
+void plat_mutex_init(plat_mutex *m) { pthread_mutex_init(m, NULL); }
+void plat_mutex_destroy(plat_mutex *m) { pthread_mutex_destroy(m); }
+void plat_lock(plat_mutex *m) { pthread_mutex_lock(m); }
+void plat_unlock(plat_mutex *m) { pthread_mutex_unlock(m); }
+void plat_cond_init(plat_cond *c) { pthread_cond_init(c, NULL); }
+void plat_cond_destroy(plat_cond *c) { pthread_cond_destroy(c); }
+void plat_cond_wait(plat_cond *c, plat_mutex *m, int ms) {
+    if (ms < 0) {
+        pthread_cond_wait(c, m);
+    } else {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += ms / 1000;
+        ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
+        pthread_cond_timedwait(c, m, &ts);
+    }
+}
+void plat_cond_broadcast(plat_cond *c) { pthread_cond_broadcast(c); }
+#endif
+
+/* -------------------------------------------------------------- files */
+
+#if defined(_WIN32)
+static wchar_t *wide(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    wchar_t *w;
+    if (n <= 0) return NULL;
+    w = malloc((size_t)n * sizeof *w);
+    if (w && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static int narrow(const wchar_t *w, char *out, size_t n) {
+    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL);
+    return k > 0 ? 0 : -1;
+}
+#endif
+
+FILE *plat_fopen(const char *path, const char *mode) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path), *wm = wide(mode);
+    FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
+    free(wp);
+    free(wm);
+    return f;
+#else
+    return fopen(path, mode);
+#endif
+}
+
+int plat_is_dir(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path);
+    DWORD a = wp ? GetFileAttributesW(wp) : INVALID_FILE_ATTRIBUTES;
+    free(wp);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+int plat_exists(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path);
+    DWORD a = wp ? GetFileAttributesW(wp) : INVALID_FILE_ATTRIBUTES;
+    free(wp);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static int mkdir1(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path);
+    BOOL ok = wp ? CreateDirectoryW(wp, NULL) : FALSE;
+    DWORD e = GetLastError();
+    free(wp);
+    return ok || e == ERROR_ALREADY_EXISTS ? 0 : -1;
+#else
+    return mkdir(path, 0750) == 0 || errno == EEXIST ? 0 : -1;
+#endif
+}
+
+int plat_mkdirs(const char *path) {
+    char buf[1024];
+    size_t i, n = strlen(path);
+    if (n == 0 || n >= sizeof buf) return -1;
+    memcpy(buf, path, n + 1);
+    for (i = 1; i < n; i++) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            char c = buf[i];
+            if (i == 2 && buf[1] == ':') continue; /* C:\ */
+            buf[i] = '\0';
+            if (!plat_is_dir(buf) && mkdir1(buf)) {
+                buf[i] = c;
+                return -1;
+            }
+            buf[i] = c;
+        }
+    }
+    return plat_is_dir(buf) || mkdir1(buf) == 0 ? 0 : -1;
+}
+
+int plat_remove(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path);
+    BOOL ok = wp ? DeleteFileW(wp) : FALSE;
+    DWORD e = GetLastError();
+    free(wp);
+    return ok || e == ERROR_FILE_NOT_FOUND ? 0 : -1;
+#else
+    return remove(path) == 0 || errno == ENOENT ? 0 : -1;
+#endif
+}
+
+int plat_rename_replace(const char *from, const char *to) {
+#if defined(_WIN32)
+    wchar_t *wf = wide(from), *wt = wide(to);
+    BOOL ok = FALSE;
+    int tries;
+    /* a reader holding the target open makes the replace fail for a moment: retry (2 s at most) */
+    for (tries = 0; wf && wt && tries < 50; tries++) {
+        if ((ok = MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) != FALSE) break;
+        if (GetLastError() != ERROR_ACCESS_DENIED && GetLastError() != ERROR_SHARING_VIOLATION) break;
+        Sleep(40);
+    }
+    free(wf);
+    free(wt);
+    return ok ? 0 : -1;
+#else
+    return rename(from, to) == 0 ? 0 : -1;
+#endif
+}
+
+long long plat_file_size(const char *path) {
+    FILE *f = plat_fopen(path, "rb");
+    long long n;
+    if (!f) return -1;
+#if defined(_WIN32)
+    _fseeki64(f, 0, SEEK_END);
+    n = _ftelli64(f);
+#else
+    fseeko(f, 0, SEEK_END);
+    n = (long long)ftello(f);
+#endif
+    fclose(f);
+    return n;
+}
+
+char *plat_read_file(const char *path, size_t max, size_t *n) {
+    FILE *f = plat_fopen(path, "rb");
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    if (n) *n = 0;
+    if (!f) return NULL;
+    for (;;) {
+        size_t k;
+        if (len + 65536 + 1 > cap) {
+            size_t nc = cap ? cap * 2 : 65536 + 1;
+            char *nb;
+            while (nc < len + 65536 + 1) nc *= 2;
+            nb = realloc(buf, nc);
+            if (!nb) {
+                free(buf);
+                fclose(f);
+                return NULL;
+            }
+            buf = nb;
+            cap = nc;
+        }
+        k = fread(buf + len, 1, 65536, f);
+        len += k;
+        if (len > max) {
+            free(buf);
+            fclose(f);
+            return NULL;
+        }
+        if (k < 65536) break;
+    }
+    if (ferror(f)) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    buf[len] = '\0';
+    if (n) *n = len;
+    return buf;
+}
+
+int plat_write_file(const char *path, const void *p, size_t n) {
+    char tmp[1100];
+    FILE *f;
+    static unsigned long counter;
+    unsigned long k;
+    /* a unique temporary name next to the target, then an atomic replace */
+#if defined(_WIN32)
+    k = (unsigned long)InterlockedIncrement((volatile LONG *)&counter);
+    snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", path, (unsigned long)GetCurrentProcessId(), k);
+#else
+    k = __sync_add_and_fetch(&counter, 1);
+    snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", path, (unsigned long)getpid(), k);
+#endif
+    if (!(f = plat_fopen(tmp, "wb"))) return -1;
+    if (n && fwrite(p, 1, n, f) != n) {
+        fclose(f);
+        plat_remove(tmp);
+        return -1;
+    }
+    if (fflush(f) || fclose(f)) {
+        plat_remove(tmp);
+        return -1;
+    }
+    if (plat_rename_replace(tmp, path)) {
+        plat_remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+int plat_list_dir(const char *dir, const char *suffix, void (*fn)(const char *name, void *user), void *user) {
+    size_t sl = strlen(suffix);
+#if defined(_WIN32)
+    char pattern[1100], name[600];
+    wchar_t *wp;
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    if (plat_join(pattern, sizeof pattern, dir, "*")) return -1;
+    if (!(wp = wide(pattern))) return -1;
+    h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        size_t nl;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (narrow(fd.cFileName, name, sizeof name)) continue;
+        nl = strlen(name);
+        if (nl >= sl && !strcmp(name + nl - sl, suffix)) fn(name, user);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL) {
+        size_t nl = strlen(e->d_name);
+        char full[1100];
+        if (nl < sl || strcmp(e->d_name + nl - sl, suffix)) continue;
+        if (plat_join(full, sizeof full, dir, e->d_name) || !plat_exists(full)) continue;
+        fn(e->d_name, user);
+    }
+    closedir(d);
+#endif
+    return 0;
+}
+
+int plat_join(char *out, size_t n, const char *dir, const char *name) {
+    size_t dl = strlen(dir);
+    int need_sep = dl && dir[dl - 1] != '/' && dir[dl - 1] != '\\';
+    int k = snprintf(out, n, "%s%s%s", dir, need_sep ? (PLAT_SEP == '/' ? "/" : "\\") : "", name);
+    return k < 0 || (size_t)k >= n ? -1 : 0;
+}
+
+int plat_realpath(const char *path, char *out, size_t n) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path), full[1024];
+    HANDLE h;
+    DWORD k;
+    if (!wp) return -1;
+    h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    k = GetFinalPathNameByHandleW(h, full, 1024, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (k == 0 || k >= 1024) return -1;
+    if (!wcsncmp(full, L"\\\\?\\", 4)) return narrow(full + 4, out, n);
+    return narrow(full, out, n);
+#else
+    char buf[PATH_MAX];
+    if (!realpath(path, buf)) return -1;
+    if (strlen(buf) >= n) return -1;
+    strcpy(out, buf);
+    return 0;
+#endif
+}
+
+void plat_dirname(char *path) {
+    char *a = strrchr(path, '/'), *b = strrchr(path, '\\'), *s = a > b ? a : b;
+    if (s) *s = '\0';
+    else strcpy(path, ".");
+}
+
+/* --------------------------------------------------------- the system */
+
+const char *plat_getenv(const char *name) {
+#if defined(_WIN32)
+    /* the UTF-8 form of a (wide) environment variable; kept per name */
+    static NMZS_TLS char buf[4][2048];
+    static NMZS_TLS int k;
+    wchar_t *wn = wide(name), *wv;
+    if (!wn) return NULL;
+    wv = _wgetenv(wn);
+    free(wn);
+    if (!wv) return NULL;
+    k = (k + 1) % 4;
+    if (narrow(wv, buf[k], sizeof buf[k])) return NULL;
+    return buf[k];
+#else
+    return getenv(name);
+#endif
+}
+
+int plat_setenv(const char *name, const char *value) {
+#if defined(_WIN32)
+    wchar_t *wn = wide(name), *wv = wide(value);
+    int r = wn && wv ? _wputenv_s(wn, wv) : -1;
+    free(wn);
+    free(wv);
+    return r ? -1 : 0;
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
+int plat_exe_path(char *out, size_t n) {
+#if defined(_WIN32)
+    wchar_t w[1024];
+    DWORD k = GetModuleFileNameW(NULL, w, 1024);
+    if (k == 0 || k >= 1024) return -1;
+    return narrow(w, out, n);
+#else
+    ssize_t k = readlink("/proc/self/exe", out, n - 1);
+    if (k <= 0) return -1;
+    out[k] = '\0';
+    return 0;
+#endif
+}
+
+const char *plat_home(void) {
+#if defined(_WIN32)
+    const char *h = plat_getenv("USERPROFILE");
+#else
+    const char *h = getenv("HOME");
+#endif
+    return h ? h : "";
+}
+
+int plat_is_root(void) {
+#if defined(_WIN32)
+    return 0;
+#else
+    return geteuid() == 0;
+#endif
+}
+
+static volatile int *g_stop_flag;
+
+#if defined(_WIN32)
+static BOOL WINAPI on_console(DWORD type) {
+    (void)type;
+    if (g_stop_flag) *g_stop_flag = 1;
+    return TRUE;
+}
+#else
+static void on_signal(int sig) {
+    (void)sig;
+    if (g_stop_flag) *g_stop_flag = 1;
+}
+#endif
+
+void plat_on_stop(volatile int *flag) {
+    g_stop_flag = flag;
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_console, TRUE);
+#else
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_signal;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        sa.sa_handler = SIG_IGN;
+        sigaction(SIGPIPE, &sa, NULL);
+    }
+#endif
+}
