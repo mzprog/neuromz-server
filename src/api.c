@@ -33,15 +33,6 @@ static void error_body(response *rs, const api_error *e) {
     snprintf(rs->content_type, sizeof rs->content_type, "application/json");
 }
 
-static int ieq(const char *a, const char *b) {
-    while (*a && *b) {
-        char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a, y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
-        if (x != y) return 0;
-        a++, b++;
-    }
-    return !*a && !*b;
-}
-
 static int starts_ieq(const char *s, const char *prefix) {
     for (; *prefix; s++, prefix++) {
         char x = *s >= 'A' && *s <= 'Z' ? (char)(*s + 32) : *s;
