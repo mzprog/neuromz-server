@@ -347,7 +347,7 @@ int config_load(server_config *c, const char *explicit_path, const config_flag *
         if (*plat_home()) snprintf(paths[np++], CFG_PATH, "%s/.config/neuromz/server.conf", plat_home());
 #endif
         for (i = 0; i < np; i++) {
-            snprintf(c->searched[c->n_searched++], CFG_PATH, "%s", paths[i]);
+            snprintf(c->searched[c->n_searched++], CFG_PATH, "%.1023s", paths[i]); /* CFG_PATH - 1 */
             if (plat_exists(paths[i]) && load_file(c, paths[i], err, errn)) return -1;
         }
     }

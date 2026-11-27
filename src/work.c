@@ -25,16 +25,16 @@ typedef struct build_ctx {
     nmzp_jw *lines;
 } build_ctx;
 
-static void collect_line(const char *line, void *user) {
-    build_ctx *b = (build_ctx *)user;
+static void collect_line(const char *line, void *ud) {
+    build_ctx *b = (build_ctx *)ud;
     if (b->lines) nmzp_jw_str(b->lines, line);
 }
 
 /* --data NAME: a text dataset on this server */
-static int data_path(const char *name, char *path, size_t n, char *err, size_t errn, void *user) {
+static int data_path(const char *name, char *path, size_t n, char *err, size_t errn, void *ud) {
     char format[16];
     api_error e;
-    (void)user;
+    (void)ud;
     if (!nmzp_name_valid(name)) {
         snprintf(err, errn,
                  "'%s' is not a dataset on this server: upload the text (PUT /v1/datasets/NAME?format=text) and "

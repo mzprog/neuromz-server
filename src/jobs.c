@@ -193,8 +193,8 @@ static void fail_job(job *j, const api_error *e) { /* lock held */
 
 /* ---------------------------------------------------------- callbacks */
 
-static int on_epoch(const nmz_epoch_info *info, void *user) {
-    job *j = (job *)user;
+static int on_epoch(const nmz_epoch_info *info, void *ud) {
+    job *j = (job *)ud;
     nmzp_buf b;
     nmzp_jw w;
     int stop;
@@ -225,8 +225,8 @@ static int on_epoch(const nmz_epoch_info *info, void *user) {
     return stop;
 }
 
-static int on_batch(const nmz_batch_info *info, void *user) {
-    job *j = (job *)user;
+static int on_batch(const nmz_batch_info *info, void *ud) {
+    job *j = (job *)ud;
     int stop;
     plat_lock(&g_mu);
     j->batch = info->batch;
@@ -307,7 +307,7 @@ static void run_job(job *j) {
     if (j->batches_done > 0) {
         int created = 0;
         if (!strcmp(j->save, "client") && !strcmp(storage, "server")) {
-            char out[80];
+            char out[160];
             snprintf(out, sizeof out, "%s.%s", j->model, j->id);
             if (strlen(out) > 64) snprintf(out, sizeof out, "m.%s", j->id);
             if (store_put_model(out, &owner, "client", net, 1, NULL, &created, &e)) goto failed;

@@ -123,14 +123,14 @@ static char *dup_str(const char *t) {
 
 /* ---------------------------------------------------------- start-up */
 
-static void load_model_meta(const char *file, void *user) {
+static void load_model_meta(const char *file, void *ud) {
     char path[CFG_PATH], name[80], nmz[CFG_PATH];
     size_t n = strlen(file) - strlen(".meta.json"), len;
     char *text;
     nmzp_json *j;
     mrec *m;
     double d;
-    (void)user;
+    (void)ud;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
@@ -167,13 +167,13 @@ static void load_model_meta(const char *file, void *user) {
 }
 
 /* a .nmz without metadata (copied in by hand): adopt it, owner admin */
-static void adopt_model(const char *file, void *user) {
+static void adopt_model(const char *file, void *ud) {
     char name[80], path[CFG_PATH];
     size_t n = strlen(file) - 4;
     nmz_net *net = NULL;
     api_error e;
     mrec *m;
-    (void)user;
+    (void)ud;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
@@ -196,14 +196,14 @@ static void adopt_model(const char *file, void *user) {
     nmz_net_free(net);
 }
 
-static void load_set_meta(const char *file, void *user) {
+static void load_set_meta(const char *file, void *ud) {
     char path[CFG_PATH], name[80];
     size_t n = strlen(file) - strlen(".meta.json"), len;
     char *text;
     nmzp_json *j;
     drec *d;
     double v;
-    (void)user;
+    (void)ud;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
@@ -243,9 +243,9 @@ static void load_set_meta(const char *file, void *user) {
     g_sets = d;
 }
 
-static void wipe_client(const char *file, void *user) {
+static void wipe_client(const char *file, void *ud) {
     char path[CFG_PATH];
-    (void)user;
+    (void)ud;
     if (!plat_join(path, sizeof path, g_client_dir, file)) plat_remove(path);
 }
 
