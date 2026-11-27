@@ -1,6 +1,6 @@
 /* plat.c — threads, locks, files and signals for Windows and POSIX. */
 #if !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* POSIX 2008 and XSI: realpath */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #endif

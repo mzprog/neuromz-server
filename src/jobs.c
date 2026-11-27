@@ -311,7 +311,7 @@ static void run_job(job *j) {
             snprintf(out, sizeof out, "%s.%s", j->model, j->id);
             if (strlen(out) > 64) snprintf(out, sizeof out, "m.%s", j->id);
             if (store_put_model(out, &owner, "client", net, 1, NULL, &created, &e)) goto failed;
-            snprintf(j->output_model, sizeof j->output_model, "%s", out);
+            snprintf(j->output_model, sizeof j->output_model, "%.64s", out); /* at most 64, above */
         } else {
             if (store_put_model(j->model, &owner, j->save, net, 2, j->id, &created, &e)) goto failed;
             snprintf(j->output_model, sizeof j->output_model, "%s", j->model);

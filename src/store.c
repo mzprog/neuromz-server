@@ -143,7 +143,7 @@ static void load_model_meta(const char *file, void *ud) {
         log_line(LOG_WARN, "store", "file=%s message=%s", log_quote(path), log_quote("unreadable metadata: skipped"));
         return;
     }
-    snprintf(m->name, sizeof m->name, "%s", name);
+    snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
     snprintf(m->owner, sizeof m->owner, "%s", nmzp_json_get_str(j, "owner") ? nmzp_json_get_str(j, "owner") : "admin");
     snprintf(m->storage, sizeof m->storage, "server");
     if (nmzp_json_get_num(j, "created", &d)) m->created = (long long)d;
@@ -180,7 +180,7 @@ static void adopt_model(const char *file, void *ud) {
     if (!nmzp_name_valid(name) || find_model(name)) return;
     if (plat_join(path, sizeof path, g_srv.cfg.models_dir, file) || work_load(path, &net, &e)) return;
     if ((m = calloc(1, sizeof *m)) != NULL) {
-        snprintf(m->name, sizeof m->name, "%s", name);
+        snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
         snprintf(m->owner, sizeof m->owner, "admin");
         snprintf(m->storage, sizeof m->storage, "server");
         m->created = m->updated = m->last_used = nmzp_now();
@@ -215,7 +215,7 @@ static void load_set_meta(const char *file, void *ud) {
         nmzp_json_free(j);
         return;
     }
-    snprintf(d->name, sizeof d->name, "%s", name);
+    snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
 #define S(field, key, def)                                                                                             \
     snprintf(d->field, sizeof d->field, "%s", nmzp_json_get_str(j, key) ? nmzp_json_get_str(j, key) : def)
     S(owner, "owner", "admin");
@@ -456,7 +456,7 @@ int store_put_model(const char *name, const user *u, const char *storage, nmz_ne
         if (!(m = calloc(1, sizeof *m))) {
             r = api_fail(e, 500, "internal", "out of memory");
         } else {
-            snprintf(m->name, sizeof m->name, "%s", name);
+            snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
             snprintf(m->owner, sizeof m->owner, "%s", u->name);
             m->created = nmzp_now();
             is_new = 1;
@@ -639,7 +639,7 @@ int store_put_dataset(const char *name, const user *u, const char *format, const
     if (check_format(format, labels, e)) return -1;
     if (!n) return api_fail(e, 400, "bad_request", "the dataset is empty");
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, 500, "internal", "out of memory");
-    snprintf(d->name, sizeof d->name, "%s", name);
+    snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
     snprintf(d->owner, sizeof d->owner, "%s", u->name);
     snprintf(d->format, sizeof d->format, "%s", format);
     snprintf(d->labels, sizeof d->labels, "%s", labels ? labels : "");
@@ -752,7 +752,7 @@ int store_register_dataset(const char *name, const user *u, const char *rel_path
         free(d);
         return -1;
     }
-    snprintf(d->name, sizeof d->name, "%s", name);
+    snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
     snprintf(d->owner, sizeof d->owner, "%s", u->name);
     snprintf(d->format, sizeof d->format, "%s", format);
     snprintf(d->labels, sizeof d->labels, "%s", labels ? labels : "");
