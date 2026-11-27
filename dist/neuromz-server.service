@@ -1,0 +1,51 @@
+# neuromz-server under systemd (Linux).
+#
+#   sudo install -m 755 build/neuromz-server /usr/local/bin/
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin neuromz
+#   sudo install -D -m 644 dist/server.conf.example /etc/neuromz/server.conf    # then edit it
+#   neuromz-server --new-token admin admin        # prints a token and its line for the file:
+#   sudo sh -c 'echo "admin  admin  sha256:..." > /etc/neuromz/tokens.conf'
+#   sudo chown root:neuromz /etc/neuromz/tokens.conf && sudo chmod 640 /etc/neuromz/tokens.conf
+#   sudo install -m 644 dist/neuromz-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now neuromz-server
+#   journalctl -u neuromz-server -f              # the log (one line per request and job event)
+#
+# Models and datasets go to /var/lib/neuromz (StateDirectory: the server uses
+# it when the configuration does not name other directories); the tokens
+# file defaults to /etc/neuromz/tokens.conf (ConfigurationDirectory). The
+# server listens on 127.0.0.1:8470 unless server.conf says otherwise; put a
+# reverse proxy in front for TLS (README).
+
+[Unit]
+Description=NeuroMZ server (models, training and inference jobs over HTTP)
+Documentation=https://github.com/mzprog/neuromz-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=neuromz
+Group=neuromz
+ExecStart=/usr/local/bin/neuromz-server --foreground --config /etc/neuromz/server.conf
+# SIGTERM: running jobs stop after their current batch, then the server exits
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+StateDirectory=neuromz
+StateDirectoryMode=0750
+ConfigurationDirectory=neuromz
+# hardening; the GPU's device files stay reachable (no PrivateDevices)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
