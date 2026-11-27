@@ -154,8 +154,8 @@ int jobs_model_file(const char *id, char *path, size_t n, api_error *e);
  * its last frame (the end event) went out, 1 when aborted (the caller
  * answers cancelled), -1 when sending failed or the job is unknown (*e). */
 typedef struct sub_sink {
-    int (*send)(void *user, int type, int flags, const void *payload, size_t n);
-    int (*ping)(void *user);
+    int (*send)(void *ud, int type, int flags, const void *payload, size_t n);
+    int (*ping)(void *ud);
     volatile int *abort;
     void *user;
 } sub_sink;

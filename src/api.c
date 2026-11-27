@@ -562,13 +562,13 @@ static int op_cancel(request *rq, nmzp_mw *w, api_error *e) {
     return job_id(rq, &id, e) || jobs_cancel(id, &rq->u, w, e) ? -1 : 0;
 }
 
-static int sub_send(void *user, int type, int flags, const void *p, size_t n) {
-    request *rq = (request *)user;
+static int sub_send(void *ud, int type, int flags, const void *p, size_t n) {
+    request *rq = (request *)ud;
     return conn_send(rq->conn, type, flags, rq->id, p, n);
 }
 
-static int sub_ping(void *user) {
-    request *rq = (request *)user;
+static int sub_ping(void *ud) {
+    request *rq = (request *)ud;
     return conn_send(rq->conn, NMZP_PING, 0, 0, "", 0);
 }
 
