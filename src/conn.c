@@ -65,7 +65,6 @@ static void unlink_req(conn *c, inflight *f) { /* c->mu held */
 
 int conn_send(void *cv, int type, int flags, uint32_t id, const void *p, size_t n) {
     conn *c = (conn *)cv;
-    unsigned char h[NMZP_FRAME_HEADER];
     int r = 0;
     if (n > c->max_out && type != NMZP_GREETING) return -1;
     /* a request's last frame frees its id before it goes out: the client may use the id again once it sees it */
@@ -77,10 +76,9 @@ int conn_send(void *cv, int type, int flags, uint32_t id, const void *p, size_t 
         if (f && !f->uploading) unlink_req(c, f);
         plat_unlock(&c->mu);
     }
-    nmzp_head_encode(h, type, flags, id, (uint32_t)n);
     plat_lock(&c->send_mu);
     if (c->dead) r = -1;
-    else if (nmzp_send_all(c->s, h, sizeof h) || (n && nmzp_send_all(c->s, p, n))) {
+    else if (nmzp_frame_send(c->s, type, flags, id, p, n)) { /* small frames in one write */
         c->dead = 1;
         r = -1;
     }

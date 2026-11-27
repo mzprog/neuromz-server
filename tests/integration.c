@@ -206,8 +206,21 @@ static nmzp_socket open_raw(int handshake, nmzp_client *c) {
     }
     {
         nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
-        char buf[4096];
-        if (s != NMZP_NO_SOCKET) nmzp_recv(s, buf, sizeof buf, 3000); /* the greeting */
+        unsigned char buf[4096];
+        size_t got = 0, want = NMZP_FRAME_HEADER;
+        double end = nmzp_clock() + 3;
+        /* the whole greeting, however the segments arrive: its header, then its length */
+        while (s != NMZP_NO_SOCKET && got < want && got < sizeof buf && nmzp_clock() < end) {
+            long k = nmzp_recv(s, buf + got, want - got, 500);
+            if (k == -2) continue;
+            if (k <= 0) break;
+            got += (size_t)k;
+            if (got == NMZP_FRAME_HEADER && want == NMZP_FRAME_HEADER) {
+                nmzp_frame_head h;
+                nmzp_head_decode(buf, &h);
+                want = NMZP_FRAME_HEADER + (h.length < sizeof buf - NMZP_FRAME_HEADER ? h.length : 0);
+            }
+        }
         return s;
     }
 }
@@ -325,6 +338,7 @@ static void t_malformed(void) {
 
 typedef struct load_arg {
     int ok, n;
+    char why[80]; /* the first failure */
 } load_arg;
 
 static void hammer(void *arg) {
@@ -332,8 +346,11 @@ static void hammer(void *arg) {
     int i;
     for (i = 0; i < a->n; i++) {
         req r;
+        const char *res;
         begin(&r, "server.capabilities");
-        a->ok += !strcmp(result(g_admin, &r), "ok");
+        res = result(g_admin, &r);
+        a->ok += !strcmp(res, "ok");
+        if (strcmp(res, "ok") && !a->why[0]) snprintf(a->why, sizeof a->why, "capabilities: %s", res);
         begin(&r, "models.predict");
         nmzp_mw_kstr(&r.w, "name", "it-xor");
         nmzp_mw_key(&r.w, "inputs");
@@ -347,7 +364,9 @@ static void hammer(void *arg) {
         nmzp_mw_int(&r.w, 1);
         nmzp_mw_end_arr(&r.w);
         nmzp_mw_end_arr(&r.w);
-        a->ok += !strcmp(result(g_reader, &r), "ok");
+        res = result(g_reader, &r);
+        a->ok += !strcmp(res, "ok");
+        if (strcmp(res, "ok") && !a->why[0]) snprintf(a->why, sizeof a->why, "predict: %s", res);
     }
 }
 
@@ -355,16 +374,19 @@ static void t_concurrent_clients(void) {
     plat_thread t[8];
     load_arg a[8];
     int i, ok = 0;
+    const char *why = "";
     for (i = 0; i < 8; i++) {
         a[i].ok = 0;
         a[i].n = 15;
+        a[i].why[0] = '\0';
         plat_thread_start(&t[i], hammer, &a[i]);
     }
     for (i = 0; i < 8; i++) {
         plat_thread_join(&t[i]);
         ok += a[i].ok;
+        if (a[i].why[0] && !why[0]) why = a[i].why;
     }
-    CHECK(ok == 8 * 15 * 2, "%d of %d concurrent requests succeeded", ok, 8 * 15 * 2);
+    CHECK(ok == 8 * 15 * 2, "%d of %d concurrent requests succeeded (%s)", ok, 8 * 15 * 2, why);
 }
 
 /* eight requests in flight on one connection, all answered, each once */
