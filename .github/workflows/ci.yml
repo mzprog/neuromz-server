@@ -1,4 +1,4 @@
-# CI for the server: Linux (GCC, Clang; Release, and ASan + UBSan with the
+# CI for the server (the badge; testing is local, DESIGN S24): Linux (GCC, Clang; Release, and ASan + UBSan with the
 # protocol's own tests and a longer phase of mutated frames against the live
 # server),
 # Windows (MSVC), and the CUDA build compiled on Linux and Windows (no GPU on
@@ -129,7 +129,7 @@ jobs:
           curl -fsSL "$base/redistrib_${{ matrix.cuda }}.json" -o redist.json
           mkdir -p "$HOME/cuda"
           for pkg in cuda_nvcc cuda_cudart cuda_crt cccl libnvvm; do
-            rel=$(python3 -c "import json; print(json.load(open('redist.json'))['$pkg']['linux-x86_64']['relative_path'])")
+            rel=$(jq -r --arg p "$pkg" '.[$p]["linux-x86_64"].relative_path' redist.json)
             curl -fsSL "$base/$rel" -o pkg.tar.xz
             tar -xf pkg.tar.xz --strip-components=1 -C "$HOME/cuda"
           done
