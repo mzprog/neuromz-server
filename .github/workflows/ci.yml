@@ -5,19 +5,19 @@
 # the runners: the gpu test reports "skipped", auto falls back to the CPU).
 # Every build runs the integration test, which starts the server on a random
 # port and runs the protocol's conformance suite against it. The library and
-# the protocol come from GitHub at the tags CMakeLists.txt pins; a manual run
-# may name another ref of the protocol (protocol_ref) to try one before its
-# release.
+# the protocol come from GitHub at the commits CMakeLists.txt pins (DESIGN
+# S25); a manual run may name another ref of the protocol (protocol_ref) to
+# try one.
 name: CI
 on:
   push:
-    branches: [master]
+    branches: [2.0.0-dev, master] # development happens on 2.0.0-dev; master moves only at a release
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
     inputs:
       protocol_ref:
-        description: "A ref of neuromz-protocol to build against instead of the pinned tag (empty: the tag)"
+        description: "A ref of neuromz-protocol to build against instead of the pinned commit (empty: the pin)"
         required: false
         default: ""
 
