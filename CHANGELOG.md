@@ -31,6 +31,12 @@ server (protocol 1), 0.2 the first server of protocol 2.
 - **No releases and no version tags** until the owner says the project is
   ready (S22–S25).
 
+### Fixed — 2026-11-28
+
+- The integration test's concurrent jobs run on the CPU. In a CUDA build
+  on a machine with a GPU they ran there, about 100 s each at batch 1, and
+  the test gave up after 60 s; the `gpu` test covers GPU jobs.
+
 ### 0.2.0 — development snapshot, 2026-11-27 (withdrawn)
 
 The server of the NeuroMZ protocol **2.0** (neuromz-protocol 2.0.0), on

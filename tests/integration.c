@@ -700,7 +700,9 @@ static void t_concurrent_jobs(void) {
     int i, max_running = 0, done = 0, k;
     size_t w = 0;
     /* jobs long enough to be seen running (XOR's 4 rows finish between two polls):
-     * 400 rows at batch 1, 300 epochs — a fraction of a second each, seconds under ASan */
+     * 400 rows at batch 1, 300 epochs — a fraction of a second each, seconds under ASan.
+     * On the CPU: on a GPU every batch-1 step is a few kernel launches, about 100 s a
+     * job on a GTX 1660 Ti, longer than this test waits; the gpu test covers GPU jobs. */
     mid = malloc(4000);
     for (i = 0; i < 400; i++) w += (size_t)snprintf(mid + w, 4000 - w, "%d,%d,%d\n", i & 1, (i >> 1) & 1, (i ^ (i >> 1)) & 1);
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-mid", "csv", mid, w, NULL), "ok"), "upload it-mid");
@@ -709,7 +711,7 @@ static void t_concurrent_jobs(void) {
         char name[32];
         snprintf(name, sizeof name, "it-par%d", i);
         make_xor(name, NULL);
-        submit(name, "it-mid", 300, 1, NULL, ids[i], sizeof ids[i]);
+        submit(name, "it-mid", 300, 1, "cpu", ids[i], sizeof ids[i]);
     }
     for (k = 0; k < 600 && done < 4; k++) { /* 60 s */
         int running = count_state("running");
