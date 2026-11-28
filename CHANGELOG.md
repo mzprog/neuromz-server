@@ -13,6 +13,13 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### GCC 12 and Clang warnings, linux-check.sh — 2026-11-28
+
+- **Warning fixed in `src/config.c`** (GCC 12 `-Wformat-truncation`): the
+  name of a configuration file read is bounded to `CFG_PATH - 1` bytes, as
+  the places searched already were (it is only shown by
+  `--print-config`).
+
 ### Versions and branches — 2026-11-28
 
 - **Version `2.0.0-dev`** (`SERVER_VERSION`; CMake's `project(VERSION)`

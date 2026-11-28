@@ -333,7 +333,8 @@ static int load_file(server_config *c, const char *path, char *err, size_t errn)
     }
     r = config_parse_text(c, text, path, err, errn);
     free(text);
-    if (r == 0 && c->n_files < 2) snprintf(c->files[c->n_files++], CFG_PATH, "%s", path);
+    if (r == 0 && c->n_files < 2) /* named for --print-config: cut like searched[] */
+        snprintf(c->files[c->n_files++], CFG_PATH, "%.1023s", path); /* CFG_PATH - 1 */
     return r;
 }
 
