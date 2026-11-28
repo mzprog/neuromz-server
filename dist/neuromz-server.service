@@ -13,13 +13,13 @@
 # Models and datasets go to /var/lib/neuromz (StateDirectory: the server uses
 # it when the configuration does not name other directories); the tokens
 # file defaults to /etc/neuromz/tokens.conf (ConfigurationDirectory). The
-# server listens on 127.0.0.1:8470 (protocol 2, TCP) unless server.conf says
+# server listens on 127.0.0.1:6769 (the NeuroMZ protocol, TCP) unless server.conf says
 # otherwise; there is no TLS yet: other machines reach it on a trusted
 # network, through an SSH tunnel or a VPN (README, "On a network"). The
 # tokens file is the secret of the handshake: keep it 640 root:neuromz.
 
 [Unit]
-Description=NeuroMZ server (models, training and inference jobs over the NeuroMZ protocol 2)
+Description=NeuroMZ server (models, training and inference jobs over the NeuroMZ protocol)
 Documentation=https://github.com/mzprog/neuromz-server
 After=network-online.target
 Wants=network-online.target

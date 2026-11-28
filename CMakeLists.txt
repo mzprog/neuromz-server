@@ -1,20 +1,20 @@
 # neuromz-server — a daemon that hosts NeuroMZ models and runs training and
-# inference jobs over the NeuroMZ protocol 2 (its own binary protocol on TCP).
+# inference jobs over the NeuroMZ protocol (its own binary protocol on TCP).
 #
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   [-DNMZ_CUDA=ON]
 #   cmake --build build                               build/neuromz-server
 #   ctest --test-dir build                            unit + integration tests (the conformance suite)
 #
 # Its two dependencies come from GitHub at pinned commits (full SHAs on their
-# 2.0.0-dev branches, DESIGN S25: update them in the same piece of work as a
-# change they need), or from local checkouts:
+# development branches, DESIGN S25: update them in the same piece of work as
+# a change they need), or from local checkouts:
 #   NMZ_LIBRARY_REF / -DNMZ_LOCAL_PATH=../neuromz             the NeuroMZ library
 #   NMZP_REF        / -DNMZP_LOCAL_PATH=../neuromz-protocol    the protocol (wire library, conformance suite)
 cmake_minimum_required(VERSION 3.21)
-project(neuromz_server VERSION 2.0.0 DESCRIPTION "NeuroMZ server: models, training jobs, inference over the NeuroMZ protocol 2" LANGUAGES C)
+project(neuromz_server VERSION 2.0.0 DESCRIPTION "NeuroMZ server: models, training jobs, inference over the NeuroMZ protocol" LANGUAGES C)
 
 # The version string: CMake's VERSION holds numbers only, so the whole string
-# (2.0.0-dev until the first release, DESIGN S22-S23) is here and in
+# (2.0.0-dev until the first release, DESIGN S23) is here and in
 # src/server.h (SERVER_VERSION); they must agree with each other and with the
 # VERSION above.
 set(NMZS_VERSION_STRING "2.0.0-dev")
@@ -24,12 +24,12 @@ if(NOT _nmzs_h STREQUAL "#define SERVER_VERSION \"${NMZS_VERSION_STRING}\""
   message(FATAL_ERROR "src/server.h (${_nmzs_h}) does not match the version here (${PROJECT_VERSION}, ${NMZS_VERSION_STRING})")
 endif()
 
-set(NMZ_LIBRARY_REF "1eb116df27debea593f7cb74e59eb21d18451a18" CACHE STRING
-    "Commit of the NeuroMZ library fetched from GitHub (a full SHA on 2.0.0-dev; a branch or tag to try one)")
+set(NMZ_LIBRARY_REF "8eeca1ea7432357d8b9e68330a29b4750ff2df61" CACHE STRING
+    "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.0.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "ddd45387d4ae284274dd3be710c005c2addd45ee" CACHE STRING
-    "Commit of neuromz-protocol fetched from GitHub (a full SHA on 2.0.0-dev; a branch or tag to try one)")
+set(NMZP_REF "71f30d1abf28d0efb59188b03ed183ee245cbee5" CACHE STRING
+    "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 1.0.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")
 option(NMZ_CUDA "Build the library's CUDA backend (jobs on NVIDIA GPUs)" OFF)

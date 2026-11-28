@@ -1,4 +1,4 @@
-/* conn.c — the listener of protocol 2 (PROTOCOL.md §2–§10; decision S2:
+/* conn.c — the protocol's listener (PROTOCOL.md §2–§10; decision S2:
  * our own, on nmzp's frames, no third-party code). One thread per
  * connection reads its frames: the greeting, the hello and its proof, the
  * welcome, then requests. Each request runs in a thread of its own, so
@@ -132,8 +132,8 @@ static int read_frame(conn *c, nmzp_buf *rx, int handshake, nmzp_frame_head *h, 
         int code = 0, r;
         if (handshake && looks_like_http(rx))
             return fatal(c, NMZP_E_PROTOCOL,
-                         "this is a NeuroMZ server of protocol 2: it speaks its own binary protocol, not HTTP "
-                         "(PROTOCOL.md); use a client of protocol 2");
+                         "this is a NeuroMZ server: it speaks the NeuroMZ protocol (PROTOCOL.md), not HTTP; "
+                         "use a NeuroMZ client");
         r = nmzp_frame_next(rx->data ? rx->data : "", rx->len, handshake ? NMZP_HANDSHAKE_MAX : c->max_in, h, &payload,
                             &used, &code);
         if (r < 0) {
@@ -142,7 +142,7 @@ static int read_frame(conn *c, nmzp_buf *rx, int handshake, nmzp_frame_head *h, 
                 snprintf(msg, sizeof msg, "a frame of %lu bytes; the limit is %lu", (unsigned long)h->length,
                          (unsigned long)(handshake ? NMZP_HANDSHAKE_MAX : c->max_in));
             else if (code == NMZP_E_UNKNOWN_FRAME)
-                snprintf(msg, sizeof msg, "frame type 0x%02x is not one of protocol 2", (unsigned)h->type);
+                snprintf(msg, sizeof msg, "frame type 0x%02x is not one of the protocol's", (unsigned)h->type);
             else
                 snprintf(msg, sizeof msg, "a frame header with flags 0x%02x or reserved bits set", (unsigned)h->flags);
             return fatal(c, code, msg);

@@ -29,7 +29,7 @@ static const key k_keys[] = {
      "Address to listen on. 127.0.0.1 (the default) accepts this machine only; 0.0.0.0 every\n"
      "IPv4 interface. Tokens never travel (a challenge and response), but the rest of the\n"
      "protocol is not encrypted: on an untrusted network use an SSH tunnel or a VPN (README)."},
-    {"network", "port", T_INT, "8470", 0, 65535, NULL, F(port), "TCP port (0 = any free port)."},
+    {"network", "port", T_INT, "6769", 0, 65535, NULL, F(port), "TCP port (0 = any free port)."},
     {"network", "max_connections", T_INT, "64", 1, 100000, NULL, F(max_connections),
      "Connections at once; more get too_many_connections at once (a client keeps one\n"
      "connection for all its requests and subscriptions)."},
@@ -98,9 +98,9 @@ static const key k_keys[] = {
 /* where each value came from, parallel to k_keys */
 static char g_source[N_KEYS][CFG_PATH + 32];
 
-/* the HTTP server's keys (protocol 1): renamed ones still set their new key,
- * removed ones are ignored; both are reported (config_warnings) so an older
- * file keeps working */
+/* the keys of the HTTP stage of early development: renamed ones still set
+ * their new key, removed ones are ignored; both are reported
+ * (config_warnings) so an older file keeps working */
 static const struct {
     const char *section, *name, *now;
 } k_old[] = {{"network", "max_clients", "max_connections"},
@@ -116,47 +116,24 @@ const char *config_warnings(void) { return g_warnings; }
 static void warn_old(const char *file, int line, int k) {
     size_t used = strlen(g_warnings);
     if (k_old[k].now)
-        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s (protocol 2)\n", file, line,
+        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s\n", file, line,
                  k_old[k].section, k_old[k].name, k_old[k].section, k_old[k].now);
     else
         snprintf(g_warnings + used, sizeof g_warnings - used,
-                 "%s:%d: [%s] %s is gone (it was for HTTP; protocol 2 has no HTTP): ignored\n", file, line,
+                 "%s:%d: [%s] %s is gone (it was for HTTP; the server has no HTTP): ignored\n", file, line,
                  k_old[k].section, k_old[k].name);
 }
 
-void config_state_dir(char *out, size_t n) {
-#if defined(_WIN32)
-    const char *pd = plat_getenv("ProgramData");
-    snprintf(out, n, "%s\\NeuroMZ", pd && *pd ? pd : "C:\\ProgramData");
-#else
-    const char *xdg = getenv("XDG_DATA_HOME"), *sd = getenv("STATE_DIRECTORY");
-    if (sd && *sd) /* systemd's StateDirectory= (the first, if several) */
-        snprintf(out, n, "%.*s", (int)(strchr(sd, ':') ? (size_t)(strchr(sd, ':') - sd) : strlen(sd)), sd);
-    else if (plat_is_root() || !*plat_home())
-        snprintf(out, n, "/var/lib/neuromz");
-    else if (xdg && *xdg)
-        snprintf(out, n, "%s/neuromz", xdg);
-    else
-        snprintf(out, n, "%s/.local/share/neuromz", plat_home());
-#endif
-}
+void config_state_dir(char *out, size_t n) { plat_state_dir(out, n); }
 
 static void computed_default(const char *def, char *out, size_t n) {
     char st[CFG_PATH];
     config_state_dir(st, sizeof st);
     if (!strcmp(def, "@models")) plat_join(out, n, st, "models");
     else if (!strcmp(def, "@datasets")) plat_join(out, n, st, "datasets");
-    else if (!strcmp(def, "@tokens")) {
-#if defined(_WIN32)
-        plat_join(out, n, st, "tokens.conf");
-#else
-        const char *cd = getenv("CONFIGURATION_DIRECTORY"); /* systemd's ConfigurationDirectory= */
-        if (cd && *cd)
-            snprintf(out, n, "%.*s/tokens.conf", (int)(strchr(cd, ':') ? (size_t)(strchr(cd, ':') - cd) : strlen(cd)), cd);
-        else if (plat_is_root() || !*plat_home()) snprintf(out, n, "/etc/neuromz/tokens.conf");
-        else snprintf(out, n, "%s/.config/neuromz/tokens.conf", plat_home());
-#endif
-    } else
+    else if (!strcmp(def, "@tokens"))
+        plat_tokens_file(out, n, st);
+    else
         snprintf(out, n, "%s", def);
 }
 
@@ -377,16 +354,10 @@ int config_load(server_config *c, const char *explicit_path, const config_flag *
     if (explicit_path) {
         if (load_file(c, explicit_path, err, errn)) return -1;
     } else {
-        char paths[2][CFG_PATH];
-        int np = 0;
-#if defined(_WIN32)
-        char st[CFG_PATH];
+        char paths[2][PLAT_CONFIG_PATH], st[CFG_PATH];
+        int np;
         config_state_dir(st, sizeof st);
-        plat_join(paths[np++], CFG_PATH, st, "server.conf");
-#else
-        snprintf(paths[np++], CFG_PATH, "/etc/neuromz/server.conf");
-        if (*plat_home()) snprintf(paths[np++], CFG_PATH, "%s/.config/neuromz/server.conf", plat_home());
-#endif
+        np = plat_config_files(paths, st);
         for (i = 0; i < np; i++) {
             snprintf(c->searched[c->n_searched++], CFG_PATH, "%.1023s", paths[i]); /* CFG_PATH - 1 */
             if (plat_exists(paths[i]) && load_file(c, paths[i], err, errn)) return -1;

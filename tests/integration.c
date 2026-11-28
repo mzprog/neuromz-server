@@ -275,7 +275,7 @@ static void t_malformed(void) {
     CHECK(!strcmp(first_error(s, 5000), "frame_too_large"), "garbage instead of a hello");
     nmzp_close(s);
     s = open_raw(0, &c);
-    nmzp_send_all(s, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n", 37);
+    nmzp_send_all(s, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27);
     CHECK(!strcmp(first_error(s, 5000), "protocol_error"), "an HTTP request");
     nmzp_close(s);
     /* a slow client: half a hello, then silence past the handshake timeout (2 s) */

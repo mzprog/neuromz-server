@@ -21,8 +21,8 @@
 #include "plat.h"
 
 #define SERVER_NAME "neuromz-server"
-/* "2.0.0-dev" until the first release (DESIGN S22-S23); the wire protocol
- * has its own number (NMZP_PROTOCOL_MAJOR) */
+/* "2.0.0-dev" until the first release (DESIGN S23); the protocol has its
+ * own version (NMZP_VERSION) and number (NMZP_PROTOCOL_MAJOR) */
 #define SERVER_VERSION "2.0.0-dev"
 
 /* ---------------------------------------------------------- the server */

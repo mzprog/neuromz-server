@@ -1,4 +1,6 @@
-/* plat.c — threads, locks, files and signals for Windows and POSIX. */
+/* plat.c — the server's portability layer (DESIGN S26): threads, locks,
+ * files, signals and the default places of state and configuration, for
+ * Windows and POSIX (the Windows service is service.c). */
 #if !defined(_WIN32)
 #define _XOPEN_SOURCE 700 /* POSIX 2008 and XSI: realpath */
 #if defined(__APPLE__)
@@ -9,6 +11,7 @@
 #include "plat.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -534,5 +537,58 @@ void plat_on_stop(volatile int *flag) {
         sa.sa_handler = SIG_IGN;
         sigaction(SIGPIPE, &sa, NULL);
     }
+#endif
+}
+
+/* ------------------------------------------------ the server's default places */
+
+void plat_state_dir(char *out, size_t n) {
+#if defined(_WIN32)
+    const char *pd = plat_getenv("ProgramData");
+    snprintf(out, n, "%s\\NeuroMZ", pd && *pd ? pd : "C:\\ProgramData");
+#else
+    const char *xdg = getenv("XDG_DATA_HOME"), *sd = getenv("STATE_DIRECTORY");
+    if (sd && *sd) /* systemd's StateDirectory= (the first, if several) */
+        snprintf(out, n, "%.*s", (int)(strchr(sd, ':') ? (size_t)(strchr(sd, ':') - sd) : strlen(sd)), sd);
+    else if (plat_is_root() || !*plat_home())
+        snprintf(out, n, "/var/lib/neuromz");
+    else if (xdg && *xdg)
+        snprintf(out, n, "%s/neuromz", xdg);
+    else
+        snprintf(out, n, "%s/.local/share/neuromz", plat_home());
+#endif
+}
+
+void plat_tokens_file(char *out, size_t n, const char *state_dir) {
+#if defined(_WIN32)
+    plat_join(out, n, state_dir, "tokens.conf");
+#else
+    const char *cd = getenv("CONFIGURATION_DIRECTORY"); /* systemd's ConfigurationDirectory= */
+    (void)state_dir;
+    if (cd && *cd)
+        snprintf(out, n, "%.*s/tokens.conf", (int)(strchr(cd, ':') ? (size_t)(strchr(cd, ':') - cd) : strlen(cd)), cd);
+    else if (plat_is_root() || !*plat_home()) snprintf(out, n, "/etc/neuromz/tokens.conf");
+    else snprintf(out, n, "%s/.config/neuromz/tokens.conf", plat_home());
+#endif
+}
+
+int plat_config_files(char paths[][PLAT_CONFIG_PATH], const char *state_dir) {
+    int np = 0;
+#if defined(_WIN32)
+    plat_join(paths[np++], PLAT_CONFIG_PATH, state_dir, "server.conf");
+#else
+    (void)state_dir;
+    snprintf(paths[np++], PLAT_CONFIG_PATH, "/etc/neuromz/server.conf");
+    if (*plat_home()) snprintf(paths[np++], PLAT_CONFIG_PATH, "%s/.config/neuromz/server.conf", plat_home());
+#endif
+    return np;
+}
+
+const char *plat_service_usage(void) {
+#if defined(_WIN32)
+    return "  --install-service        register the Windows service NeuroMZServer (as administrator)\n"
+           "  --uninstall-service      remove it\n";
+#else
+    return "";
 #endif
 }

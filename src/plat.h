@@ -91,4 +91,20 @@ int plat_stderr_is_terminal(void); /* a person can read what goes to stderr (not
 /* SIGINT/SIGTERM (POSIX), Ctrl+C/close (Windows console) set *flag */
 void plat_on_stop(volatile int *flag);
 
+/* ------------------------------------------- the server's default places */
+
+#define PLAT_CONFIG_PATH 1024
+/* where state lives by default: %ProgramData%\NeuroMZ; systemd's
+ * StateDirectory, /var/lib/neuromz (root), $XDG_DATA_HOME/neuromz or
+ * ~/.local/share/neuromz */
+void plat_state_dir(char *out, size_t n);
+/* the default tokens file: STATE\tokens.conf; systemd's
+ * ConfigurationDirectory, /etc/neuromz (root) or ~/.config/neuromz */
+void plat_tokens_file(char *out, size_t n, const char *state_dir);
+/* the configuration files read when there is no --config, in order (at most
+ * 2): STATE\server.conf; /etc/neuromz/server.conf, ~/.config/neuromz/server.conf */
+int plat_config_files(char paths[][PLAT_CONFIG_PATH], const char *state_dir);
+/* --help's lines for the system's service options ("" where there are none) */
+const char *plat_service_usage(void);
+
 #endif

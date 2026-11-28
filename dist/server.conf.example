@@ -23,7 +23,7 @@ bind = 127.0.0.1
 
 # TCP port (0 = any free port).
 # 0..65535
-port = 8470
+port = 6769
 
 # Connections at once; more get too_many_connections at once (a client keeps one
 # connection for all its requests and subscriptions).
