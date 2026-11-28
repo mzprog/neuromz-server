@@ -199,7 +199,7 @@ The server reads the file at start. A token never crosses the network:
 the client proves it knows it with HMAC-SHA256 over the server's random
 nonce and its own, keyed by the token's SHA-256 — the hash the file
 keeps — and the server proves the same back
-([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/2.0.0-dev/PROTOCOL.md#6-authentication)).
+([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
 authenticate as its users. Keep it readable by the server's account only
 (mode 600 or 640 with the server's group; on Windows, the default
@@ -353,7 +353,7 @@ The client sees its `session` in the handshake's WELCOME.
 
 ## The protocol
 
-[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/2.0.0-dev/PROTOCOL.md)
+[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/PROTOCOL.md)
 specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then

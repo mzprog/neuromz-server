@@ -3,7 +3,7 @@
 Why the reference server of the
 [NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) is built the
 way it is. The protocol's own decisions are P1–P42 in
-[its DESIGN](https://github.com/mzprog/neuromz-protocol/blob/2.0.0-dev/docs/DESIGN.md)
+[its DESIGN](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/docs/DESIGN.md)
 (P18–P37, P42, P44 and P45: the NeuroMZ protocol, protocol 1, which this
 server speaks; there is no HTTP any more); the library's are 1–172 in
 [neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/docs/DESIGN.md)
