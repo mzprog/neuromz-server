@@ -31,6 +31,22 @@ server (protocol 1), 0.2 the first server of protocol 2.
 - **No releases and no version tags** until the owner says the project is
   ready (S22–S25).
 
+### Portability layer, protocol 1, port 6769 — 2026-11-28
+
+- **The default places** (the state directory, the tokens file, the
+  configuration files) and the service options of `--help` moved from
+  `config.c` and `main.c` into `plat.c`, the portability layer (S26).
+- **`--version`** prints `neuromz-server 2.0.0-dev (library 2.0.0-dev,
+  protocol 1.0.0-dev)`: the protocol library's version.
+- **Port 6769** by default (N-R-M-Z on a phone keypad), instead of 8470;
+  `dist/server.conf.example` follows.
+- The messages say "the NeuroMZ protocol" (protocol 1); the HTTP stage of
+  early development never counts as a protocol version.
+- The library and the protocol are pinned at their new commits (the
+  protocol on its `1.0.0-dev`); the shared decisions in their new words
+  (S22–S26). The CI file (kept for the badge) reads NVIDIA's index with
+  `jq` instead of Python.
+
 ### Fixed — 2026-11-28
 
 - The integration test's concurrent jobs run on the CPU. In a CUDA build

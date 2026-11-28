@@ -8,7 +8,8 @@ without, and point clients at it. It speaks the
 binary protocol of its own over TCP (length-prefixed frames, a MessagePack
 subset, an HMAC-SHA256 challenge so tokens never travel, several requests
 at once, progress pushed on the same connection) — **not HTTP**: the
-server has no HTTP at all. Written in C11 like the library, with no other
+server has no HTTP at all. It listens on port 6769 by default (N-R-M-Z on
+a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
 NeuroMZ is in active development, with no releases yet (the version is
@@ -65,7 +66,7 @@ one admin token and shows the token once (it stores only its SHA-256):
 neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin token (it is stored hashed; keep it now):
   nmz_3f6c…
 ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0-dev protocol=2.0 library=2.0.0-dev device=cuda ...
-ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=8470 protocol=2.0
+ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=6769 protocol=2.0
 ```
 
 Then, from the [`neuromz` program](https://github.com/mzprog/neuromz-cli#remote-mode):
@@ -76,7 +77,7 @@ neuromz --host 127.0.0.1 --token nmz_3f6c… new --preset mnist-cnn --name digit
 neuromz --host 127.0.0.1 --token nmz_3f6c… -m digits train mnist --epochs 2   # uploads data/train-*-ubyte once
 ```
 
-`nmz-conformance --host 127.0.0.1:8470 --token …` (from
+`nmz-conformance --host 127.0.0.1:6769 --token …` (from
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)) checks a
 running server against the protocol.
 
@@ -109,7 +110,7 @@ machine that other machines use might say:
 ```ini
 [network]
 bind = 0.0.0.0              ; every interface (no TLS yet: see "On a network")
-port = 8470
+port = 6769
 max_connections = 64
 idle_timeout_s = 300        ; a silent connection with nothing in flight is closed
 handshake_timeout_s = 10
@@ -171,13 +172,13 @@ queue_size, keep_finished_hours · `[limits]` max_frame_mb,
 max_inflight_per_connection, max_upload_mb, max_layer_size, max_epochs ·
 `[trace]` enabled, max_events · `[logging]` level, file.
 
-**Upgrading from the HTTP server (protocol 1)**: its HTTP-only keys
+**Upgrading from the HTTP stage of early development**: its HTTP-only keys
 (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,
 `body_timeout_s`) are reported at start and ignored; `max_clients` still
 works and sets `max_connections`. The tokens file, the models and the
 datasets are used as they are (an older store's model descriptions are
 rebuilt once from the `.nmz` files at the first start). Clients must speak
-protocol 2 (the `neuromz` program's remote mode does).
+the NeuroMZ protocol (the `neuromz` program's remote mode does).
 
 ## Tokens and permissions
 
@@ -281,7 +282,7 @@ file to exist (`--new-token` prints the line to put in it).
 
 ## On a network
 
-Protocol 2 has no TLS yet (it is planned as STARTTLS in the handshake):
+The protocol has no TLS yet (it is planned as STARTTLS in the handshake):
 tokens never travel, but models, data and answers are readable — and
 alterable — by anyone on the path. The server listens on 127.0.0.1 by
 default. To serve other machines:
@@ -290,16 +291,16 @@ default. To serve other machines:
   firewall rule for the port, e.g. on Windows (Private networks only):
 
   ```powershell
-  New-NetFirewallRule -DisplayName "NeuroMZ server" -Direction Inbound -Protocol TCP -LocalPort 8470 -Action Allow -Profile Private
+  New-NetFirewallRule -DisplayName "NeuroMZ server" -Direction Inbound -Protocol TCP -LocalPort 6769 -Action Allow -Profile Private
   ```
 
-  on Linux with ufw: `sudo ufw allow from 192.168.1.0/24 to any port 8470 proto tcp`.
+  on Linux with ufw: `sudo ufw allow from 192.168.1.0/24 to any port 6769 proto tcp`.
 
 * **Anywhere else, through an SSH tunnel or a VPN**: keep `bind =
   127.0.0.1` and reach the port through the tunnel:
 
   ```sh
-  ssh -N -L 8470:127.0.0.1:8470 user@gpu-box        # then: neuromz --host 127.0.0.1 ...
+  ssh -N -L 6769:127.0.0.1:6769 user@gpu-box        # then: neuromz --host 127.0.0.1 ...
   ```
 
   or put the machines on a WireGuard or Tailscale network and bind to its
@@ -365,7 +366,7 @@ SHA-256, errors with stable numeric codes.
 
 ## Tests
 
-* `unit` — the configuration parser and its precedence, the HTTP server's
+* `unit` — the configuration parser and its precedence, the HTTP stage's
   keys, tokens, key ids and proofs, names and paths (63 checks).
 * `integration` — the server as a separate process on a random port: the
   protocol's conformance suite against it (25 areas, among them bad magic,
