@@ -98,8 +98,9 @@ static const key k_keys[] = {
 /* where each value came from, parallel to k_keys */
 static char g_source[N_KEYS][CFG_PATH + 32];
 
-/* 0.1's HTTP-era keys: renamed ones still set their new key, removed ones
- * are ignored; both are reported (config_warnings) so a 0.1 file keeps working */
+/* the HTTP server's keys (protocol 1): renamed ones still set their new key,
+ * removed ones are ignored; both are reported (config_warnings) so an older
+ * file keeps working */
 static const struct {
     const char *section, *name, *now;
 } k_old[] = {{"network", "max_clients", "max_connections"},
@@ -115,11 +116,11 @@ const char *config_warnings(void) { return g_warnings; }
 static void warn_old(const char *file, int line, int k) {
     size_t used = strlen(g_warnings);
     if (k_old[k].now)
-        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s (0.2.0)\n", file, line,
+        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s (protocol 2)\n", file, line,
                  k_old[k].section, k_old[k].name, k_old[k].section, k_old[k].now);
     else
         snprintf(g_warnings + used, sizeof g_warnings - used,
-                 "%s:%d: [%s] %s is gone in 0.2.0 (it was for HTTP; protocol 2 has no HTTP): ignored\n", file, line,
+                 "%s:%d: [%s] %s is gone (it was for HTTP; protocol 2 has no HTTP): ignored\n", file, line,
                  k_old[k].section, k_old[k].name);
 }
 

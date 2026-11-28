@@ -54,7 +54,8 @@ void config_print(const server_config *c, FILE *f);
 void config_example(FILE *f);
 /* Parse INI text into c (for the tests): 0 = ok. `name` labels messages. */
 int config_parse_text(server_config *c, const char *text, const char *name, char *err, size_t errn);
-/* keys of 0.1 that 0.2 renamed or removed, met while loading: one line each ("" = none) */
+/* keys of the HTTP server (protocol 1) that are renamed or gone, met while loading:
+ * one line each ("" = none) */
 const char *config_warnings(void);
 /* the directory the default state lives in (models, datasets, tokens) */
 void config_state_dir(char *out, size_t n);

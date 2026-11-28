@@ -11,7 +11,7 @@
  *      jobs at once (never more than max_concurrent running); cancelling
  *      a queued job
  *   5. a restart: server models and datasets survive, client models do
- *      not; a store of 0.1 (descriptions in JSON) is described afresh
+ *      not; an older store (descriptions in JSON) is described afresh
  *   6. the structured log: a line per connection, request and job event
  *   7. fuzz: mutated frames (requests of every operation, uploads, pings,
  *      aborts, hellos) against the live server — NMZS_FUZZ=N (default
@@ -766,7 +766,7 @@ static int model_storage(const char *name, char *storage, size_t n) {
     return 0;
 }
 
-/* make it-xor's metadata look like a 0.1 store's (the description as JSON text, no desc_mp) */
+/* make it-xor's metadata look like an older store's (the description as JSON text, no desc_mp) */
 static void make_old_meta(void) {
     char path[1200], models[1100];
     size_t n;
@@ -818,7 +818,7 @@ static void t_restart(void) {
     {
         long long params = 0;
         CHECK(nmzp_get_int(v, "params", &params) && params == 17 && nmzp_get(v, "layers") && nmzp_get(v, "config"),
-              "a 0.1 store's model is described afresh (params %lld)", params);
+              "an older store's model is described afresh (params %lld)", params);
     }
     nmzp_val_free(v);
     CHECK(v1 >= 1 && v1 == v2, "with its version (%lld, then %lld)", v1, v2);

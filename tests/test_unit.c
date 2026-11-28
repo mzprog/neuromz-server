@@ -70,7 +70,7 @@ static void test_config(void) {
     plat_setenv("NEUROMZ_SERVER_NETWORK_MAX_CONNECTIONS", "64");
     plat_setenv("NEUROMZ_SERVER_JOBS_QUEUE_SIZE", "16");
     CHECK(config_load(&c, "no-such-file.conf", NULL, 0, err, sizeof err) != 0);
-    /* a 0.1 file: renamed keys still work, HTTP-only ones are ignored, both are reported */
+    /* an HTTP-era file: renamed keys still work, HTTP-only ones are ignored, both are reported */
     CHECK(config_parse_text(&c, "[network]\nmax_clients = 9\ncors_origins = *\nkeep_alive_s = 5\n[limits]\nmax_json_kb = 1\n",
                             "old.conf", err, sizeof err) == 0);
     CHECK(c.max_connections == 9);

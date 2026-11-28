@@ -13,8 +13,9 @@
  * old or the new version, never half of one. The .meta.json files are the
  * server's own (JSON, readable by people); they carry the model's
  * description as the encoded members of its model object (desc_mp, hex),
- * so a listing never loads a model. A 0.1 store (its descriptions in
- * JSON) is described afresh from the .nmz files at start-up. */
+ * so a listing never loads a model. An older store (the HTTP server's,
+ * its descriptions in JSON) is described afresh from the .nmz files at
+ * start-up. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -93,7 +94,7 @@ static unsigned char *members_of(nmz_net *net, int full, size_t *n) {
     return (unsigned char *)b.data; /* the buffer's memory is the result */
 }
 
-/* the description of a model file (a 0.1 store's, or one adopted) */
+/* the description of a model file (an older store's, or one adopted) */
 static int describe_file(const char *path, mrec *m) {
     nmz_net *net = NULL;
     api_error e;
@@ -190,10 +191,10 @@ static void load_model_meta(const char *file, void *ud) {
     nmzp_json_free(j);
     model_path(m, nmz, sizeof nmz);
     m->size = plat_file_size(nmz);
-    if (m->size >= 0 && (!m->desc || !m->desc_short)) { /* a 0.1 store: described afresh, once */
+    if (m->size >= 0 && (!m->desc || !m->desc_short)) { /* an older store: described afresh, once */
         if (!describe_file(nmz, m)) {
             write_model_meta(m);
-            log_line(LOG_INFO, "store", "model=%s message=%s", m->name, log_quote("described afresh (a 0.1 store)"));
+            log_line(LOG_INFO, "store", "model=%s message=%s", m->name, log_quote("described afresh (an older store)"));
         }
     }
     if (m->size < 0 || !m->desc) {
