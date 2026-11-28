@@ -14,7 +14,7 @@ server g_srv;
 
 static void usage(FILE *f) {
     fprintf(f,
-            "neuromz-server %s — hosts NeuroMZ models and runs training and inference jobs (protocol %s)\n\n"
+            "neuromz-server %s — hosts NeuroMZ models and runs training and inference jobs (wire protocol %d)\n\n"
             "usage: neuromz-server [options]\n"
             "  --config PATH            the configuration file (default: see --print-config)\n"
             "  --port N  --bind ADDR    where to listen (default 127.0.0.1:%d)\n"
@@ -32,7 +32,7 @@ static void usage(FILE *f) {
             "  --uninstall-service      remove it\n"
 #endif
             "  --version  --help\n",
-            SERVER_VERSION, NMZP_PROTOCOL, NMZP_DEFAULT_PORT);
+            SERVER_VERSION, NMZP_PROTOCOL_MAJOR, NMZP_DEFAULT_PORT);
 }
 
 #define MAX_FLAGS 64
@@ -97,7 +97,8 @@ static int parse_args(int argc, char **argv, options *o) {
             o->new_token_name = argv[++i];
             o->new_token_perms = argv[++i];
         } else if (!strcmp(a, "--version")) {
-            printf("neuromz-server %s (protocol %s, library %s)\n", SERVER_VERSION, NMZP_PROTOCOL, NMZ_VERSION_STRING);
+            printf("neuromz-server %s (library %s, wire protocol %d)\n", SERVER_VERSION, NMZ_VERSION_STRING,
+                   NMZP_PROTOCOL_MAJOR);
             exit(0);
         } else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             usage(stdout);
@@ -142,7 +143,7 @@ int server_run(int service_mode) {
         fprintf(stderr, "error: cannot open the log file %s\n", g_srv.cfg.log_file);
         return 2;
     }
-    if (config_warnings()[0]) { /* keys of a 0.1 configuration */
+    if (config_warnings()[0]) { /* keys of an HTTP-era configuration (protocol 1) */
         fprintf(stderr, "neuromz-server: %s", config_warnings());
         log_line(LOG_WARN, "start", "message=%s", log_quote(config_warnings()));
     }
