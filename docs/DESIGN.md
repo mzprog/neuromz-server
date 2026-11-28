@@ -8,7 +8,7 @@ way it is. The protocol's own decisions are P1–P42 in
 server speaks; there is no HTTP any more); the library's are 1–172 in
 [neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/docs/DESIGN.md)
 (158: threads; 159: models described in words; 160: stopping). Decisions
-here are S1, S2, …; the code refers to them. S22–S26 are shared by every NeuroMZ
+here are S1, S2, …; the code refers to them. S22–S27 are shared by every NeuroMZ
 repository. Records here that say "protocol 2" mean the NeuroMZ protocol,
 which is protocol 1 (the HTTP stage of early development never counts as a
 protocol version).
@@ -329,6 +329,23 @@ S26. **Platform code stays in the portability layers; nothing depends on
     to the code that uses it. No repository needs Python to build, test or
     run: Python is used only in the local experiments, inside their own
     virtual environment.
+
+S27. **Before any push, `linux-check.sh` passes on Linux.** Nothing is
+    pushed to any NeuroMZ repository until `scripts/linux-check.sh` (in the
+    library's repository; it builds the four repositories side by side)
+    has passed on Linux at the commits to be pushed: GCC and Clang, each in
+    Release and with ASan + UBSan, warnings as errors in every repository
+    (the library and the protocol included, which are lenient only as
+    another project's dependency), and every suite — the protocol's unit
+    tests, vectors and fuzzer, the library's tests plain and with OpenMP,
+    the server's unit, integration and conformance tests, and the
+    program's smoke test with its remote section against the server just
+    built. The server and the program are built on the local checkouts,
+    so a pin only ever moves to commits that passed with their dependents.
+    A GPU test that skips without a GPU is not a failure; the Windows
+    checks (MSVC plain, OpenMP and CUDA) are still run as the decision on
+    local testing says. The script never reads the user's `client.conf`,
+    so no check can reach a real server.
 
 ## Deferred
 

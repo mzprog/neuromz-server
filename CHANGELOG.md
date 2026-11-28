@@ -24,6 +24,8 @@ server (protocol 1), 0.2 the first server of protocol 2.
   build in Release): `name_arg` and `job_id` set their result on every
   path, as `flag_arg` already did. A false positive (`api_fail` always
   returns -1); no change in behaviour.
+- **Docs: S27**, shared by every repository: before any push,
+  `linux-check.sh` passes on Linux.
 
 ### Versions and branches — 2026-11-28
 
