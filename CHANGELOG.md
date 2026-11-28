@@ -1,11 +1,37 @@
 # Changelog
 
 All notable changes to neuromz-server. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The server is 0.x
-until the web stack (through the PHP client) has used it; the protocol it speaks has its own
-version ([neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The protocol it
+speaks has its own number (wire protocol 2,
+[neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
-## [0.2.0] — 2026-11-27
+## Unreleased (2.0.0-dev)
+
+Nothing is released yet. The version numbers below (0.1.0, 0.2.0) were
+development snapshots: their tags and GitHub releases were withdrawn on
+2026-11-28, and the first release will be 2.0.0 of every NeuroMZ
+repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
+server (protocol 1), 0.2 the first server of protocol 2.
+
+### Versions and branches — 2026-11-28
+
+- **Version `2.0.0-dev`** (`SERVER_VERSION`; CMake's `project(VERSION)`
+  2.0.0 with the full string in `NMZS_VERSION_STRING` next to it, checked
+  against `server.h` when configuring). `--version` prints
+  `neuromz-server 2.0.0-dev (library 2.0.0-dev, wire protocol 2)`.
+- **The library and the protocol are pinned by full commit SHA** on their
+  `2.0.0-dev` branches (`NMZ_LIBRARY_REF`, `NMZP_REF`; they were the tags
+  `NMZ_LIBRARY_TAG`, `NMZP_TAG`), fetched with history since a SHA cannot
+  be fetched shallowly; a branch or tag still can be, to try one.
+- The configuration warnings, the store's log line and the tests name the
+  HTTP server (protocol 1) or "an older store" instead of withdrawn
+  version numbers.
+- **Development on the branch `2.0.0-dev`**, the default branch; CI runs on
+  pushes to it and to `master` and on pull requests.
+- **No releases and no version tags** until the owner says the project is
+  ready (S22–S25).
+
+### 0.2.0 — development snapshot, 2026-11-27 (withdrawn)
 
 The server of the NeuroMZ protocol **2.0** (neuromz-protocol 2.0.0), on
 the NeuroMZ library 2.2.0. **HTTP is removed completely**: the server's
@@ -14,7 +40,7 @@ answers an HTTP client with a protocol error and closes. Clients must speak
 protocol 2 (`neuromz` 2.3.0 or later). Design: [`docs/DESIGN.md`](docs/DESIGN.md)
 S1–S21.
 
-### Added
+#### Added
 - **The protocol 2.0, all of it**: the greeting (magic, version, nonce,
   capabilities), the HELLO checked by its HMAC-SHA256 proof against the
   tokens file's SHA-256 keys, and the server's own proof in WELCOME;
@@ -37,7 +63,7 @@ S1–S21.
   in flight on one connection, a 0.1 store's metadata, mutated frames;
   the conformance suite (25 areas) runs against it.
 
-### Changed
+#### Changed
 - The tokens file is unchanged, but it is now the secret of the handshake
   (its hashes are the keys): keep it readable by the server only.
 - Times in answers are ints (seconds since 1970); the store's metadata
@@ -49,19 +75,19 @@ S1–S21.
   client, or why it was refused) and request lines with the operation and
   its result.
 
-### Removed
+#### Removed
 - HTTP/1.1, CORS, Server-Sent Events, bearer tokens on requests.
 - `[network] keep_alive_s`, `cors_origins`, `[limits] max_json_kb`,
   `header_timeout_s`, `body_timeout_s` (reported and ignored when a 0.1
   file still has them).
 
-## [0.1.0] — 2026-11-27
+### 0.1.0 — development snapshot, 2026-11-27 (withdrawn)
 
 The first version: the reference server of the NeuroMZ protocol 1.0.0, on
 the NeuroMZ library 2.2.0. Design: [`docs/DESIGN.md`](docs/DESIGN.md)
 S1–S19.
 
-### Added
+#### Added
 - **The protocol 1.0.0, all of it**:
   - server information, health and capabilities (devices, GPU memory,
     presets, save policy, limits);
@@ -112,6 +138,3 @@ S1–S19.
   - GPU jobs (ctest label `gpu`).
 - **CI**: GCC, Clang and MSVC with warnings as errors; ASan + UBSan on
   Linux; CUDA builds on Linux and Windows.
-
-[0.2.0]: https://github.com/mzprog/neuromz-server/releases/tag/v0.2.0
-[0.1.0]: https://github.com/mzprog/neuromz-server/releases/tag/v0.1.0

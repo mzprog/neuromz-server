@@ -2,13 +2,14 @@
 
 Why the reference server of the
 [NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) is built the
-way it is. The protocol's own decisions are P1–P37 in
-[its DESIGN](https://github.com/mzprog/neuromz-protocol/blob/master/docs/DESIGN.md)
-(P18–P37: protocol 2, which 0.2.0 speaks; there is no HTTP any more);
-the library's are 1–165 in
-[neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/master/docs/DESIGN.md)
+way it is. The protocol's own decisions are P1–P42 in
+[its DESIGN](https://github.com/mzprog/neuromz-protocol/blob/2.0.0-dev/docs/DESIGN.md)
+(P18–P37 and P42: protocol 2, which this server speaks; there is no HTTP
+any more); the library's are 1–172 in
+[neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/docs/DESIGN.md)
 (158: threads; 159: models described in words; 160: stopping). Decisions
-here are S1, S2, …; the code refers to them.
+here are S1, S2, …; the code refers to them. S22–S25 are the versions,
+branches and pins that every NeuroMZ repository shares.
 
 ## Shape
 
@@ -41,8 +42,8 @@ S1. **One process, threads, the library linked in.** Jobs and requests run
     an IPC protocol, one CUDA context each (hundreds of MiB per job on a
     6 GB card) and a second implementation of progress and cancel.
 
-S2. **Our own listener, on the protocol's library.** 0.1 had its own
-    HTTP/1.1 server; 0.2 speaks protocol 2 only (protocol decision P18),
+S2. **Our own listener, on the protocol's library.** The server once had
+    its own HTTP/1.1 server; it speaks protocol 2 only (protocol decision P18),
     so `httpd.c`, CORS and SSE are gone and `conn.c` reads frames with
     `nmzp_frame_next` and payloads with `nmzp_decode` — one parser for the
     server, the program and the conformance suite, fuzzed once for all of
@@ -100,7 +101,8 @@ S7. **A tokens file, hashed, created once on a terminal.** `NAME
 S8. **The tokens file's hashes are the keys of the handshake.** The
     file keeps `SHA-256(token)` (S7); that is exactly the key `K` of
     protocol 2's HMAC challenge (protocol decision P24), so files and
-    tokens of 0.1 work unchanged and the server still never sees a token.
+    tokens of the HTTP server work unchanged and the server still never
+    sees a token.
     At load each entry gets its key id; a HELLO's key id is compared with
     every entry's, and for a match the expected proof is computed and
     compared with the client's in constant time, without stopping at the
@@ -159,7 +161,7 @@ S13. **Jobs live in memory.** The queue, running jobs and finished jobs
     (for `keep_finished_hours`) are kept in memory only; a restart forgets
     them. Their results that matter — trained models — are on disk
     already (S9), and a persistent job history would need a format,
-    migration and clean-up for little gain in 0.x. Recorded as the choice
+    migration and clean-up for little gain yet. Recorded as the choice
     the brief left open; a history file can come later without a protocol
     change.
 
@@ -206,37 +208,98 @@ S18. **One writer per model.** A job that will write its model
     the last written version (S11).
 
 S19. **Tests drive the real program.** Unit tests cover the parts with
-    rules (configuration and precedence, 0.1's keys, tokens and proofs,
+    rules (configuration and precedence, the HTTP server's keys, tokens and proofs,
     names and paths); the integration test starts the real server on a
     random port with known tokens and runs the protocol's conformance suite
     against it (the protocol's own refusals included), then malformed
     input (bytes that are not frames, HTTP, a slow handshake, a 4 GiB
     frame, random bytes), oversized models, many clients, many requests in
     flight on one connection, concurrent jobs, cancellation, a restart
-    (with a 0.1 store's metadata), the log, and a fuzz phase of mutated
+    (with an older store's metadata), the log, and a fuzz phase of mutated
     frames;
     the GPU test (label `gpu`, skipped without one) runs jobs on the GPU.
     CI runs them under ASan + UBSan with a longer fuzz phase, and the
     protocol's own CI runs its conformance suite against this server.
 
-S20. **Protocol keys, and 0.1's keys kept readable.** `[network]
-    max_connections` (0.1's `max_clients`, still accepted), `idle_timeout_s`
+S20. **Protocol keys, and the HTTP server's keys kept readable.** `[network]
+    max_connections` (formerly `max_clients`, still accepted), `idle_timeout_s`
     and `handshake_timeout_s`; `[limits] max_frame_mb` (the largest frame a
     client may send; files travel in chunks, so it bounds a request's
     arguments, not an upload) and `max_inflight_per_connection`. Durations
-    keep the `_s` suffix of the other keys. 0.1's HTTP-only keys
+    keep the `_s` suffix of the other keys. The HTTP-only keys
     (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,
     `body_timeout_s`) are reported at start (and by `--print-config`) and
-    ignored, so a 0.1 configuration file keeps working.
+    ignored, so an older configuration file keeps working.
 
 S21. **The store's metadata stays JSON; descriptions are encoded once.**
     `NAME.meta.json` is the server's own file, for people too, so it stays
     JSON (`nmzp_json.h`). The model's description (the members of its
     model object: layers, configuration, …) is kept encoded in MessagePack
     (`desc_mp`, hex) and spliced into answers as it is
-    (`nmzp_mw_members`), so a listing of many models loads none of them. A
-    0.1 store (descriptions as JSON text) is described afresh from its
+    (`nmzp_mw_members`), so a listing of many models loads none of them. An
+    older store (descriptions as JSON text) is described afresh from its
     `.nmz` files once, at start-up, and its metadata rewritten.
+
+## Versions, branches and pins
+
+The owner's decision of 2026-11-28, in the same words in the DESIGN.md of
+every NeuroMZ repository (neuromz, neuromz-cli, neuromz-protocol,
+neuromz-server).
+
+S22. **No releases and no version tags until the owner says the project is
+    ready.** NeuroMZ is in active development. The version tags and GitHub
+    releases published before 2026-11-28 (library 2.0.0 to 2.2.0, program
+    2.0.0 to 2.3.0, protocol 1.0.0 and 2.0.0, server 0.1.0 and 0.2.0) were
+    development snapshots and are withdrawn; where older decisions and
+    changelog entries name those numbers, they name the snapshots. The
+    NeuroMZ 1 code keeps its tags (`v1-legacy`, and `v1.0` in the library).
+    No tag and no release is made in any repository until the owner says the
+    project is ready.
+
+S23. **Versions move in lockstep by MAJOR; the wire protocol has its own
+    number.** All repositories share the same MAJOR version: the first
+    release will be 2.0.0 for every repository, including repositories
+    created later that never had a 1.x. MINOR and PATCH are each
+    repository's own: several repositories may move together while others
+    stay on older numbers. Any 2.x repository works with any other 2.x
+    repository: newer features are negotiated through the capabilities of
+    the protocol's handshake, and a missing feature gives a clear error,
+    never a crash. A breaking change means 3.0.0 for all repositories. The
+    wire protocol's version (the number in the handshake, now 2) is separate
+    from the repositories' versions and changes only when the bytes on the
+    wire change incompatibly. Until the release the version string of every
+    repository is `2.0.0-dev`: CMake's `project(VERSION)` holds numbers
+    only, so it says 2.0.0, and the full string is carried in a variable
+    next to it and in a macro in the code. `neuromz --version` names the
+    program, the library and the wire protocol (`neuromz-cli 2.0.0-dev
+    (library 2.0.0-dev, wire protocol 2)`), and `neuromz-server --version`
+    the same way.
+
+S24. **Development happens on `2.0.0-dev`; `master` waits for the release.**
+    Every repository has the branch `2.0.0-dev`, created from `master` on
+    2026-11-28 and its default branch on GitHub; all development continues
+    there. `master` stays where it was and is updated only at release time
+    (until then the program's and the server's `master` pin the withdrawn
+    tags, so they no longer build from a fresh clone). CI runs in full on
+    pushes to `2.0.0-dev` and to `master` and on pull requests.
+
+S25. **The repositories pin each other by full commit SHA.** Every
+    FetchContent declaration between the repositories (the program and the
+    server fetch the library and the protocol) and every ref that CI checks
+    out by default (the program's and the protocol's CI build the server)
+    names the full 40-digit SHA of a commit on the dependency's `2.0.0-dev`,
+    never a tag or a branch, so a build is reproducible. The local-path
+    options (`-DNMZ_LOCAL_PATH`, `-DNMZP_LOCAL_PATH`) and the manual CI
+    inputs (`protocol_ref`, `server_ref`) stay, for working on several
+    repositories at once or trying another commit; one job of the program's
+    CI also builds against the library's `2.0.0-dev` as it is, to show
+    breakage before a pin moves. **When a dependency changes, the pinned
+    SHAs in the dependent repositories are updated in the same piece of
+    work**, and the dependents' CI passes with the new pins before the work
+    is done. A pin is a commit on `2.0.0-dev`, not necessarily the newest: a
+    commit that changes only a dependency's CI or documentation needs no new
+    pins, which also ends the one cycle (the protocol's CI builds the
+    server, which pins the protocol).
 
 ## Deferred
 

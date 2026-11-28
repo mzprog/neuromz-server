@@ -7,10 +7,12 @@ without, and point clients at it. It speaks the
 [NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) **2.0**: a
 binary protocol of its own over TCP (length-prefixed frames, a MessagePack
 subset, an HMAC-SHA256 challenge so tokens never travel, several requests
-at once, progress pushed on the same connection) — **not HTTP**: 0.2 has no
-HTTP at all. Written in C11 like the library, with no other dependencies.
-Version **0.2.0**: 0.x until the web stack (through the PHP client) has
-used it.
+at once, progress pushed on the same connection) — **not HTTP**: the
+server has no HTTP at all. Written in C11 like the library, with no other
+dependencies.
+
+NeuroMZ is in active development, with no releases yet (the version is
+`2.0.0-dev`; development happens on the `2.0.0-dev` branch).
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -62,7 +64,7 @@ one admin token and shows the token once (it stores only its SHA-256):
 ```
 neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin token (it is stored hashed; keep it now):
   nmz_3f6c…
-ts=2026-11-27T14:00:00Z level=info event=start version=0.2.0 protocol=2.0 library=2.2.0 device=cuda ...
+ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0-dev protocol=2.0 library=2.0.0-dev device=cuda ...
 ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=8470 protocol=2.0
 ```
 
@@ -78,8 +80,10 @@ neuromz --host 127.0.0.1 --token nmz_3f6c… -m digits train mnist --epochs 2   
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)) checks a
 running server against the protocol.
 
-Build options: `-DNMZ_CUDA=ON` (GPU jobs), `-DNMZ_LIBRARY_TAG=v2.2.0` and
-`-DNMZP_TAG=v2.0.0` (the pinned versions), `-DNMZ_LOCAL_PATH=../neuromz` and
+Build options: `-DNMZ_CUDA=ON` (GPU jobs), `-DNMZ_LIBRARY_REF=…` and
+`-DNMZP_REF=…` (the library and the protocol are pinned to full commit SHAs
+on their `2.0.0-dev` branches in `CMakeLists.txt`; another commit, branch or
+tag to try one), `-DNMZ_LOCAL_PATH=../neuromz` and
 `-DNMZP_LOCAL_PATH=../neuromz-protocol` (local checkouts instead),
 `-DNMZS_WERROR=OFF`, `-DNMZS_SANITIZE=ON` (ASan + UBSan, GCC/Clang).
 
@@ -167,13 +171,13 @@ queue_size, keep_finished_hours · `[limits]` max_frame_mb,
 max_inflight_per_connection, max_upload_mb, max_layer_size, max_epochs ·
 `[trace]` enabled, max_events · `[logging]` level, file.
 
-**Upgrading from 0.1**: its HTTP-only keys (`keep_alive_s`,
-`cors_origins`, `max_json_kb`, `header_timeout_s`, `body_timeout_s`) are
-reported at start and ignored; `max_clients` still works and sets
-`max_connections`. The tokens file, the models and the datasets are used
-as they are (a 0.1 store's model descriptions are rebuilt once from the
-`.nmz` files at the first start). Clients must speak protocol 2
-(`neuromz` 2.3.0 or later).
+**Upgrading from the HTTP server (protocol 1)**: its HTTP-only keys
+(`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,
+`body_timeout_s`) are reported at start and ignored; `max_clients` still
+works and sets `max_connections`. The tokens file, the models and the
+datasets are used as they are (an older store's model descriptions are
+rebuilt once from the `.nmz` files at the first start). Clients must speak
+protocol 2 (the `neuromz` program's remote mode does).
 
 ## Tokens and permissions
 
@@ -194,7 +198,7 @@ The server reads the file at start. A token never crosses the network:
 the client proves it knows it with HMAC-SHA256 over the server's random
 nonce and its own, keyed by the token's SHA-256 — the hash the file
 keeps — and the server proves the same back
-([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/master/PROTOCOL.md#6-authentication)).
+([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/2.0.0-dev/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
 authenticate as its users. Keep it readable by the server's account only
 (mode 600 or 640 with the server's group; on Windows, the default
@@ -337,7 +341,7 @@ logfmt, one line per connection, request and job event (`level=info`),
 flushed at once:
 
 ```
-ts=2026-11-27T14:02:00Z level=info event=connection session=c3 ip=192.168.1.30:52144 user=alice permissions=read,train client=neuromz-cli/2.3.0
+ts=2026-11-27T14:02:00Z level=info event=connection session=c3 ip=192.168.1.30:52144 user=alice permissions=read,train client=neuromz-cli/2.0.0-dev
 ts=2026-11-27T14:02:00Z level=info event=request session=c3 id=4 user=alice op=jobs.train result=ok bytes=612 ms=1.8
 ts=2026-11-27T14:02:00Z level=info event=job id=j7 state=running model=digits dataset=mnist-train device=cuda save=server user=alice
 ts=2026-11-27T14:02:31Z level=info event=job id=j7 state=succeeded model=digits dataset=mnist-train device=cuda save=server user=alice
@@ -348,7 +352,7 @@ The client sees its `session` in the handshake's WELCOME.
 
 ## The protocol
 
-[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/master/PROTOCOL.md)
+[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/2.0.0-dev/PROTOCOL.md)
 specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then
@@ -361,8 +365,8 @@ SHA-256, errors with stable numeric codes.
 
 ## Tests
 
-* `unit` — the configuration parser and its precedence, 0.1's keys,
-  tokens, key ids and proofs, names and paths (63 checks).
+* `unit` — the configuration parser and its precedence, the HTTP server's
+  keys, tokens, key ids and proofs, names and paths (63 checks).
 * `integration` — the server as a separate process on a random port: the
   protocol's conformance suite against it (25 areas, among them bad magic,
   versions, HTTP, wrong tokens, replayed proofs, oversized, truncated and
@@ -372,7 +376,7 @@ SHA-256, errors with stable numeric codes.
   bytes), oversized models, many clients at once, eight requests in flight
   on one connection, jobs at once (never more than `max_concurrent`),
   cancelling, a restart (server models and datasets survive, client models
-  do not, a 0.1 store's metadata is rebuilt), the log, and a fuzz phase of
+  do not, an older store's metadata is rebuilt), the log, and a fuzz phase of
   mutated frames (`NMZS_FUZZ`, default 300) after which the server must
   still answer (61 checks, the suite's 25 areas among them).
 * `gpu` (label `gpu`; skipped without a GPU) — jobs on the GPU, a CPU and a
