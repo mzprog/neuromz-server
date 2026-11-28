@@ -19,6 +19,11 @@ server (protocol 1), 0.2 the first server of protocol 2.
   name of a configuration file read is bounded to `CFG_PATH - 1` bytes, as
   the places searched already were (it is only shown by
   `--print-config`).
+- **Warnings fixed in `src/api.c`** (GCC 12 at `-O2`/`-O3`, fifteen
+  `-Wmaybe-uninitialized`, errors with `NMZS_WERROR`: the server did not
+  build in Release): `name_arg` and `job_id` set their result on every
+  path, as `flag_arg` already did. A false positive (`api_fail` always
+  returns -1); no change in behaviour.
 
 ### Versions and branches — 2026-11-28
 

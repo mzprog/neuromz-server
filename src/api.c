@@ -30,6 +30,7 @@ const char *api_error_name(const api_error *e) {
 
 static int name_arg(const request *rq, const char *key, const char *what, const char **out, api_error *e) {
     const char *s = nmzp_get_str(rq->args, key);
+    *out = NULL; /* set on every path, as flag_arg does: GCC cannot see that api_fail is never 0 */
     if (!s) return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" (a str) is required", key);
     if (!nmzp_name_valid(s))
         return api_fail(e, NMZP_E_INVALID_NAME, "'%.80s' is not a valid %s name (PROTOCOL.md §1)", s, what);
@@ -538,6 +539,7 @@ static int op_delete_dataset(request *rq, nmzp_mw *w, api_error *e) {
 
 static int job_id(const request *rq, const char **out, api_error *e) {
     const char *id = nmzp_get_str(rq->args, "id");
+    *out = NULL; /* as in name_arg */
     if (!id || strlen(id) > 20) return api_fail(e, NMZP_E_BAD_REQUEST, "\"id\" (a job id, a str) is required");
     *out = id;
     return 0;
