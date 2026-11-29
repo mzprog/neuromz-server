@@ -729,7 +729,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     if (bad) return -1;
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
     if (!dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" is required");
-    if (work_data(net, dataset, (int)limit, header, 0, &ds, e)) return -1;
+    if (work_data_ex(net, dataset, (int)limit, header, 0, req, 0, &ds, e)) return -1; /* columns, windows */
     if ((s = nmz_net_evaluate(net, ds, &loss, &acc)) != NMZ_OK) {
         nmz_dataset_free(ds);
         return api_lib_fail(e, s, "test");
