@@ -123,6 +123,10 @@ static void compute_setup(void) {
         snprintf(v, sizeof v, "%d", g_srv.cfg.cpu_threads);
         plat_setenv("OMP_NUM_THREADS", v);
     }
+    { /* the CPU kernels of every job and request (S45; the library's decision 208) */
+        nmz_cpu_kernels k = NMZ_CPU_FAST;
+        if (nmz_cpu_kernels_parse(g_srv.cfg.cpu_kernels, &k) == NMZ_OK) nmz_cpu_kernels_set(k);
+    }
 }
 
 int server_run(int service_mode) {

@@ -71,6 +71,10 @@ static const key k_keys[] = {
      "--new-token NAME PERMISSIONS` prints a new line to add."},
     {"compute", "backend", T_ENUM, "auto", 0, 0, "auto|cpu|cuda", F(backend),
      "The device for jobs and inference that do not ask for one: auto = the GPU if usable."},
+    {"compute", "cpu_kernels", T_ENUM, "fast", 0, 0, "fast|reference", F(cpu_kernels),
+     "The CPU code of jobs and inference on the CPU: fast (packed GEMM with AVX2/FMA when the CPU has it,\n"
+     "threads, vectorised element-wise kernels; deterministic, within the library's documented tolerances of\n"
+     "the reference) or reference (the library's reference loops, bit for bit). Traces always use the reference."},
     {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
      "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),

@@ -62,6 +62,9 @@ function(nmzs_shallow ref out)
     set(${out} TRUE PARENT_SCOPE)
   endif()
 endfunction()
+# Threads for the fast CPU kernels (the library's decision 208): OpenMP when the
+# compiler has it; [compute] cpu_threads sets how many a job uses.
+option(NMZ_OPENMP "Multi-threaded CPU kernels in the library (OpenMP, when the compiler has it)" ON)
 if(NMZ_LOCAL_PATH)
   get_filename_component(_lib "${NMZ_LOCAL_PATH}" ABSOLUTE BASE_DIR "${PROJECT_SOURCE_DIR}")
   message(STATUS "NeuroMZ library: local checkout ${_lib}")

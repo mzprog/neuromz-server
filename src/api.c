@@ -263,6 +263,9 @@ static void backend_mp(nmzp_mw *w, const char *name) {
             nmzp_mw_kfloat(w, "thread_states_mb", (double)di.mem_thread_states / 1048576.0);
         } else {
             nmzp_mw_kint(w, "threads", di.threads);
+            /* which CPU code runs (S45): fast or reference, and the fast kernels' instruction set */
+            nmzp_mw_kstr(w, "cpu_kernels", nmz_cpu_kernels_name(nmz_cpu_kernels_get()));
+            nmzp_mw_kstr(w, "cpu_isa", nmz_cpu_kernels_get() == NMZ_CPU_FAST ? nmz_cpu_fast_isa() : "reference loops");
         }
     }
     nmzp_mw_end_map(w);

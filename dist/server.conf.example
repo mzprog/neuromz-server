@@ -95,6 +95,12 @@ ip_max_failures = 20
 # one of: auto|cpu|cuda
 backend = auto
 
+# The CPU code of jobs and inference on the CPU: fast (packed GEMM with AVX2/FMA when the CPU has it,
+# threads, vectorised element-wise kernels; deterministic, within the library's documented tolerances of
+# the reference) or reference (the library's reference loops, bit for bit). Traces always use the reference.
+# one of: fast|reference
+cpu_kernels = fast
+
 # Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set).
 # 0..63
 cuda_device = 0
@@ -108,6 +114,17 @@ cpu_threads = 0
 # 0..10000000
 max_vram_mb = 0
 
+# After this many minutes without a GPU job or request, the server gives back all the GPU
+# memory it holds (cached memory, per-thread CUDA and cuBLAS state), as Ollama's keep_alive
+# does; a request's keep_alive keeps it longer. 0 = never (the memory stays until exit).
+# 0..100000
+gpu_idle_release_minutes = 5
+
+# The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may
+# lower it (settings max_keep_alive_minutes).
+# 0..100000
+max_keep_alive_minutes = 240
+
 [storage]
 
 # Where the stored models live.
@@ -117,6 +134,16 @@ max_vram_mb = 0
 # Where uploaded datasets live.
 # default (state): datasets
 # datasets_dir =
+
+# Where parsed datasets are kept, as .nmzd files named by their SHA-256: a dataset is
+# parsed once, then read in binary (also after a restart). Derived data, not counted in
+# quotas. Empty = datasets_dir/.cache.
+cache_dir = ""
+
+# Parsed datasets kept in memory (least recently used first out), in MiB; 0 = none (each
+# job reads the parsed copy from cache_dir).
+# 0..10000000
+dataset_cache_mb = 1024
 
 # Directories whose files may be registered as datasets by path (separated by ;); empty = none.
 dataset_roots = ""
@@ -197,6 +224,11 @@ max_inflight_per_connection = 8
 # The largest model or dataset upload, in MiB.
 # 1..100000
 max_upload_mb = 64
+
+# The largest dataset one job may build in memory (windows cut from a series, every file
+# of a multi-file run), in MiB.
+# 1..10000000
+max_dataset_memory_mb = 4096
 
 # The largest number in a model description (units, filters, kernel, embedding and input
 # sizes), checked before the model is built; a built model above max_model_mb is refused too.
