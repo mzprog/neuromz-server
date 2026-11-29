@@ -822,6 +822,27 @@ static void count_file(const char *name, void *ud) {
     (*(int *)ud)++;
 }
 
+/* the log has a line with every needle (written after a job's end event: waits up to 5 s) */
+static int log_has(const char *a, const char *b) {
+    int k;
+    for (k = 0; k < 100; k++) {
+        size_t n;
+        char *text = plat_read_file(g_log, (size_t)64 << 20, &n), *p = text;
+        int found = 0;
+        while (p && !found && (p = strstr(p, a)) != NULL) {
+            char *bol = p, *eol = strchr(p, '\n');
+            while (bol > text && bol[-1] != '\n') bol--;
+            if (eol) *eol = '\0';
+            found = strstr(bol, b) != NULL;
+            p = eol ? eol + 1 : NULL;
+        }
+        free(text);
+        if (found) return 1;
+        nmzp_sleep_ms(50);
+    }
+    return 0;
+}
+
 static void t_dataset_cache(void) {
     char sets[1100], cache[1200], id1[24], id2[24], st[24];
     char *csv;
@@ -865,6 +886,13 @@ static void t_dataset_cache(void) {
     t2 = nmzp_clock();
     CHECK(!strcmp(st, "succeeded"), "the second job on it-cache: %s", st);
     printf("  dataset cache: the first job %.3f s (parse + copy), the second %.3f s (from memory)\n", t1 - t0, t2 - t1);
+    { /* where each job's time went (S40): the first parsed the text, the second took the table from memory */
+        char a[64], b[64];
+        snprintf(a, sizeof a, "id=%s message=timing", id1);
+        snprintf(b, sizeof b, "id=%s message=timing", id2);
+        CHECK(log_has(a, "data=parsed") && log_has(a, "train_s="), "the first job's timing line says data=parsed");
+        CHECK(log_has(b, "data=memory") && log_has(b, "model_s="), "the second job's timing line says data=memory");
+    }
     {
         req r;
         nmzp_mw *mw = begin(&r, "datasets.delete");

@@ -776,8 +776,9 @@ static void run_job(job *j) {
     nmzp_val *req = NULL;
     char path[CFG_PATH], used[8], storage[8], want[8];
     long version, limit = 0, max_epochs;
-    int header = -1, hb, on_gpu = 0, requeue = 0;
-    double gpu_t0 = 0;
+    int header = -1, hb, on_gpu = 0, requeue = 0, timed = 0;
+    double gpu_t0 = 0, tm_start = nmzp_clock(), tm_model = 0, tm_data = 0, tm_train = 0, tm_save = 0;
+    char data_src[16] = "";
     nmz_status s;
     user owner;
     memset(&e, 0, sizeof e);
@@ -807,6 +808,7 @@ static void run_job(job *j) {
     if (on_gpu) gpu_t0 = nmzp_clock();
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
         goto failed;
+    tm_model = nmzp_clock();
     memset(&po, 0, sizeof po);
     if (strcmp(j->type, "train")) { /* predict, importance: the model is read, never written */
         nmzp_buf rb;
@@ -861,6 +863,7 @@ static void run_job(job *j) {
         for (k = 0; k < n_parts; k++) {
             if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, 0, &parts[k], &e))
                 goto failed;
+            if (k == 0) snprintf(data_src, sizeof data_src, "%s", dcache_last_source());
             bytes += (double)parts[k]->n_samples * (parts[k]->n_inputs + parts[k]->n_outputs) * 4.0;
             if (bytes > max) {
                 api_fail(&e, NMZP_E_INVALID_ARGUMENT, "the run's datasets take more than max_dataset_memory_mb (%d MiB) in "
@@ -901,6 +904,7 @@ static void run_job(job *j) {
             else po.seed = 1;
         }
     }
+    tm_data = nmzp_clock();
     {
         char cfg[600];
         nmz_train_describe(&o, cfg, sizeof cfg);
@@ -918,6 +922,7 @@ static void run_job(job *j) {
         s = nmz_net_train_val(net, ds, vds, &o, &res);
     else
         s = nmz_net_train_parts(net, (const nmz_dataset *const *)parts, n_parts, vds, &o, &po, &res);
+    tm_train = nmzp_clock();
     if (s == NMZ_ERR_NOMEM && on_gpu) {
         plat_lock(&g_mu);
         requeue = g_running_gpu > 1 && !j->retry_alone && !j->cancel && !j->interrupt;
@@ -962,6 +967,8 @@ static void run_job(job *j) {
             snprintf(j->output_model, sizeof j->output_model, "%s", j->model);
         }
     }
+    tm_save = nmzp_clock();
+    timed = 1;
     plat_lock(&g_mu);
     j->res = res;
     j->has_result = 1;
@@ -1005,6 +1012,11 @@ done:
     nmz_net_free(net);
     nmzp_val_free(req);
     if (on_gpu) work_gpu_note(j->id, 1); /* what the GPU holds after the job: flat from job to job (S39) */
+    if (timed) /* where a training job's time went (S40): the setup beside the training */
+        log_line(LOG_INFO, "job",
+                 "id=%s message=timing model_s=%.4f data_s=%.4f data=%s train_s=%.4f save_s=%.4f cleanup_s=%.4f", j->id,
+                 tm_model - tm_start, tm_data - tm_model, data_src[0] ? data_src : "other", tm_train - tm_data,
+                 tm_save - tm_train, nmzp_clock() - tm_save);
 }
 
 /* --------------------------------------------------------- scheduling */

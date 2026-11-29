@@ -235,6 +235,7 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
 void dcache_release(dcache_ref *ref);
 void dcache_forget(const char *sha);
 void dcache_stats(dcache_stats_t *st);
+const char *dcache_last_source(void); /* this thread's last table: memory, disk (the .nmzd copy), parsed, nmzd */
 void dcache_shutdown(void);
 
 /* --------------------------------------------------------------- work */

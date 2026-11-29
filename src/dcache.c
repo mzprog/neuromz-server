@@ -31,6 +31,9 @@ static centry *g_list;
 static size_t g_bytes;
 static long long g_tick;
 static long g_hits, g_disk_hits, g_parses;
+static NMZS_TLS const char *t_source = ""; /* where this thread's last table came from (the job's timing line) */
+
+const char *dcache_last_source(void) { return t_source; }
 
 static int cache_dir(char *out, size_t n) {
     if (g_srv.cfg.cache_dir[0]) return snprintf(out, n, "%s", g_srv.cfg.cache_dir) >= (int)n ? -1 : 0;
@@ -79,6 +82,7 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
             c->used = ++g_tick;
             g_hits++;
             plat_unlock(&g_mu);
+            t_source = "memory";
             ref->entry = c;
             *out = c->t;
             return 0;
@@ -110,6 +114,7 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
                          log_quote("the parsed copy could not be written; it is parsed again next time"));
         }
     }
+    t_source = from_disk ? "disk" : binary ? "nmzd" : "parsed";
     plat_lock(&g_mu);
     if (from_disk) g_disk_hits++;
     else g_parses++;
