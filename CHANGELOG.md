@@ -13,6 +13,18 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### Windows fixes — 2026-11-29
+
+- **The server builds with MSVC again**: two locals that MSVC's C4701
+  took for possibly uninitialized (`op_users_passwd`, `load_events`) made
+  the default `/WX` build fail; they start at 0.
+- **`--create-admin` on a Windows console** read the password in the
+  console's code page (720, 1252, ...): a password with a letter beyond
+  ASCII got a verifier that no client sending UTF-8 could match. It is
+  read as UTF-16 (`ReadConsoleW`) and kept as UTF-8, as everywhere else.
+- **The `accounts` test on Windows**: its 2 MiB upload is off the stack
+  (Windows gives 1 MiB), and its conformance check accepts `\r\n`.
+
 ### The field report's fixes — 2026-11-29
 
 - **Downloads without the optimizer state**: `models.download` and
