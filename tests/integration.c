@@ -461,7 +461,7 @@ static void fuzz_seed(int k, nmzp_buf *out) {
     req r;
     nmzp_mw *w;
     uint32_t id = 1 + (uint32_t)(k % 5);
-    switch (k % 14) {
+    switch (k % 20) {
     case 0:
         w = begin(&r, "models.create");
         nmzp_mw_kstr(w, "name", "fz-a");
@@ -581,6 +581,82 @@ static void fuzz_seed(int k, nmzp_buf *out) {
         nmzp_mw_kstr(w, "name", "fz-t");
         nmzp_mw_kint(w, "count", 2);
         nmzp_mw_kint(w, "seed", 3);
+        break;
+    case 13: /* several datasets, columns, windows (S36, S37) */
+        w = begin(&r, "jobs.train");
+        nmzp_mw_kstr(w, "model", "it-xor");
+        nmzp_mw_key(w, "datasets");
+        nmzp_mw_arr(w);
+        nmzp_mw_str(w, "it-xor");
+        nmzp_mw_str(w, "it-xor");
+        nmzp_mw_end_arr(w);
+        nmzp_mw_kbool(w, "shuffle_files", 1);
+        nmzp_mw_kint(w, "seed", 5);
+        nmzp_mw_kstr(w, "inputs", "0-1");
+        nmzp_mw_kstr(w, "targets", "2");
+        nmzp_mw_kstr(w, "save", "client");
+        break;
+    case 14:
+        w = begin(&r, "jobs.train");
+        nmzp_mw_kstr(w, "model", "it-xor");
+        nmzp_mw_kstr(w, "dataset", "it-xor");
+        nmzp_mw_kstr(w, "inputs", "0");
+        nmzp_mw_kstr(w, "targets", "2");
+        nmzp_mw_key(w, "window");
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "size", 2);
+        nmzp_mw_kint(w, "stride", 1);
+        nmzp_mw_kstr(w, "scale", "zscore");
+        nmzp_mw_kstr(w, "scale_targets", "diff");
+        nmzp_mw_end_map(w);
+        nmzp_mw_kstr(w, "keep_alive", "30s");
+        nmzp_mw_kstr(w, "save", "client");
+        break;
+    case 15:
+        w = begin(&r, "jobs.predict");
+        nmzp_mw_kstr(w, "model", "it-xor");
+        nmzp_mw_kstr(w, "dataset", "it-xor");
+        nmzp_mw_kbool(w, "with_targets", 1);
+        nmzp_mw_kint(w, "limit", 2);
+        break;
+    case 16:
+        w = begin(&r, "jobs.importance");
+        nmzp_mw_kstr(w, "model", "it-xor");
+        nmzp_mw_kstr(w, "dataset", "it-xor");
+        nmzp_mw_kstr(w, "groups", "a=0;b=1");
+        nmzp_mw_kint(w, "repeats", 2);
+        break;
+    case 17:
+        w = begin(&r, "jobs.output");
+        nmzp_mw_kstr(w, "id", "j2");
+        break;
+    case 18: { /* a binary dataset (bytes the fuzzer mutates) */
+        static const unsigned char head[12] = {0x89, 'N', 'M', 'Z', 'D', '\r', '\n', 0x1a, 1, 0, 0, 0};
+        unsigned char d[32];
+        nmzp_buf e;
+        nmzp_mw ew;
+        w = begin(&r, "datasets.upload");
+        nmzp_mw_kstr(w, "name", "fz-n");
+        nmzp_mw_kstr(w, "format", "nmzd");
+        nmzp_mw_kbool(w, "overwrite", 1);
+        nmzp_mw_kint(w, "size", (long long)sizeof head);
+        nmzp_mw_end_map(w);
+        nmzp_frame_put(out, NMZP_REQUEST, NMZP_MORE, id, r.b.data, r.b.len);
+        nmzp_buf_free(&r.b);
+        nmzp_frame_put(out, NMZP_DATA, NMZP_MORE, id, head, sizeof head);
+        nmzp_sha256_of(head, sizeof head, d);
+        nmzp_buf_init(&e);
+        nmzp_mw_init(&ew, &e);
+        nmzp_mw_map(&ew);
+        nmzp_mw_kint(&ew, "size", (long long)sizeof head);
+        nmzp_mw_kbin(&ew, "sha256", d, 32);
+        nmzp_mw_end_map(&ew);
+        nmzp_frame_put(out, NMZP_END, 0, id, e.data, e.len);
+        nmzp_buf_free(&e);
+        return;
+    }
+    case 19:
+        w = begin(&r, "server.release");
         break;
     default:
         w = begin(&r, "datasets.delete");
@@ -737,6 +813,67 @@ static void t_concurrent_jobs(void) {
     }
     CHECK(done == 4, "%d of 4 jobs succeeded", done);
     CHECK(max_running >= 1 && max_running <= 2, "%d jobs ran at once (max_concurrent = 2)", max_running);
+}
+
+/* datasets parsed once (S36): the first job writes the parsed copy, the
+ * next ones read it; it goes with the dataset. The times are reported. */
+static void count_file(const char *name, void *ud) {
+    (void)name;
+    (*(int *)ud)++;
+}
+
+static void t_dataset_cache(void) {
+    char sets[1100], cache[1200], id1[24], id2[24], st[24];
+    char *csv;
+    size_t w = 0;
+    int i, k, n0 = 0, n1 = 0, n2 = 0;
+    double t0, t1, t2;
+    plat_join(sets, sizeof sets, g_dir, "datasets");
+    plat_join(cache, sizeof cache, sets, ".cache");
+    plat_list_dir(cache, ".nmzd", count_file, &n0);
+    /* 2,000 rows of 200 numbers: the parse is what the cache saves */
+    csv = malloc(2000 * 202 * 8);
+    for (i = 0; i < 2000; i++) {
+        for (k = 0; k < 200; k++) w += (size_t)snprintf(csv + w, 2000 * 202 * 8 - w, "%.4f,", (double)((i * 31 + k * 7) % 97) / 97.0);
+        w += (size_t)snprintf(csv + w, 2000 * 202 * 8 - w, "%d\n", i & 1);
+    }
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-cache", "csv", csv, w, NULL), "ok"), "upload it-cache");
+    free(csv);
+    {
+        req r;
+        nmzp_mw *mw = begin(&r, "models.create");
+        nmzp_mw_kstr(mw, "name", "it-cache");
+        nmzp_mw_key(mw, "args");
+        nmzp_mw_arr(mw);
+        nmzp_mw_str(mw, "200");
+        nmzp_mw_str(mw, "2");
+        nmzp_mw_str(mw, "1");
+        nmzp_mw_end_arr(mw);
+        nmzp_mw_kbool(mw, "overwrite", 1);
+        nmzp_error ce;
+        CHECK(call(g_admin, &r, NULL, &ce) == 0, "models.create it-cache: %s", ce.message);
+    }
+    t0 = nmzp_clock();
+    submit("it-cache", "it-cache", 1, 0, "cpu", id1, sizeof id1);
+    for (k = 0; k < 600 && strcmp(job_state(id1, st, sizeof st), "succeeded") && strcmp(st, "failed"); k++) nmzp_sleep_ms(50);
+    t1 = nmzp_clock();
+    CHECK(!strcmp(st, "succeeded"), "the first job on it-cache: %s", st);
+    plat_list_dir(cache, ".nmzd", count_file, &n1);
+    CHECK(n1 == n0 + 1, "the parsed copy is written (%d .nmzd files, %d before)", n1, n0);
+    submit("it-cache", "it-cache", 1, 0, "cpu", id2, sizeof id2);
+    for (k = 0; k < 600 && strcmp(job_state(id2, st, sizeof st), "succeeded") && strcmp(st, "failed"); k++) nmzp_sleep_ms(50);
+    t2 = nmzp_clock();
+    CHECK(!strcmp(st, "succeeded"), "the second job on it-cache: %s", st);
+    printf("  dataset cache: the first job %.3f s (parse + copy), the second %.3f s (from memory)\n", t1 - t0, t2 - t1);
+    {
+        req r;
+        nmzp_mw *mw = begin(&r, "datasets.delete");
+        nmzp_mw_kstr(mw, "name", "it-cache");
+        nmzp_error ce;
+        CHECK(call(g_admin, &r, NULL, &ce) == 0, "datasets.delete it-cache: %s", ce.message);
+    }
+    plat_list_dir(cache, ".nmzd", count_file, &n2);
+    CHECK(n2 == n0, "the parsed copy goes with the dataset (%d .nmzd files, %d before)", n2, n0);
 }
 
 static void t_cancel_queued(void) {
@@ -1049,6 +1186,7 @@ int main(int argc, char **argv) {
     t_concurrent_clients();
     t_inflight();
     t_concurrent_jobs();
+    t_dataset_cache();
     t_cancel_queued();
     t_restart();
     t_log();
