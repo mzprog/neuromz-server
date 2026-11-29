@@ -536,6 +536,18 @@ S39. **What the GPU holds per thread is in the log and in `show device`,
     The release's log line said `event=gpu event=released`; it is
     `message=released` now, like every other line.
 
+S40. **Every training job logs where its time went.** One line per job,
+    after it ended: `event=job message=timing model_s data_s data=...
+    train_s save_s cleanup_s`, where `data` says where the first dataset's
+    table came from (`memory`, `disk` = its `.nmzd` copy, `parsed`, or
+    `nmzd` = an uploaded `.nmzd`), taken per thread from the dataset cache
+    (S36). With the program's `NEUROMZ_TIMING=1` (its C19) a slow call can
+    be split end to end without a profiler: on the laptop a job on a known
+    60 MB dataset spends 5–13 ms on its data, and the per-call figure of
+    the changelog includes the epoch itself (it said so nowhere). After a
+    release `show device` also keeps the compute capability of the last
+    look, as it keeps the total memory.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for

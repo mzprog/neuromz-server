@@ -13,6 +13,26 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### Where a call's time goes — 2026-11-29
+
+- **A timing line per training job** (S40): `event=job message=timing`
+  with `model_s`, `data_s` and where the table came from (`data=memory`,
+  `disk` for the `.nmzd` copy, `parsed`, `nmzd`), `train_s`, `save_s` and
+  `cleanup_s`. On the field report's shape (3,500 × 2,005, 60 MB) a job on
+  a known dataset spends 5–13 ms on its data and ~0.07 s on the epoch of a
+  tiny model; the first job parses for ~1.1 s.
+- **The per-call figure, measured again and stated exactly**: a whole call
+  (`neuromz -m M train FILE --epochs 1`, a 2000-2-5 model) on a known
+  60 MB CSV takes 0.08–0.09 s against a server on the same machine, of
+  which 0.07 s is the epoch; 0.09–0.32 s against the GPU server over the
+  LAN (the link and the epoch vary). It was given as "0.10–0.15 s" without
+  saying that it includes the epoch. A Windows client measured 0.46–0.52 s
+  on a known 68 MB CSV: its trace (the program's `NEUROMZ_TIMING=1`) is
+  the way to tell whether its hash cache missed (fixed for Windows in the
+  program on the same day) or the network or the GPU took the time.
+- `show device` after a release keeps the GPU's compute capability (from
+  the last look, like its total memory).
+
 ### The GPU's per-thread states — 2026-11-29
 
 - **Fixed (with the library's decision 203): the GPU filled up request by
@@ -34,8 +54,9 @@ server (protocol 1), 0.2 the first server of protocol 2.
 ### Data and jobs for real studies — 2026-11-29
 
 - **Datasets parsed once** (S36): tables cached by content in memory
-  (`[storage] dataset_cache_mb`) and as `.nmzd` in `cache_dir`; per call on
-  a known 60 MB CSV: 1.35 s → 0.10–0.15 s (with the program's hash cache).
+  (`[storage] dataset_cache_mb`) and as `.nmzd` in `cache_dir`; a whole call
+  on a known 60 MB CSV, one epoch included: 1.35 s → 0.08–0.15 s (with the
+  program's hash cache; measured precisely in "Where a call's time goes").
   Uploads in `nmzd`. Data errors name the dataset, not the server's file.
 - **Columns and windows** on `jobs.train`, `jobs.predict`,
   `jobs.importance` and `models.test`; `[limits] max_dataset_memory_mb`.
