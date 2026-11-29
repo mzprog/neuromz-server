@@ -13,6 +13,29 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The remaining gaps of a study — 2026-11-29
+
+- **The job state `preparing`** (S41): a job reads its model and data
+  before it runs, with the time so far (`setup_s`) in its record and
+  events; the GPU budget's clock starts when it computes, not before the
+  model is read. Predict jobs count rows (in chunks, the same numbers),
+  importance jobs passes over the data, instead of `0/?`.
+- **`jobs.delete` and `batches.delete`** (S42): finished jobs and batches
+  go at once; running ones are refused (`conflict`); trainers delete their
+  own, a project's owner every one, readers none.
+- **Resumable uploads** (S43): `datasets.upload_offset`; a resumable
+  upload's bytes are kept as they arrive (24 hours) and a resumed upload
+  takes over from a connection not yet known to be gone; the whole file is
+  checked against its SHA-256.
+- **Importance over overlapping groups**, with a seed per repeat and each
+  target's term in the result (the library's decision 206); an empty group
+  fails the job.
+- **Window options**: `scale_range`, `scale_only`, a `scale_targets` mode
+  per target, `rows` (decision 207); `shuffle_files_from` for a curriculum
+  (decision 205); `early_stopped` and `target_loss` in a training result.
+- Capabilities `jobs-delete`, `job-preparing`, `upload-resume`,
+  `importance-outputs`, `data-windows-2`, `train-curriculum`.
+
 ### Where a call's time goes — 2026-11-29
 
 - **A timing line per training job** (S40): `event=job message=timing`

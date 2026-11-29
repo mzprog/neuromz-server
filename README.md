@@ -385,7 +385,18 @@ since it started (the run gives what it would have given), and otherwise
 waits as `interrupted` for `neuromz jobs retry ID`. A clean stop
 (SIGTERM, the service's stop) interrupts running jobs after their batch
 and writes nothing for them, so they resume. Finished jobs stay listed for
-`keep_finished_hours`.
+`keep_finished_hours`, or until they are deleted (`neuromz jobs delete ID`,
+`neuromz batch delete B`; a project's trainers delete their own, its
+owners every one). A job is `preparing` while it reads its model and data
+(the time so far is in `jobs show`), then `running`; a GPU budget counts
+from there. Predict jobs report rows done, importance jobs passes.
+
+**Uploads resume.** The bytes of an upload the client marks resumable (the
+program does, against a server with `upload-resume`) are written to
+`datasets_dir/.partial/` as they arrive; after a dropped link the next
+upload of the same file starts where the server is
+(`datasets.upload_offset`), and the whole file is checked against its
+SHA-256 at the end. Unfinished uploads are deleted after 24 hours.
 
 Models live in `models_dir` as `NAME.nmz` with `NAME.meta.json` (owner,
 version, times, the description) and survive restarts; datasets in

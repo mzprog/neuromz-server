@@ -548,6 +548,54 @@ S40. **Every training job logs where its time went.** One line per job,
     release `show device` also keeps the compute capability of the last
     look, as it keeps the total memory.
 
+S41. **A job prepares, then runs; the GPU clock starts when it computes.**
+    A worker that takes a job sets it `preparing` (an event, the log line
+    `state=preparing`) and reads the model and the datasets; the job is
+    `running` only when the first computation starts, with `setup_s`, the
+    setup's length, in its record (so far, while it prepares). `gpu_t0`
+    started before the model file was read: with `gpu_minutes_per_day` set,
+    a first job's 191 s of parsing 66 CSVs would have been charged as GPU
+    time. It starts at `running` now (a job that failed while preparing is
+    charged nothing). Every check of "a job that has started and not
+    finished" (cancelling, the concurrency limits, a stop, a restart,
+    deleting, a project's deletion) counts `preparing` with `running`. A
+    predict job predicts in chunks of 16,384 rows — whole chunks of the
+    library's 256, so the numbers are those of one call — and reports rows
+    done of total (`unit` `rows`), checking for a cancel between chunks; an
+    importance job reports passes (the library's `on_pass`, decision 206,
+    which also stops it on a cancel). A batch's mini-batch total no longer
+    counts predict and importance jobs as "not known yet". A training
+    job's result says `early_stopped` and `target_loss`, so a client words
+    a run that reached its epoch limit as such (the library's decision 205).
+
+S42. **Finished jobs and batches can be deleted** (`jobs.delete`,
+    `batches.delete`, PROTOCOL P63). They stayed for `keep_finished_hours`,
+    so a study's test runs crowded every listing for three days. Who may:
+    an admin; else at least a trainer of the job's project who owns the job
+    or owns the project (cancel's rule, with a reader excluded even when it
+    submitted a predict job). A queued, preparing or running job is
+    `conflict`, as is one a subscriber follows at that moment; a batch goes
+    only when every job in it has finished, with its jobs, and only when
+    the caller may delete each of them (else `forbidden`, naming an owner).
+    The job's files go with it (its record, events and predicted rows).
+
+S43. **An upload survives a dropped link** (PROTOCOL P67). A resumable
+    upload's bytes are written to `datasets_dir/.partial/` as they arrive
+    (one file per project, user, dataset name, SHA-256 and size; `+`
+    separates them, a character no name has), not collected in memory: a
+    link that goes loses nothing that arrived, even while the server still
+    believes in the connection (its keepalive needs about 25 s to notice).
+    So a resumed upload takes the file over from such a connection: a
+    claim, under one lock, names the request that writes it; the old one's
+    next DATA finds the claim gone and ends with `conflict`, and the new one
+    truncates the file to its `offset` and appends. `datasets.upload_offset`
+    says how many bytes are held. At END the whole file is read back (an
+    upload is in memory there anyway, as before), checked against the named
+    SHA-256 and stored; the partial file goes. A wrong hash is
+    `integrity_error` and the bytes go too; ABORT gives them up; files not
+    resumed within 24 hours are deleted by the sweep (`plat_file_mtime`).
+    Without `resume` an upload is as before.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for
