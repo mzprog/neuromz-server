@@ -1000,7 +1000,7 @@ int op_users_create(request *rq, nmzp_mw *w, api_error *e) {
 int op_users_passwd(request *rq, nmzp_mw *w, api_error *e) {
     const char *name = nmzp_get_str(rq->args, "name");
     a_user v, *a;
-    int r;
+    int r = 0; /* set when the user is found (MSVC C4701 cannot see that) */
     if (need_users(e)) return -1;
     if (!name) name = rq->u.name;
     if (strcmp(name, rq->u.name) ? !is_admin(rq) : (!is_admin(rq) && strcmp(rq->u.via, "password")))

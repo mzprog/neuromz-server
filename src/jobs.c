@@ -812,7 +812,7 @@ static void load_events(job *j) {
         if (nl) *nl = '\0';
         if (sscanf(p, "%ld %7s %15s", &id, type, hexbuf) >= 2) {
             const char *h = strchr(strchr(p, ' ') + 1, ' ');
-            size_t dn;
+            size_t dn = 0; /* set with data (MSVC C4701 cannot see that) */
             unsigned char *data = h ? unhex(h + 1, &dn) : NULL;
             if (data && id == j->n_ev + 1) {
                 if (j->n_ev == j->cap_ev) {
