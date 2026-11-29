@@ -1095,6 +1095,167 @@ static int t_gpu(void) {
     return 0;
 }
 
+/* --------------------------------------------- the GPU stays flat (S39) */
+
+/* Every request runs on a server thread of its own, and every thread that
+ * computes on the GPU holds a CUDA stream, a cuBLAS handle and buffers.
+ * Before S39 those stayed on the card when the thread ended (~8 MiB each on
+ * Windows), until the card was full and Windows paged it to the host: the
+ * same epoch took 28 times longer. 500 requests and jobs from separate
+ * connections and client threads: the per-thread states stay as many as
+ * compute at once, the device's free memory stays flat, and an epoch of a
+ * fixed workload stays within twice its time at the start. */
+
+static void flat_predicts(void *arg) {
+    load_arg *a = (load_arg *)arg;
+    int i, k;
+    for (i = 0; i < a->n; i++) {
+        req r;
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "it-flat");
+        nmzp_mw_kstr(&r.w, "device", "cuda");
+        nmzp_mw_key(&r.w, "inputs");
+        nmzp_mw_arr(&r.w);
+        for (k = 0; k < 16; k++) nmzp_mw_float(&r.w, 0.05 * (k - i % 9));
+        nmzp_mw_end_arr(&r.w);
+        a->ok += hammer_one(g_reader, &r, "predict", a);
+    }
+}
+
+/* a job of the fixed workload: its seconds, -1 when it did not succeed */
+static double flat_job(long long epochs) {
+    req r;
+    nmzp_val *v = NULL;
+    char id[24] = "", st[24] = "";
+    double el = -1;
+    int k;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-flat-mlp");
+    nmzp_mw_kstr(&r.w, "dataset", "it-flat-data");
+    nmzp_mw_kstr(&r.w, "device", "cuda");
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", epochs);
+    nmzp_mw_kint(&r.w, "batch", 64);
+    nmzp_mw_kint(&r.w, "target_loss", 0);
+    nmzp_mw_kint(&r.w, "patience", 0);
+    nmzp_mw_end_map(&r.w);
+    if (call(g_admin, &r, &v, NULL) == 0 && nmzp_get_str(v, "id")) snprintf(id, sizeof id, "%.23s", nmzp_get_str(v, "id"));
+    nmzp_val_free(v);
+    if (!id[0]) return -1;
+    for (k = 0; k < 2400; k++) { /* 120 s */
+        job_state(id, st, sizeof st);
+        if (strcmp(st, "queued") && strcmp(st, "running")) break;
+        nmzp_sleep_ms(50);
+    }
+    v = get("jobs.status", "id", id);
+    if (!v || !nmzp_get_str(v, "state") || strcmp(nmzp_get_str(v, "state"), "succeeded") ||
+        !nmzp_get_num(nmzp_get(v, "progress"), "elapsed_s", &el))
+        el = -1;
+    nmzp_val_free(v);
+    return el;
+}
+
+static double flat_epoch(void) {
+    double one = flat_job(1), many = flat_job(21);
+    return one < 0 || many < 0 ? -1 : (many - one) / 20.0;
+}
+
+/* the cuda backend's figures from server.capabilities: 0 = found */
+static int flat_figures(long long *states, double *free_mb, double *used_mb) {
+    nmzp_val *caps = get("server.capabilities", NULL, NULL);
+    const nmzp_val *b = nmzp_get(caps, "backends");
+    size_t i;
+    int found = -1;
+    for (i = 0; b && i < b->n; i++) {
+        const nmzp_val *x = b->items[i];
+        if (nmzp_get_str(x, "name") && !strcmp(nmzp_get_str(x, "name"), "cuda") && nmzp_get_int(x, "thread_states", states) &&
+            nmzp_get_num(x, "memory_free_mb", free_mb) && nmzp_get_num(x, "memory_used_mb", used_mb))
+            found = 0;
+    }
+    nmzp_val_free(caps);
+    return found;
+}
+
+static void t_gpu_flat(void) {
+    enum { CLIENTS = 4, WAVES = 20, PER = 6 }; /* 20 waves of 4 x 6 predictions and a job: 500 */
+    static char csv[1 << 20];
+    plat_thread t[CLIENTS];
+    load_arg a[CLIENTS];
+    long long s0 = -1, s1 = -1;
+    double f0 = 0, f1 = 0, u0 = 0, u1 = 0, e0, e1;
+    size_t w = 0;
+    int i, k, wave, ok = 0, jobs_ok = 0;
+    const char *why = "";
+    unsigned x = 12345u;
+    for (k = 0; k < 128; k++) w += (size_t)snprintf(csv + w, sizeof csv - w, "f%d,", k);
+    w += (size_t)snprintf(csv + w, sizeof csv - w, "y\n");
+    for (i = 0; i < 1024; i++) {
+        double s = 0;
+        for (k = 0; k < 128; k++) {
+            double v;
+            x = x * 1664525u + 1013904223u;
+            v = (double)(x >> 8) / 16777216.0 - 0.5;
+            if (k < 8) s += v;
+            w += (size_t)snprintf(csv + w, sizeof csv - w, "%.4f,", v);
+        }
+        w += (size_t)snprintf(csv + w, sizeof csv - w, "%.4f\n", s / 4);
+    }
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-flat-data", "csv", csv, w, NULL), "ok"), "upload the workload");
+    {
+        req r;
+        static const char *const small[] = {"16", "32", "1:linear", NULL}, *const mlp[] = {"128", "256", "64", "1:linear", NULL};
+        const char *const *specs[2] = {small, mlp};
+        const char *names[2] = {"it-flat", "it-flat-mlp"};
+        for (k = 0; k < 2; k++) {
+            begin(&r, "models.create");
+            nmzp_mw_kstr(&r.w, "name", names[k]);
+            nmzp_mw_key(&r.w, "args");
+            nmzp_mw_arr(&r.w);
+            for (i = 0; specs[k][i]; i++) nmzp_mw_str(&r.w, specs[k][i]);
+            nmzp_mw_end_arr(&r.w);
+            nmzp_mw_kbool(&r.w, "overwrite", 1);
+            CHECK(!strcmp(result(g_admin, &r), "ok"), "create %s", names[k]);
+        }
+    }
+    /* one wave first: the device, cuBLAS and as many states as compute at once start here, once */
+    for (i = 0; i < CLIENTS; i++) {
+        a[i].ok = 0;
+        a[i].n = PER;
+        a[i].why[0] = '\0';
+        plat_thread_start(&t[i], flat_predicts, &a[i]);
+    }
+    for (i = 0; i < CLIENTS; i++) plat_thread_join(&t[i]);
+    e0 = flat_epoch();
+    CHECK(flat_figures(&s0, &f0, &u0) == 0, "server.capabilities has the cuda backend's thread_states and memory");
+    for (wave = 0; wave < WAVES; wave++) {
+        for (i = 0; i < CLIENTS; i++) {
+            a[i].ok = 0;
+            a[i].n = PER;
+            a[i].why[0] = '\0';
+            plat_thread_start(&t[i], flat_predicts, &a[i]);
+        }
+        for (i = 0; i < CLIENTS; i++) {
+            plat_thread_join(&t[i]);
+            ok += a[i].ok;
+            if (a[i].why[0] && !why[0]) why = a[i].why;
+        }
+        jobs_ok += flat_job(1) >= 0;
+    }
+    CHECK(ok == WAVES * CLIENTS * PER && jobs_ok == WAVES, "%d of %d predictions and %d of %d jobs on the GPU (%s)", ok,
+          WAVES * CLIENTS * PER, jobs_ok, WAVES, why);
+    CHECK(flat_figures(&s1, &f1, &u1) == 0, "the figures after the requests");
+    e1 = flat_epoch();
+    printf("gpu flat: %d requests and jobs; per-thread GPU states %lld -> %lld; device free %.0f -> %.0f MiB; library "
+           "%.1f -> %.1f MiB; epoch %.4f -> %.4f s\n",
+           WAVES * (CLIENTS * PER + 1), s0, s1, f0, f1, u0, u1, e0, e1);
+    CHECK(s1 >= 1 && s1 <= CLIENTS + 8, "per-thread GPU states stay as many as compute at once: %lld", s1);
+    CHECK(f0 - f1 < 64.0, "the device's free memory stays flat: %.0f -> %.0f MiB", f0, f1);
+    CHECK(u1 - u0 < 32.0, "the library's GPU memory stays flat: %.1f -> %.1f MiB", u0, u1);
+    CHECK(e0 > 0 && e1 > 0 && e1 <= 2.0 * e0 + 0.005, "an epoch of the fixed workload stays near its reference: %.4f -> %.4f s",
+          e0, e1);
+}
+
 /* ------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
@@ -1143,6 +1304,7 @@ int main(int argc, char **argv) {
     printf("server on port %d\n", g_port);
     if (gpu) {
         rc = t_gpu();
+        if (rc != 77) t_gpu_flat();
         proc_stop(&g_proc);
         if (rc == 77) return 77;
         printf("%d checks, %d failed\n", g_checks, g_fails);
