@@ -815,6 +815,330 @@ static void t_concurrent_jobs(void) {
     CHECK(max_running >= 1 && max_running <= 2, "%d jobs ran at once (max_concurrent = 2)", max_running);
 }
 
+
+/* ------------------------------------------- the remaining gaps (S41-S43) */
+
+static int log_has(const char *a, const char *b);
+
+static const char *str_err(const nmzp_val *job) {
+    const char *m = nmzp_get_str(nmzp_get(job, "error"), "message");
+    return m ? m : "";
+}
+
+/* a job to its end: its final object (caller frees), NULL after 60 s */
+static nmzp_val *job_end(const char *id) {
+    int k;
+    for (k = 0; k < 600; k++) {
+        nmzp_val *v = get("jobs.status", "id", id);
+        const char *st = nmzp_get_str(v, "state");
+        if (st && strcmp(st, "queued") && strcmp(st, "running") && strcmp(st, "preparing")) return v;
+        nmzp_val_free(v);
+        nmzp_sleep_ms(100);
+    }
+    return NULL;
+}
+
+static void submit_req(req *r, char *id, size_t n, const char *what) {
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    id[0] = '\0';
+    CHECK(call(g_admin, r, &v, &e) == 0, "submit %s: %s", what, e.message);
+    if (nmzp_get_str(v, "id")) snprintf(id, n, "%.23s", nmzp_get_str(v, "id"));
+    nmzp_val_free(v);
+}
+
+/* the start of a resumable upload on its own connection: REQUEST and `bytes` of DATA, then the connection is
+ * left open (*c) or closed */
+static int partial_upload(nmzp_client *c, const char *name, const char *data, size_t total, size_t offset, size_t bytes,
+                          const char *sha, int close_it) {
+    nmzp_error e;
+    req r;
+    int rc;
+    nmzp_client_init(c, "127.0.0.1", g_port, g_admin);
+    if (nmzp_client_connect(c, &e)) return -1;
+    begin(&r, "datasets.upload");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "format", "csv");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)total);
+    nmzp_mw_kbool(&r.w, "resume", 1);
+    nmzp_mw_kint(&r.w, "offset", (long long)offset);
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_end_map(&r.w);
+    rc = nmzp_client_send(c, NMZP_REQUEST, NMZP_MORE, 7, r.b.data, r.b.len);
+    nmzp_buf_free(&r.b);
+    if (!rc && bytes) rc = nmzp_client_send(c, NMZP_DATA, NMZP_MORE, 7, data + offset, bytes);
+    if (close_it) nmzp_client_close(c);
+    return rc;
+}
+
+static long long held_bytes(const char *name, size_t size, const char *sha) {
+    req r;
+    nmzp_val *v = NULL;
+    long long off = -1;
+    begin(&r, "datasets.upload_offset");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kint(&r.w, "size", (long long)size);
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    if (call(g_admin, &r, &v, NULL) == 0) nmzp_get_int(v, "offset", &off);
+    nmzp_val_free(v);
+    return off;
+}
+
+/* the rest of a resumable upload from offset, through nmzp: the error name or "ok" */
+static const char *resume_rest(const char *name, const char *data, size_t total, size_t offset, const char *sha) {
+    req r;
+    nmzp_client c;
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    static char out[40];
+    int rc;
+    begin(&r, "datasets.upload");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "format", "csv");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)total);
+    nmzp_mw_kbool(&r.w, "resume", 1);
+    nmzp_mw_kint(&r.w, "offset", (long long)offset);
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    rc = nmzp_call_upload_mem(&c, &r.b, data + offset, total - offset, &v, &e);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    nmzp_val_free(v);
+    snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    return out;
+}
+
+static void t_resume(void) {
+    size_t n = 0, cut, i;
+    char *csv = malloc(200000), sha[65], bad[65];
+    nmzp_client a;
+    long long held = 0;
+    int k;
+    nmzp_val *v;
+    for (i = 0; n < 150000; i++) n += (size_t)snprintf(csv + n, 200000 - n, "%d,%d,%d\n", (int)(i & 1), (int)((i >> 1) & 1), (int)(i % 3));
+    nmzp_sha256_hex(csv, n, sha);
+    cut = n / 3;
+    /* the link goes after a third: the server keeps what arrived */
+    CHECK(partial_upload(&a, "it-resume", csv, n, 0, cut, sha, 1) == 0, "start a resumable upload");
+    for (k = 0; k < 100 && (held = held_bytes("it-resume", n, sha)) < (long long)cut; k++) nmzp_sleep_ms(50);
+    CHECK(held == (long long)cut, "the server holds %lld of %lu bytes after the link went", held, (unsigned long)cut);
+    CHECK(held_bytes("it-resume", n + 1, sha) == 0, "another size: nothing held");
+    /* a resume from more than it holds is refused; from what it holds, it completes */
+    CHECK(!strcmp(resume_rest("it-resume", csv, n, (size_t)held + 10, sha), "conflict"), "resume past the held bytes");
+    /* a second connection takes the upload over while the first is still open (not known to be gone) */
+    CHECK(partial_upload(&a, "it-resume", csv, n, (size_t)held, 1000, sha, 0) == 0, "continue on a connection");
+    for (k = 0; k < 100 && held_bytes("it-resume", n, sha) < (long long)cut + 1000; k++) nmzp_sleep_ms(50);
+    CHECK(held_bytes("it-resume", n, sha) == (long long)cut + 1000, "the bytes arrive as they come");
+    CHECK(!strcmp(resume_rest("it-resume", csv, n, cut + 1000, sha), "ok"), "the rest, from where the server is");
+    CHECK(held_bytes("it-resume", n, sha) == 0, "done: nothing held any more");
+    {
+        nmzp_frame f;
+        nmzp_frame_init(&f);
+        /* the old connection's next bytes: another connection finished it, its request ends */
+        nmzp_client_send(&a, NMZP_DATA, NMZP_MORE, 7, csv, 100);
+        k = nmzp_client_recv(&a, &f, 5000);
+        CHECK(k == 1 && f.h.type == NMZP_ERROR, "the taken-over upload ends with an ERROR");
+        nmzp_frame_free(&f);
+        nmzp_client_close(&a);
+    }
+    v = get("datasets.describe", "name", "it-resume");
+    CHECK(v && nmzp_get_str(v, "sha256") && !strcmp(nmzp_get_str(v, "sha256"), sha), "the resumed dataset is the file");
+    nmzp_val_free(v);
+    /* bytes that are not the named file: integrity_error at the end */
+    snprintf(bad, sizeof bad, "%s", sha);
+    bad[0] = bad[0] == 'a' ? 'b' : 'a';
+    CHECK(!strcmp(resume_rest("it-resume2", csv, n, 0, bad), "integrity_error"), "a resumed file with another SHA-256");
+    free(csv);
+}
+
+static void t_gaps(void) {
+    char id[24], id2[24], bid[24] = "", jid[24];
+    req r;
+    nmzp_val *v;
+    const nmzp_val *res;
+    double d;
+    long long x, y;
+    char *ser = malloc(64 * 60);
+    size_t w = 0;
+    int i;
+    /* a series: high, low, close, atr, d1, dir, end */
+    w += (size_t)snprintf(ser + w, 64 * 60 - w, "high,low,close,atr,d1,dir,end\n");
+    for (i = 0; i < 60; i++)
+        w += (size_t)snprintf(ser + w, 64 * 60 - w, "%d,%d,%d,%.1f,%.1f,%d,%d\n", 10 + i % 7, 8 + i % 5, 9 + i % 6,
+                              1.0 + (i % 4) * 0.5, (i % 5) - 2.0, i % 2 ? 1 : -1, i % 3 == 0);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-series", "csv", ser, w, NULL), "ok"), "upload a series");
+    free(ser);
+    /* a train job: preparing, then running; setup_s; early_stopped and target_loss in its result */
+    submit("it-xor", "it-xor", 50, 0, NULL, id, sizeof id);
+    v = job_end(id);
+    res = nmzp_get(v, "result");
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "train it-xor");
+    CHECK(nmzp_get_num(v, "setup_s", &d) && d >= 0, "the setup's time in the job");
+    CHECK(nmzp_get(res, "early_stopped") && nmzp_get_num(res, "target_loss", &d), "early_stopped and target_loss");
+    nmzp_val_free(v);
+    CHECK(log_has("state=preparing", id), "the job was preparing before it ran");
+    /* a predict job: rows done of total */
+    begin(&r, "jobs.predict");
+    nmzp_mw_kstr(&r.w, "model", "it-xor");
+    nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+    submit_req(&r, id, sizeof id, "a predict job");
+    v = job_end(id);
+    CHECK(v && nmzp_get_int(v, "done", &x) && nmzp_get_int(v, "total", &y) && x == 400 && y == 400 &&
+              !strcmp(nmzp_get_str(v, "unit"), "rows"),
+          "a predict job's progress is its rows");
+    nmzp_val_free(v);
+    /* importance: overlapping groups, passes, seeds, a term per target */
+    begin(&r, "jobs.importance");
+    nmzp_mw_kstr(&r.w, "model", "it-xor");
+    nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+    nmzp_mw_kstr(&r.w, "groups", "a=0;ab=0-1");
+    nmzp_mw_kint(&r.w, "repeats", 3);
+    nmzp_mw_kint(&r.w, "seed", 42);
+    submit_req(&r, id, sizeof id, "an importance job");
+    v = job_end(id);
+    res = nmzp_get(v, "result");
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "importance over overlapping groups");
+    CHECK(nmzp_get_int(v, "total", &y) && y == 1 + 2 * 3 && !strcmp(nmzp_get_str(v, "unit"), "passes"),
+          "an importance job's progress is its passes");
+    CHECK(nmzp_get(res, "seeds") && nmzp_get(res, "seeds")->n == 3 && nmzp_int(nmzp_get(res, "seeds")->items[2], &x) && x == 44,
+          "a seed per repeat");
+    CHECK(nmzp_get(res, "groups") && nmzp_get(res, "groups")->n == 2 &&
+              nmzp_get_int(nmzp_get(res, "groups")->items[0], "inputs", &x) && x == 1 &&
+              nmzp_get(nmzp_get(res, "groups")->items[1], "targets") && nmzp_get(res, "target_base"),
+          "both groups, with their terms per target");
+    nmzp_val_free(v);
+    begin(&r, "jobs.importance");
+    nmzp_mw_kstr(&r.w, "model", "it-xor");
+    nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+    nmzp_mw_kstr(&r.w, "groups", "a=0;none=");
+    submit_req(&r, id2, sizeof id2, "an importance job with an empty group");
+    v = job_end(id2);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "failed"), "an empty group fails the job");
+    nmzp_val_free(v);
+    /* deleting: a reader may not; a finished job goes; a batch goes with its jobs */
+    begin(&r, "jobs.delete");
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(!strcmp(result(g_reader, &r), "forbidden"), "a reader deletes no job");
+    begin(&r, "jobs.delete");
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete a finished job");
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(!strcmp(result(g_admin, &r), "not_found"), "the deleted job is gone");
+    v = get("batches.create", "label", "it-gaps");
+    if (v && nmzp_get_str(nmzp_get(v, "batch"), "id")) snprintf(bid, sizeof bid, "%s", nmzp_get_str(nmzp_get(v, "batch"), "id"));
+    nmzp_val_free(v);
+    begin(&r, "jobs.train"); /* a long one in the batch: deleting it while it runs is refused */
+    nmzp_mw_kstr(&r.w, "model", "it-par0");
+    nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+    nmzp_mw_kstr(&r.w, "batch", bid);
+    nmzp_mw_kstr(&r.w, "device", "cpu");
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 300);
+    nmzp_mw_kint(&r.w, "batch", 1);
+    nmzp_mw_kint(&r.w, "target_loss", 0);
+    nmzp_mw_end_map(&r.w);
+    submit_req(&r, jid, sizeof jid, "a job in a batch");
+    begin(&r, "batches.delete");
+    nmzp_mw_kstr(&r.w, "id", bid);
+    CHECK(!strcmp(result(g_admin, &r), "conflict"), "a batch with a job not finished is not deleted");
+    begin(&r, "jobs.delete");
+    nmzp_mw_kstr(&r.w, "id", jid);
+    CHECK(!strcmp(result(g_admin, &r), "conflict"), "a queued or running job is not deleted");
+    nmzp_val_free(job_end(jid));
+    begin(&r, "batches.delete");
+    nmzp_mw_kstr(&r.w, "id", bid);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete a finished batch");
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", jid);
+    CHECK(!strcmp(result(g_admin, &r), "not_found"), "its job went with it");
+    begin(&r, "batches.status");
+    nmzp_mw_kstr(&r.w, "id", bid);
+    CHECK(!strcmp(result(g_admin, &r), "not_found"), "the batch is gone");
+    /* study windows (P69): a minmax range, scale-only inputs, a mode per target, window ends */
+    {
+        req m;
+        begin(&m, "models.create");
+        nmzp_mw_kstr(&m.w, "name", "it-win");
+        nmzp_mw_key(&m.w, "args");
+        nmzp_mw_arr(&m.w);
+        nmzp_mw_str(&m.w, "4x4");
+        nmzp_mw_str(&m.w, "8");
+        nmzp_mw_str(&m.w, "2:linear");
+        nmzp_mw_end_arr(&m.w);
+        nmzp_mw_kbool(&m.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &m), "ok"), "create it-win");
+    }
+    for (i = 0; i < 2; i++) {
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-win");
+        nmzp_mw_kstr(&r.w, "dataset", "it-series");
+        nmzp_mw_kstr(&r.w, "inputs", "high,low,close,atr");
+        nmzp_mw_kstr(&r.w, "targets", "d1,dir");
+        nmzp_mw_kbool(&r.w, "header", 1);
+        nmzp_mw_key(&r.w, "window");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "size", 4);
+        nmzp_mw_kstr(&r.w, "scale", "minmax");
+        nmzp_mw_kstr(&r.w, "scale_columns", "high..close");
+        nmzp_mw_kstr(&r.w, "scale_only", "atr");
+        nmzp_mw_kstr(&r.w, "scale_targets", "diff,none");
+        nmzp_mw_kstr(&r.w, "rows", "end");
+        nmzp_mw_key(&r.w, "scale_range");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_float(&r.w, i ? 1.0 : -1.0); /* the second: LO >= HI */
+        nmzp_mw_float(&r.w, 1.0);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_end_map(&r.w);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 2);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "study windows");
+        v = job_end(id);
+        CHECK(v && !strcmp(nmzp_get_str(v, "state"), i ? "failed" : "succeeded"), "study windows %d: %s (%s)", i,
+              v ? nmzp_get_str(v, "state") : "?", v ? str_err(v) : "");
+        nmzp_val_free(v);
+    }
+    /* a curriculum: the listed order for epoch 1, then shuffled */
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-xor");
+    nmzp_mw_key(&r.w, "datasets");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "it-xor");
+    nmzp_mw_str(&r.w, "it-mid");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kint(&r.w, "shuffle_files_from", 2);
+    nmzp_mw_kint(&r.w, "seed", 3);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 3);
+    nmzp_mw_end_map(&r.w);
+    submit_req(&r, id, sizeof id, "a curriculum");
+    v = job_end(id);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "shuffle_files_from 2");
+    nmzp_val_free(v);
+    v = get("server.capabilities", NULL, NULL);
+    {
+        const nmzp_val *caps = nmzp_get(v, "capabilities");
+        static const char *const want[] = {"jobs-delete", "job-preparing", "upload-resume", "importance-outputs",
+                                           "data-windows-2", "train-curriculum", NULL};
+        int k;
+        for (k = 0; want[k]; k++) {
+            size_t q;
+            int found = 0;
+            for (q = 0; caps && q < caps->n; q++) found |= nmzp_str(caps->items[q]) && !strcmp(nmzp_str(caps->items[q]), want[k]);
+            CHECK(found, "capability %s", want[k]);
+        }
+    }
+    nmzp_val_free(v);
+    t_resume();
+}
+
 /* datasets parsed once (S36): the first job writes the parsed copy, the
  * next ones read it; it goes with the dataset. The times are reported. */
 static void count_file(const char *name, void *ud) {
@@ -1376,6 +1700,7 @@ int main(int argc, char **argv) {
     t_concurrent_clients();
     t_inflight();
     t_concurrent_jobs();
+    t_gaps();
     t_dataset_cache();
     t_cancel_queued();
     t_restart();
