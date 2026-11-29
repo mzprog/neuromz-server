@@ -1004,6 +1004,7 @@ done:
     nmz_dataset_free(vds);
     nmz_net_free(net);
     nmzp_val_free(req);
+    if (on_gpu) work_gpu_note(j->id, 1); /* what the GPU holds after the job: flat from job to job (S39) */
 }
 
 /* --------------------------------------------------------- scheduling */

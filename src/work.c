@@ -381,7 +381,36 @@ int work_device(const char *requested, char *used, size_t n, api_error *e) {
     return 0;
 }
 
+/* what the GPU holds (S39): the library's per-thread states (a stream, a
+ * cuBLAS handle and buffers each) and its memory. Logged whenever the number
+ * of states changes and after every GPU job (always = 1), so a leak shows in
+ * the log long before the card fills: the states are as many as threads
+ * compute at once, never one per request. */
+static int g_states_logged = -1;
+
+void work_gpu_note(const char *after, int always) {
+    nmz_device_info di;
+    int released;
+    if (!g_srv.cuda_usable) return;
+    plat_lock(&g_gmu);
+    released = g_gpu_released;
+    plat_unlock(&g_gmu);
+    memset(&di, 0, sizeof di);
+    if (released || nmz_backend_query("cuda", &di) != NMZ_OK) return; /* asking a released GPU would start it again */
+    plat_lock(&g_gmu);
+    if (!g_gpu_released && (always || di.thread_states != g_states_logged)) {
+        g_states_logged = di.thread_states;
+        log_line(LOG_INFO, "gpu",
+                 "message=held after=%s thread_states=%d thread_states_busy=%d held_mb=%.1f thread_states_mb=%.1f "
+                 "free_mb=%.0f",
+                 after, di.thread_states, di.thread_states_busy, (double)di.mem_used / 1048576.0,
+                 (double)di.mem_thread_states / 1048576.0, (double)di.mem_free / 1048576.0);
+    }
+    plat_unlock(&g_gmu);
+}
+
 void work_device_done(void) {
+    int was_on_gpu = t_on_gpu;
     nmz_backend_select_thread(NULL);
     if (t_on_gpu) {
         double now = nmzp_clock();
@@ -393,6 +422,7 @@ void work_device_done(void) {
         t_on_gpu = 0;
     }
     t_keep_s = 0;
+    if (was_on_gpu) work_gpu_note("request", 0);
 }
 
 /* release now (lock held by the caller: no new GPU work starts meanwhile) */
@@ -412,8 +442,9 @@ static int release_locked(const char *why, size_t *freed, size_t *held) {
     g_gpu_released = 1;
     g_released_at = nmzp_clock();
     g_freed_total += (long long)*freed;
-    log_line(LOG_INFO, "gpu", "event=released reason=%s freed_mb=%.1f held_mb=%.1f", why, *freed / 1048576.0,
-             *held / 1048576.0);
+    g_states_logged = 0; /* the release took every per-thread state */
+    log_line(LOG_INFO, "gpu", "message=released reason=%s freed_mb=%.1f held_mb=%.1f thread_states=0", why,
+             *freed / 1048576.0, *held / 1048576.0);
     return 0;
 }
 

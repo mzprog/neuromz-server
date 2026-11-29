@@ -225,6 +225,9 @@ static void backend_mp(nmzp_mw *w, const char *name) {
         nmzp_mw_kfloat(w, "memory_used_mb", 0.0);
         nmzp_mw_kfloat(w, "memory_peak_mb", (double)di.mem_peak / 1048576.0);
         nmzp_mw_kint(w, "jobs_running", 0);
+        nmzp_mw_kint(w, "thread_states", 0); /* the release took them (S39) */
+        nmzp_mw_kint(w, "thread_states_busy", 0);
+        nmzp_mw_kfloat(w, "thread_states_mb", 0.0);
     } else if (nmz_backend_query(name, &di) != NMZ_OK) {
         nmzp_mw_kbool(w, "available", 0);
         nmzp_mw_kstr(w, "reason", di.note);
@@ -241,6 +244,10 @@ static void backend_mp(nmzp_mw *w, const char *name) {
             nmzp_mw_kfloat(w, "memory_used_mb", (double)di.mem_used / 1048576.0);
             nmzp_mw_kfloat(w, "memory_peak_mb", (double)di.mem_peak / 1048576.0);
             nmzp_mw_kint(w, "jobs_running", jobs_running_on_gpu());
+            /* the per-thread states (S39): as many as threads compute at once; their memory is in memory_used_mb */
+            nmzp_mw_kint(w, "thread_states", di.thread_states);
+            nmzp_mw_kint(w, "thread_states_busy", di.thread_states_busy);
+            nmzp_mw_kfloat(w, "thread_states_mb", (double)di.mem_thread_states / 1048576.0);
         } else {
             nmzp_mw_kint(w, "threads", di.threads);
         }

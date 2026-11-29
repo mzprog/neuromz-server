@@ -257,6 +257,7 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w);
 /* select the device for this thread: "auto", "cpu", "cuda" -> the one used */
 int work_device(const char *requested, char *used, size_t n, api_error *e);
 void work_device_done(void);
+void work_gpu_note(const char *after, int always); /* the per-thread GPU states in the log (S39) */
 /* GPU idle release (S38): keep_alive of a request (seconds, -1 none given),
  * this thread's keep_alive, the periodic check, an admin release, the state */
 int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e);
