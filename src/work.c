@@ -526,7 +526,8 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     nmzp_mw_kfloat(w, "accuracy", acc);
     if (ds->time_steps && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY) nmzp_mw_kfloat(w, "perplexity", exp(loss));
     else nmzp_mw_knil(w, "perplexity");
-    if (!ds->time_steps && nout > 1 && nout <= 100) { /* a confusion matrix, in batches */
+    /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a) */
+    if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc)) {
         int *cm = calloc((size_t)nout * nout, sizeof *cm), nc = nmz_net_class_count(net);
         int bsz = 256, first;
         for (first = 0; cm && first < ds->n_samples; first += bsz) {
