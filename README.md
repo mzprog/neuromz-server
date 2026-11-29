@@ -308,7 +308,51 @@ itself; out of memory alone, it fails with `out_of_memory` and a message
 that suggests a smaller batch. `cuda_device` picks the GPU,
 `cpu_threads` the OpenMP threads of a CPU job.
 
+**The GPU is given back when idle**, as Ollama's `keep_alive` does:
+after `[compute] gpu_idle_release_minutes` (default 5; 0 = never) without
+a GPU job or request, the server releases what it holds on the card — the
+CUDA context, every worker's stream, cuBLAS handle and buffers — and the
+next GPU job starts them again (a second or so). A request's `keep_alive`
+(`neuromz --keep-alive 30m ...`) keeps the GPU loaded that long after it
+ends, for a series of jobs; the setting `max_keep_alive_minutes` (system
+`[compute] max_keep_alive_minutes`, default 240; users and projects may
+lower it) bounds it. `neuromz release` (an admin) releases it now;
+`neuromz show device` says what the server holds, how long it has been
+idle and when it will be released.
+
+## Datasets parsed once, columns and windows
+
+A CSV dataset is parsed **once**: the first job that reads it turns it
+into a table and writes it to `[storage] cache_dir` (default
+`datasets_dir/.cache`) as `SHA256.nmzd`, named by the content, so the
+same file uploaded twice, or into two projects, is parsed once. Tables
+stay in memory up to `dataset_cache_mb` (default 1024; least recently
+used first out; 0 = read the `.nmzd` copy for each job); after a restart
+the copy is read in binary. The copy goes with the last dataset of its
+content. On the field report's shape (3,500 rows × 2,005 columns, 60 MB)
+a call on a known dataset went from 1.35 s to 0.10–0.15 s here.
+
+Clients may also upload `.nmzd` themselves (`neuromz pack`, format
+`nmzd`, checked whole before it is stored). Jobs and `models.test` choose
+**columns** by name, index or range (`inputs`, `targets`) and cut
+**windows** from a series on the server (`window`: size, stride, horizon,
+a series column, per-window `minmax`, `zscore` or `last` scaling), so one
+uploaded series serves every experiment. `[limits]
+max_dataset_memory_mb` (default 4096) bounds what one job builds in
+memory (windows, every file of a run).
+
 ## Jobs, storage and the save policy
+
+**One run over several datasets** (`jobs.train` with `datasets`: the
+program's `train a.csv b.csv` or `train @months.txt`), in a new order each
+epoch with `shuffle_files` and `seed`, with one schedule (`lr_steps`), one
+validation and one early stopping over the whole run; `normalize_from`
+fits the input normalization on a dataset you choose. **Predict and
+importance jobs** run in the same queue: `jobs.predict` writes every row's
+predictions (and with `with_targets`, the targets, loss and accuracy) to a
+CSV that `jobs.output` downloads — on the GPU when it has one — and
+`jobs.importance` measures permutation importance. They read the model,
+never write it.
 
 Jobs wait in a queue (`queue_size`, and each user's and project's
 `max_queued_jobs`; more get `queue_full`) and run up to `max_concurrent`

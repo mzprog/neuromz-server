@@ -649,7 +649,7 @@ static int op_upload_dataset(request *rq, nmzp_mw *w, api_error *e) {
         flag_arg(rq, "overwrite", &overwrite, e))
         return -1;
     if (!format) return api_fail(e, NMZP_E_BAD_REQUEST, "\"format\" is required: csv, nmzd, text, idx-images or idx-labels");
-    if (!strcmp(format, "nmzd")) { /* binary (PROTOCOL §13.4): checked whole, CRC included, before it is stored */
+    if (!strcmp(format, "nmzd")) { /* binary (PROTOCOL §13.8): checked whole, CRC included, before it is stored */
         nmz_table *t = NULL;
         if (nmz_table_load_nmzd_mem(&t, rq->data.data ? rq->data.data : "", rq->data.len) != NMZ_OK)
             return api_fail(e, NMZP_E_INVALID_ARGUMENT, "not a .nmzd dataset NeuroMZ can read: %s", nmz_last_error());

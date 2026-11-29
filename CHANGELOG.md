@@ -13,6 +13,27 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### Data and jobs for real studies — 2026-11-29
+
+- **Datasets parsed once** (S36): tables cached by content in memory
+  (`[storage] dataset_cache_mb`) and as `.nmzd` in `cache_dir`; per call on
+  a known 60 MB CSV: 1.35 s → 0.10–0.15 s (with the program's hash cache).
+  Uploads in `nmzd`. Data errors name the dataset, not the server's file.
+- **Columns and windows** on `jobs.train`, `jobs.predict`,
+  `jobs.importance` and `models.test`; `[limits] max_dataset_memory_mb`.
+- **`jobs.train` over several datasets** (`datasets`, `shuffle_files`,
+  `seed`), `normalize_from`, `normalize_groups`, the option `lr_steps`.
+- **`jobs.predict`, `jobs.output`, `jobs.importance`** (S37): the job's
+  `type`.
+- **The GPU's idle release** (S38): `[compute] gpu_idle_release_minutes`
+  (default 5), `keep_alive` on requests and jobs within the setting
+  `max_keep_alive_minutes`, `server.release` (admin), `holding` in the
+  devices list.
+- New capabilities: `datasets-nmzd`, `data-columns`, `data-windows`,
+  `train-datasets`, `predict-jobs`, `importance-jobs`, `gpu-release`.
+- Tests: the cache (the copy written, used and removed, both runs timed),
+  the fuzzer's new requests; the protocol's conformance parts for each.
+
 ### Windows fixes — 2026-11-29
 
 - **The server builds with MSVC again**: two locals that MSVC's C4701

@@ -477,10 +477,48 @@ S35. **Tests run where the brief said they must.** Unit: PBKDF2 against
     requests of the new operations. Every test keeps its accounts, jobs and
     audit files in its own directory, never in the state directory.
 
+## Data and jobs for real studies
+
+S36. **Datasets are parsed once, keyed by content.** The field report's
+    calls spent 2.4 s re-reading the same 70 MB CSV for 0.03 s of
+    training. The first job on a CSV turns it into the library's table
+    and writes it to `cache_dir` as `SHA256.nmzd`; tables stay in memory
+    (LRU within `dataset_cache_mb`, a table in use never dropped) and
+    every job makes its own dataset from the shared, unchanging table.
+    Keying by content shares one copy across names and projects; the
+    copy is kept undecided (the CSV's first row as text too), so a job
+    still decides its header the way the CSV loader would, and a cached
+    dataset is the same floats as one read directly. The copy is derived
+    data: outside quotas, removed with the last dataset of its content.
+    `cache_dir` defaults beside `datasets_dir`, so a test that names its
+    datasets directory never writes into the state directory.
+
+S37. **Jobs have types; predict and importance are jobs.** A million-row
+    evaluation cannot be one synchronous request, and should run where
+    the model and the GPU are. `jobs.predict` and `jobs.importance` use the
+    same queue, fair scheduling, limits, devices, persistence and events
+    as training; they claim no model (they never write it). A predict
+    job's rows are a CSV in the jobs directory, downloaded like a model
+    (`jobs.output`) and removed with the job; an importance result is a
+    map kept in the job (`result_mp`). A training job over several
+    datasets keeps their names in its request; resuming after a restart
+    compares a hash of their hashes.
+
+S38. **The GPU is released when idle.** A shared card should not stay
+    occupied by a server that does nothing. The worker threads count
+    their GPU use as they select their device; the listener's loop checks
+    every 10 s and, after `gpu_idle_release_minutes` with nothing on the
+    GPU and no `keep_alive` pending, calls `nmz_backend_release_idle`
+    with the lock held, so no GPU work starts meanwhile. Asking the
+    device would create the context again, so after a release the
+    devices list shows the last snapshot. `keep_alive` is bounded by a
+    setting in the usual hierarchy (system, user, project): how long one
+    request may keep a shared GPU is a policy, like the GPU minutes.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for
-inference; locks kept across restarts; a dataset parsed once and kept in binary (the field report's
-2.4 s per call); a precise memory budget while building a model (a library
+inference (the dataset cache, S36, came first); locks kept across restarts; windows gathered
+lazily instead of materialized (S36 bounds them with max_dataset_memory_mb); a precise memory budget while building a model (a library
 hook); per-model access lists; reloading the tokens file without a restart;
 several GPUs; macOS as a tested platform (it should build: POSIX).
