@@ -508,13 +508,23 @@ int plat_read_password(const char *prompt, char *out, size_t n) {
     DWORD mode = 0;
     int tty = _isatty(_fileno(stdin)) && GetConsoleMode(in, &mode);
     if (tty) {
+        /* the console's UTF-16, as UTF-8: fgets would give the console's code page (720, 1252, ...),
+         * and a verifier of those bytes matches no client that sends the password in UTF-8 */
+        wchar_t w[512];
+        DWORD got = 0;
         fprintf(stderr, "%s", prompt);
+        fflush(stderr);
         SetConsoleMode(in, mode & ~(DWORD)ENABLE_ECHO_INPUT);
-    }
-    ok = fgets(out, (int)n, stdin) != NULL;
-    if (tty) {
+        ok = ReadConsoleW(in, w, (DWORD)(sizeof w / sizeof w[0]) - 1, &got, NULL) != 0;
         SetConsoleMode(in, mode);
         fprintf(stderr, "\n");
+        if (ok) {
+            w[got] = L'\0';
+            ok = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) > 0;
+        }
+        SecureZeroMemory(w, sizeof w);
+    } else {
+        ok = fgets(out, (int)n, stdin) != NULL;
     }
 #else
     struct termios old, quiet;
