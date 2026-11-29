@@ -480,14 +480,42 @@ static int op_upload_model(request *rq, nmzp_mw *w, api_error *e) {
     return r;
 }
 
-/* a model file to the client: models.download, jobs.model */
+/* "optimizer": false asks for the model without its optimizer state (velocity, Adam moments): smaller, and
+ * enough to predict, test and fine-tune with a fresh optimizer. 1 = with it (the default), 0 = without */
+static int optimizer_arg(const request *rq, int *with, api_error *e) {
+    const nmzp_val *v = nmzp_get(rq->args, "optimizer");
+    *with = 1;
+    if (nmzp_is_nil(v)) return 0;
+    if (!nmzp_bool(v, with)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"optimizer\" is a bool");
+    return 0;
+}
+
+/* a model file to the client: models.download, jobs.model (without the optimizer: re-saved to a temporary file) */
 static int stream_file(request *rq, const char *path, const char *name, long version, const char *storage,
-                       const char *job, api_error *e) {
+                       const char *job, int optimizer, api_error *e) {
     size_t n;
-    char *data = plat_read_file(path, ((size_t)g_srv.cfg.max_model_mb << 20) | 0xFFFFF, &n);
+    char *data, tmp[CFG_PATH] = "";
     nmzp_buf head;
     nmzp_mw w;
     int r;
+    if (!optimizer) {
+        nmz_net *net = NULL;
+        nmz_status s;
+        if (work_load(path, &net, e)) return 1;
+        if (temp_path(tmp, sizeof tmp, "slim")) {
+            nmz_net_free(net);
+            return api_fail(e, NMZP_E_INTERNAL, "the temporary path is too long"), 1;
+        }
+        s = nmz_net_save_ex(net, tmp, NMZ_SAVE_NO_OPTIMIZER);
+        nmz_net_free(net);
+        if (s != NMZ_OK) {
+            plat_remove(tmp);
+            return api_lib_fail(e, s, "saving the model without its optimizer"), 1;
+        }
+        path = tmp;
+    }
+    data = plat_read_file(path, ((size_t)g_srv.cfg.max_model_mb << 20) | 0xFFFFF, &n);
+    if (tmp[0]) plat_remove(tmp);
     if (!data) return api_fail(e, NMZP_E_INTERNAL, "cannot read the model file"), 1;
     nmzp_buf_init(&head);
     nmzp_mw_init(&w, &head);
@@ -497,6 +525,7 @@ static int stream_file(request *rq, const char *path, const char *name, long ver
     if (version > 0) nmzp_mw_kint(&w, "version", version);
     if (storage) nmzp_mw_kstr(&w, "storage", storage);
     nmzp_mw_kint(&w, "size", (long long)n);
+    nmzp_mw_kbool(&w, "optimizer", optimizer); /* what the file holds */
     nmzp_mw_end_map(&w);
     r = send_stream(rq, &head, data, n, e);
     nmzp_buf_free(&head);
@@ -508,12 +537,13 @@ static int op_download(request *rq, api_error *e) {
     char path[CFG_PATH], storage[8] = "", proj[65];
     long version = 0;
     const char *name;
-    int r;
-    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+    int r, optimizer;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) || optimizer_arg(rq, &optimizer, e) ||
         store_model_file(proj, name, path, sizeof path, &version, storage, e))
         return 1;
-    r = stream_file(rq, path, name, version, storage, NULL, e);
-    if (r == 0) store_model_downloaded(proj, name, version); /* whole: its retention may delete it now */
+    r = stream_file(rq, path, name, version, storage, NULL, optimizer, e);
+    /* a whole download, with the training state: its retention may delete it now (a slim copy cannot replace it) */
+    if (r == 0 && optimizer) store_model_downloaded(proj, name, version);
     return r;
 }
 
@@ -756,11 +786,12 @@ static int op_job_model(request *rq, api_error *e) {
     char path[CFG_PATH], proj[65], name[80];
     const char *id;
     long version = 0;
-    int r;
-    if (job_id(rq, &id, e) || jobs_model_file(id, &rq->u, proj, sizeof proj, name, sizeof name, path, sizeof path, &version, e))
+    int r, optimizer;
+    if (job_id(rq, &id, e) || optimizer_arg(rq, &optimizer, e) ||
+        jobs_model_file(id, &rq->u, proj, sizeof proj, name, sizeof name, path, sizeof path, &version, e))
         return 1;
-    r = stream_file(rq, path, id, 0, "client", id, e);
-    if (r == 0) store_model_downloaded(proj, name, version);
+    r = stream_file(rq, path, id, 0, "client", id, optimizer, e);
+    if (r == 0 && optimizer) store_model_downloaded(proj, name, version);
     return r;
 }
 

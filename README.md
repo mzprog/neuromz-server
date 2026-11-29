@@ -286,7 +286,7 @@ neuromz settings set quota_mb inherit --project forecasts      # back to the lev
 
 **Retention** is `keep`, or conditions any of which deletes:
 `ttl:HOURS` (unused that long), `downloaded` (models: after a whole
-download), `delete_after_training` (datasets: once a job trained on it and
+download, with the optimizer state — `save --no-optimizer` does not count), `delete_after_training` (datasets: once a job trained on it and
 none will read it). A lower level must keep every condition of the level
 above (with a `ttl` as short or shorter). Nothing in use is deleted; the
 server applies retention once a minute. Client models now **survive a

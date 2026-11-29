@@ -13,6 +13,19 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The field report's fixes — 2026-11-29
+
+- **Downloads without the optimizer state**: `models.download` and
+  `jobs.model` take `"optimizer": false` (protocol §12.2, P55); the server
+  loads the model, saves it without the state to a temporary file
+  (removed after the download) and sends that, the same bytes as the
+  program's `save --no-optimizer`. The RESPONSE says `optimizer`. A slim
+  download does not count as a whole download for the `downloaded`
+  retention, so the training state is never deleted by it.
+- **No confusion matrix for regression** in `models.test`: it is nil when
+  the library's accuracy is not defined (targets that are not classes),
+  as the program does locally.
+
 ### Users, projects, settings and a persistent queue — 2026-11-29
 
 - **`[auth] mode = tokens | users | both`** (S28): `tokens` is the server
