@@ -196,6 +196,13 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "predict-jobs");    /* jobs.predict and jobs.output */
     nmzp_mw_str(w, "importance-jobs"); /* jobs.importance */
     nmzp_mw_str(w, "gpu-release");     /* keep_alive, server.release, holding in the devices */
+    /* P63-P70: the remaining gaps */
+    nmzp_mw_str(w, "jobs-delete");        /* jobs.delete, batches.delete */
+    nmzp_mw_str(w, "job-preparing");      /* the state preparing and setup_s; predict/importance progress in rows/passes */
+    nmzp_mw_str(w, "upload-resume");      /* datasets.upload_offset; datasets.upload resume, offset, sha256 */
+    nmzp_mw_str(w, "importance-outputs"); /* overlapping groups; seeds, repeats and per-target terms in the result */
+    nmzp_mw_str(w, "data-windows-2");     /* window: scale_range, scale_only, a mode per target, rows */
+    nmzp_mw_str(w, "train-curriculum");   /* jobs.train shuffle_files_from */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
         nmzp_mw_str(w, "projects");
@@ -677,6 +684,21 @@ static int op_upload_dataset(request *rq, nmzp_mw *w, api_error *e) {
     return 0;
 }
 
+/* how many bytes of an interrupted upload the server holds (P67, S43) */
+static int op_upload_offset(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name, *sha = nmzp_get_str(rq->args, "sha256");
+    long long size = -1;
+    char proj[65], p[CFG_PATH];
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e)) return -1;
+    if (!nmzp_get_int(rq->args, "size", &size) || size < 0 || !sha || partial_path(proj, rq->u.name, name, sha, size, p, sizeof p))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\", \"size\" (int) and \"sha256\" (the file's, 64 lowercase hex digits) are required");
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "offset", partial_held(proj, rq->u.name, name, sha, size));
+    nmzp_mw_kint(w, "size", size);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
 static int op_register_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *path = nmzp_get_str(rq->args, "path"), *format = nmzp_get_str(rq->args, "format");
     int created = 0, overwrite = 0;
@@ -804,6 +826,16 @@ static int op_batch_cancel(request *rq, nmzp_mw *w, api_error *e) {
     return job_id(rq, &id, e) || jobs_batch_cancel(id, &rq->u, w, e) ? -1 : 0;
 }
 
+static int op_batch_delete(request *rq, nmzp_mw *w, api_error *e) {
+    const char *id;
+    return job_id(rq, &id, e) || jobs_batch_delete(id, &rq->u, w, e) ? -1 : 0;
+}
+
+static int op_delete_job(request *rq, nmzp_mw *w, api_error *e) {
+    const char *id;
+    return job_id(rq, &id, e) || jobs_delete(id, &rq->u, w, e) ? -1 : 0;
+}
+
 static int op_batches_list(request *rq, nmzp_mw *w, api_error *e) {
     char proj[65];
     long limit;
@@ -901,6 +933,7 @@ static const struct op {
              {"models.generate", PERM_READ, 0, op_generate, NULL},
              {"models.trace", PERM_READ, 0, NULL, op_trace},
              {"datasets.upload", PERM_TRAIN, 1, op_upload_dataset, NULL},
+             {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},
              {"datasets.register", PERM_TRAIN, 0, op_register_dataset, NULL},
              {"datasets.list", PERM_READ, 0, op_list_datasets, NULL},
              {"datasets.describe", PERM_READ, 0, op_describe_dataset, NULL},
@@ -909,6 +942,7 @@ static const struct op {
              {"jobs.list", PERM_READ, 0, op_list_jobs, NULL},
              {"jobs.status", PERM_READ, 0, op_status, NULL},
              {"jobs.cancel", PERM_TRAIN, 0, op_cancel, NULL},
+             {"jobs.delete", PERM_TRAIN, 0, op_delete_job, NULL},
              {"jobs.subscribe", PERM_READ, 0, NULL, op_subscribe},
              {"jobs.model", PERM_READ, 0, NULL, op_job_model},
              {"jobs.retry", PERM_TRAIN, 0, op_retry, NULL},
@@ -919,6 +953,7 @@ static const struct op {
              {"batches.list", PERM_READ, 0, op_batches_list, NULL},
              {"batches.status", PERM_READ, 0, op_batch_status, NULL},
              {"batches.cancel", PERM_TRAIN, 0, op_batch_cancel, NULL},
+             {"batches.delete", PERM_TRAIN, 0, op_batch_delete, NULL},
              {"users.list", PERM_READ, 0, op_users_list, NULL},
              {"users.describe", PERM_READ, 0, op_users_describe, NULL},
              {"users.create", PERM_READ, 0, op_users_create, NULL},

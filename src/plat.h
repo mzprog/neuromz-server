@@ -66,6 +66,8 @@ char **plat_utf8_args(int argc, char **argv);    /* main()'s arguments in UTF-8 
 int plat_exists(const char *path);                /* a regular file */
 int plat_is_dir(const char *path);
 long long plat_file_size(const char *path);       /* -1 if absent */
+long long plat_file_mtime(const char *path);      /* seconds since 1970, -1 if absent */
+int plat_ftruncate(FILE *f, long long n);          /* an open file cut to n bytes; 0 = ok */
 /* read a whole file (max bytes at most): malloc'd, NUL-terminated; NULL on error */
 char *plat_read_file(const char *path, size_t max, size_t *n);
 /* write a whole file atomically (temp file + replace); 0 = ok */

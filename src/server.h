@@ -217,6 +217,20 @@ int store_dataset_sha(const char *project, const char *name, char out[65]);  /* 
 int store_model_version(const char *project, const char *name, long *version); /* 0 = it exists */
 /* retention (S31): ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
+/* resumable uploads (S43, PROTOCOL P67): the bytes of an interrupted upload,
+ * kept by project, user, dataset name, the file's SHA-256 and size */
+int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, char *out,
+                 size_t n);
+long long partial_held(const char *project, const char *who, const char *name, const char *sha, long long size);
+/* a resumed (or first) resumable upload writes the file from offset on; it takes the file over
+ * from any connection that wrote it before. partial_write: 0 ok, -1 taken over by another, -2 I/O */
+FILE *partial_open(const char *project, const char *who, const char *name, const char *sha, long long size,
+                   long long offset, const void *owner, char *path, size_t pn);
+int partial_write(const char *path, const void *owner, FILE *f, const void *p, size_t n);
+void partial_release(const char *path, const void *owner);
+int partial_read_all(const char *path, long long size, nmzp_buf *out);
+void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size);
+void partial_sweep(long long now); /* older than 24 h: gone */
 
 /* ------------------------------------------------------------- dcache */
 
@@ -294,6 +308,7 @@ int jobs_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_list_json(const char *project, const char *state, const char *batch, const char *owner, const char *cursor,
                    long limit, const user *u, nmzp_mw *w, api_error *e);
 int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
+int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e); /* finished jobs (S42) */
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e);
 /* the trained model of a job: its project, name, path to read and version */
 int jobs_model_file(const char *id, const user *u, char *project, size_t pn, char *name, size_t nn, char *path, size_t n,
@@ -305,6 +320,7 @@ int jobs_batch_create(const char *project, const char *label, const user *u, nmz
 int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batches_json(const char *project, const char *cursor, long limit, nmzp_mw *w, api_error *e);
 int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
+int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e);
 
 /* A subscription (PROTOCOL.md §9) writes its frames through send (type,
  * flags, payload: 0 = sent) and pings through ping when it has been quiet;

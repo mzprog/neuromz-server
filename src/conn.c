@@ -27,6 +27,12 @@ typedef struct inflight {
     int uploading, linked, has_thread;
     uint64_t size;
     nmzp_sha256 sha;
+    /* a resumable upload (S43): the whole file's SHA-256 and size, where this stream starts */
+    int resume;
+    char file_sha[65], project[65], name[65], u_name[65], ppath[CFG_PATH];
+    long long total, offset;
+    uint64_t got; /* this stream's bytes so far */
+    FILE *pf;     /* a resumable upload's bytes go to its file as they come (S43) */
     struct inflight *next;
 } inflight;
 
@@ -532,6 +538,49 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     f->rq.conn = c;
     f->uploading = stream;
     f->size = (uint64_t)size;
+    if (stream && !strcmp(op, "datasets.upload")) { /* resume, offset, sha256 (P67) */
+        int res = 0;
+        nmzp_get_bool(v, "resume", &res);
+        if (res) {
+            const char *sha = nmzp_get_str(v, "sha256"), *nm = nmzp_get_str(v, "name"), *proj = nmzp_get_str(v, "project");
+            long long off = 0, held;
+            char pp[CFG_PATH];
+            nmzp_get_int(v, "offset", &off);
+            if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
+            if (!sha || strlen(sha) != 64 || !nm || !nmzp_name_valid(nm) || off < 0 || off > size ||
+                partial_path(proj, c->u.name, nm, sha, size, pp, sizeof pp)) {
+                nmzp_val_free(v);
+                free(f);
+                send_code(c, h->id, NMZP_E_BAD_REQUEST,
+                          "a resumed upload needs \"name\", \"sha256\" (the file's, 64 hex digits) and 0 <= \"offset\" <= "
+                          "\"size\"", NULL, 0);
+                return 0;
+            }
+            held = partial_held(proj, c->u.name, nm, sha, size);
+            if (off > held) {
+                nmzp_val_free(v);
+                free(f);
+                snprintf(msg, sizeof msg, "the server holds %lld bytes of this upload, not %lld: resume from %lld "
+                         "(datasets.upload_offset)", held, off, held);
+                send_code(c, h->id, NMZP_E_CONFLICT, msg, NULL, 0);
+                return 0;
+            }
+            f->resume = 1;
+            snprintf(f->file_sha, sizeof f->file_sha, "%s", sha);
+            snprintf(f->project, sizeof f->project, "%s", proj);
+            snprintf(f->name, sizeof f->name, "%s", nm);
+            snprintf(f->u_name, sizeof f->u_name, "%s", c->u.name);
+            f->total = size;
+            f->offset = off;
+            f->size = (uint64_t)(size - off); /* this stream: the bytes from offset */
+            if (!(f->pf = partial_open(proj, c->u.name, nm, sha, size, off, f, f->ppath, sizeof f->ppath))) {
+                nmzp_val_free(v);
+                free(f);
+                send_code(c, h->id, NMZP_E_INTERNAL, "cannot write the upload's bytes", NULL, 0);
+                return 0;
+            }
+        }
+    }
     nmzp_sha256_init(&f->sha);
     plat_lock(&c->mu);
     f->next = c->reqs;
@@ -548,6 +597,11 @@ static void drop_upload(conn *c, inflight *f, int code, const char *msg) {
     plat_lock(&c->mu);
     if (f->linked) unlink_req(c, f);
     plat_unlock(&c->mu);
+    if (f->pf) { /* a resumable upload's bytes stay for a resume (the caller removes them when they are wrong) */
+        fclose(f->pf);
+        f->pf = NULL;
+        partial_release(f->ppath, f);
+    }
     send_code(c, f->rq.id, code, msg, NULL, 0);
     nmzp_val_free(f->rq.args);
     nmzp_buf_free(&f->rq.data);
@@ -568,14 +622,22 @@ static int on_data(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "DATA for a request that takes no file");
     if (!(h->flags & NMZP_MORE) || pl->len == 0)
         return fatal(c, NMZP_E_PROTOCOL, "a DATA frame without MORE, or empty: a stream ends with END");
-    if ((uint64_t)f->rq.data.len + pl->len > f->size) {
+    if (f->got + pl->len > f->size) {
         drop_upload(c, f, NMZP_E_INTEGRITY, "more bytes than the upload's size announced");
         return 0;
     }
-    if (nmzp_buf_add(&f->rq.data, pl->data, pl->len)) {
+    if (f->pf) { /* to the file, as they come: a link lost now loses nothing that arrived */
+        int w = partial_write(f->ppath, f, f->pf, pl->data, pl->len);
+        if (w) {
+            drop_upload(c, f, w == -1 ? NMZP_E_CONFLICT : NMZP_E_INTERNAL,
+                        w == -1 ? "another connection resumed this upload" : "cannot write the upload's bytes");
+            return 0;
+        }
+    } else if (nmzp_buf_add(&f->rq.data, pl->data, pl->len)) {
         drop_upload(c, f, NMZP_E_INTERNAL, "out of memory");
         return 0;
     }
+    f->got += pl->len;
     nmzp_sha256_update(&f->sha, pl->data, pl->len);
     return 0;
 }
@@ -599,16 +661,37 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         drop_upload(c, f, NMZP_E_BAD_REQUEST, "END needs {\"size\": int, \"sha256\": bin (32)}");
         return 0;
     }
-    if ((uint64_t)size != f->rq.data.len || (uint64_t)size != f->size || !nmzp_ct_equal(hash, digest, 32)) {
+    if ((uint64_t)size != f->got || (uint64_t)size != f->size || !nmzp_ct_equal(hash, digest, 32)) {
         char msg[200];
         snprintf(msg, sizeof msg, "the upload does not match its END (%lu bytes received, %lld in END, %llu announced, or "
                                   "another SHA-256)",
-                 (unsigned long)f->rq.data.len, size, (unsigned long long)f->size);
+                 (unsigned long)f->got, size, (unsigned long long)f->size);
         nmzp_val_free(v);
         drop_upload(c, f, NMZP_E_INTEGRITY, msg);
         return 0;
     }
     nmzp_val_free(v);
+    if (f->resume) { /* the whole file from its bytes on disk, and its SHA-256 (S43) */
+        nmzp_sha256 sh;
+        unsigned char d2[32];
+        char hex[65];
+        int bad;
+        fclose(f->pf);
+        f->pf = NULL;
+        bad = partial_read_all(f->ppath, f->total, &f->rq.data);
+        partial_release(f->ppath, f);
+        nmzp_sha256_init(&sh);
+        nmzp_sha256_update(&sh, f->rq.data.data ? f->rq.data.data : "", f->rq.data.len);
+        nmzp_sha256_final(&sh, d2);
+        nmzp_hex(d2, 32, hex);
+        partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total);
+        if (bad || (long long)f->rq.data.len != f->total || strcmp(hex, f->file_sha)) {
+            drop_upload(c, f, NMZP_E_INTEGRITY, "the resumed file is not the one the upload named (its size or SHA-256 "
+                                                "differs): upload it again from 0");
+            return 0;
+        }
+        f->resume = 0;
+    }
     f->uploading = 0;
     start(c, f);
     return 0;
@@ -617,6 +700,12 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
 static int on_abort(conn *c, const nmzp_frame_head *h) {
     inflight *f = lookup(c, h->id);
     if (!f) return 0;
+    if (f->uploading && f->resume) { /* given up */
+        if (f->pf) fclose(f->pf);
+        f->pf = NULL;
+        partial_release(f->ppath, f);
+        partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total);
+    }
     if (f->uploading) drop_upload(c, f, NMZP_E_CANCELLED, "the upload was aborted");
     else f->rq.abort = 1; /* a stream or a subscription stops; a computation answers cancelled when it ends */
     return 0;
@@ -666,6 +755,14 @@ static void serve(void *arg) {
             f->rq.abort = 1;
             f->linked = 0;
             c->n_inflight--;
+            if (f->pf) { /* the link went during a resumable upload: its bytes stay on disk (S43) */
+                fclose(f->pf);
+                f->pf = NULL;
+                partial_release(f->ppath, f);
+                log_line(LOG_INFO, "upload", "session=%s dataset=%s held=%lld size=%lld message=%s", c->session, f->name,
+                         f->offset + (long long)f->got, f->total,
+                         log_quote("the connection went during the upload: its bytes are kept for a resume"));
+            }
             if (!f->has_thread) { /* an upload that never ran */
                 nmzp_val_free(f->rq.args);
                 nmzp_buf_free(&f->rq.data);
@@ -726,6 +823,7 @@ int conn_run(char *err, size_t errn) {
         }
         if (nmzp_clock() - last_sweep > 60) {
             store_sweep(nmzp_now());
+            partial_sweep(nmzp_now());
             jobs_sweep(nmzp_now());
             last_sweep = nmzp_clock();
         }

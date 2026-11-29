@@ -203,6 +203,34 @@ int plat_is_dir(const char *path) {
 #endif
 }
 
+/* cut an open file to n bytes (flushed first); 0 = ok */
+int plat_ftruncate(FILE *f, long long n) {
+    if (fflush(f) != 0) return -1;
+#if defined(_WIN32)
+    return _chsize_s(_fileno(f), n) == 0 ? 0 : -1;
+#else
+    return ftruncate(fileno(f), (off_t)n) == 0 ? 0 : -1;
+#endif
+}
+
+/* the last modification, seconds since 1970 (-1 if absent) */
+long long plat_file_mtime(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    BOOL ok = wp ? GetFileAttributesExW(wp, GetFileExInfoStandard, &a) : FALSE;
+    ULARGE_INTEGER t;
+    free(wp);
+    if (!ok) return -1;
+    t.LowPart = a.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = a.ftLastWriteTime.dwHighDateTime;
+    return (long long)(t.QuadPart / 10000000ULL) - 11644473600LL; /* 100 ns since 1601 */
+#else
+    struct stat st;
+    return stat(path, &st) == 0 ? (long long)st.st_mtime : -1;
+#endif
+}
+
 int plat_exists(const char *path) {
 #if defined(_WIN32)
     wchar_t *wp = wide(path);

@@ -1240,3 +1240,129 @@ int store_model_version(const char *project, const char *name, long *version) {
     plat_unlock(&g_mu);
     return m ? 0 : -1;
 }
+
+/* ---------------------------------------------- resumable uploads (S43) */
+
+#define PARTIAL_HOURS 24 /* an interrupted upload's bytes wait this long for the client to come back */
+
+static int partial_dir(char *out, size_t n) { return plat_join(out, n, g_srv.cfg.datasets_dir, ".partial"); }
+
+int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, char *out,
+                 size_t n) {
+    char dir[CFG_PATH], file[400];
+    size_t k;
+    if (!nmzp_name_valid(project) || !nmzp_name_valid(name) || !sha || strlen(sha) != 64 || size < 0) return -1;
+    for (k = 0; k < 64; k++)
+        if (!((sha[k] >= '0' && sha[k] <= '9') || (sha[k] >= 'a' && sha[k] <= 'f'))) return -1;
+    if (!who || !nmzp_name_valid(who)) who = "-";
+    if (partial_dir(dir, sizeof dir)) return -1;
+    /* '+' is in no name: project+user+name+sha+size */
+    snprintf(file, sizeof file, "%s+%s+%s+%s+%lld.part", project, who, name, sha, size);
+    return plat_join(out, n, dir, file);
+}
+
+long long partial_held(const char *project, const char *who, const char *name, const char *sha, long long size) {
+    char p[CFG_PATH];
+    long long n;
+    if (partial_path(project, who, name, sha, size, p, sizeof p)) return 0;
+    n = plat_file_size(p);
+    return n > 0 && n <= size ? n : 0;
+}
+
+void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size) {
+    char p[CFG_PATH];
+    if (!partial_path(project, who, name, sha, size, p, sizeof p)) plat_remove(p);
+}
+
+/* who writes an interrupted upload's file now: a resumed upload takes it
+ * over from a connection that is not yet known to be gone */
+typedef struct pclaim {
+    char path[CFG_PATH];
+    const void *owner;
+    struct pclaim *next;
+} pclaim;
+static pclaim *g_claims;
+static plat_mutex g_pmu = PLAT_MUTEX_INIT;
+
+FILE *partial_open(const char *project, const char *who, const char *name, const char *sha, long long size,
+                   long long offset, const void *owner, char *path, size_t pn) {
+    char dir[CFG_PATH];
+    FILE *f;
+    pclaim *c;
+    if (partial_path(project, who, name, sha, size, path, pn) || partial_dir(dir, sizeof dir) || plat_mkdirs(dir))
+        return NULL;
+    plat_lock(&g_pmu);
+    for (c = g_claims; c && strcmp(c->path, path); c = c->next) {
+    }
+    if (!c && (c = calloc(1, sizeof *c)) != NULL) {
+        snprintf(c->path, sizeof c->path, "%s", path);
+        c->next = g_claims;
+        g_claims = c;
+    }
+    if (c) c->owner = owner; /* the new upload writes it from now on */
+    f = offset > 0 ? plat_fopen(path, "r+b") : plat_fopen(path, "wb");
+    if (f && offset > 0 && (plat_file_size(path) < offset || plat_ftruncate(f, offset) || fseek(f, 0, SEEK_END))) {
+        fclose(f);
+        f = NULL;
+    }
+    plat_unlock(&g_pmu);
+    return f;
+}
+
+int partial_write(const char *path, const void *owner, FILE *f, const void *p, size_t n) {
+    pclaim *c;
+    int r = -1;
+    plat_lock(&g_pmu);
+    for (c = g_claims; c && strcmp(c->path, path); c = c->next) {
+    }
+    if (c && c->owner == owner) /* else another connection resumed it */
+        r = fwrite(p, 1, n, f) == n && fflush(f) == 0 ? 0 : -2;
+    plat_unlock(&g_pmu);
+    return r;
+}
+
+void partial_release(const char *path, const void *owner) {
+    pclaim **pp;
+    plat_lock(&g_pmu);
+    for (pp = &g_claims; *pp; pp = &(*pp)->next)
+        if (!strcmp((*pp)->path, path)) {
+            pclaim *c = *pp;
+            if (c->owner == owner) {
+                *pp = c->next;
+                free(c);
+            }
+            break;
+        }
+    plat_unlock(&g_pmu);
+}
+
+int partial_read_all(const char *path, long long size, nmzp_buf *out) {
+    char buf[1 << 16];
+    FILE *f;
+    size_t got;
+    if (!(f = plat_fopen(path, "rb"))) return -1;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+        if ((long long)(out->len + got) > size || nmzp_buf_add(out, buf, got)) {
+            fclose(f);
+            return -1;
+        }
+    fclose(f);
+    return 0;
+}
+
+static void partial_old(const char *file, void *ud) {
+    char dir[CFG_PATH], p[CFG_PATH];
+    long long now = *(long long *)ud, t;
+    if (partial_dir(dir, sizeof dir) || plat_join(p, sizeof p, dir, file)) return;
+    t = plat_file_mtime(p);
+    if (t >= 0 && now > t + PARTIAL_HOURS * 3600LL) {
+        plat_remove(p);
+        log_line(LOG_INFO, "store", "file=%s message=%s", log_quote(file),
+                 log_quote("an interrupted upload's bytes, not resumed within 24 hours: deleted"));
+    }
+}
+
+void partial_sweep(long long now) {
+    char dir[CFG_PATH];
+    if (!partial_dir(dir, sizeof dir) && plat_is_dir(dir)) plat_list_dir(dir, ".part", partial_old, &now);
+}

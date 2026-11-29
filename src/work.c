@@ -175,7 +175,21 @@ static int selection(const nmzp_val *req, nmz_select *sel, nmz_window_opts *w, i
             if (!strcmp(sc, "none")) w->scale_targets = 0;
             else if (!strcmp(sc, "same")) w->scale_targets = 1;
             else if (!strcmp(sc, "diff")) w->scale_targets = 2;
-            else return api_fail(e, NMZP_E_BAD_REQUEST, "window.scale_targets is none, same or diff"), -1;
+            else if (strchr(sc, ',')) w->target_modes = sc; /* a mode per target (P69), checked by the library */
+            else return api_fail(e, NMZP_E_BAD_REQUEST, "window.scale_targets is none, same or diff, or one per target"), -1;
+        }
+        { /* P69: an output range for minmax, scale-only inputs, the rows that end a window */
+            const nmzp_val *rg = nmzp_get(win, "scale_range");
+            if (!nmzp_is_nil(rg)) {
+                double lo, hi;
+                if (rg->type != NMZP_ARRAY || rg->n != 2 || !nmzp_num(rg->items[0], &lo) || !nmzp_num(rg->items[1], &hi))
+                    return api_fail(e, NMZP_E_BAD_REQUEST, "window.scale_range is [LO, HI] (numbers)"), -1;
+                w->has_range = 1;
+                w->range_lo = lo;
+                w->range_hi = hi;
+            }
+            w->scale_only = nmzp_get_str(win, "scale_only");
+            w->rows = nmzp_get_str(win, "rows");
         }
         *windowed = 1;
         any = 1;
