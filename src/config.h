@@ -20,9 +20,10 @@ typedef struct server_config {
     int password_iterations, max_failures, lockout_s, ip_max_failures;
     /* [compute] */
     char backend[8];
-    int cuda_device, cpu_threads, max_vram_mb;
+    int cuda_device, cpu_threads, max_vram_mb, gpu_idle_release_minutes;
     /* [storage] */
-    char models_dir[CFG_PATH], datasets_dir[CFG_PATH], dataset_roots[2048];
+    char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
+    int dataset_cache_mb;
     char default_save[8];
     int allow_server, allow_client, max_model_mb, quota_per_user_mb, client_model_hours;
     char dataset_retention[64], model_retention[64], client_model_retention[64];
@@ -30,7 +31,7 @@ typedef struct server_config {
     int max_concurrent, queue_size, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     char jobs_dir[CFG_PATH];
     /* [limits] */
-    int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs;
+    int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
     /* [trace] */
     int trace_enabled, trace_max_events;
     /* [logging] */

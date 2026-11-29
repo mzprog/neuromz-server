@@ -132,9 +132,66 @@ int work_load(const char *path, nmz_net **out, api_error *e) {
 /* ------------------------------------------------------------- data */
 
 int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out, api_error *e) {
+    return work_data_ex(net, dataset, limit, header, seq_len, NULL, 0, out, e);
+}
+
+/* the choice of columns and windows in a request (PROTOCOL §12.3): 1 = some, 0 = none, -1 = a bad value */
+static int selection(const nmzp_val *req, nmz_select *sel, nmz_window_opts *w, int *windowed, api_error *e) {
+    const nmzp_val *v, *win;
+    static const char *const strs[] = {"inputs", "targets", NULL};
+    int k, any = 0;
+    *windowed = 0;
+    if (!req) return 0;
+    for (k = 0; strs[k]; k++) {
+        v = nmzp_get(req, strs[k]);
+        if (nmzp_is_nil(v)) continue;
+        if (v->type != NMZP_STR) return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" is a column list (str)", strs[k]), -1;
+        if (!k) sel->inputs = nmzp_get_str(req, strs[k]);
+        else sel->targets = nmzp_get_str(req, strs[k]);
+        any = 1;
+    }
+    win = nmzp_get(req, "window");
+    if (!nmzp_is_nil(win)) {
+        long long n;
+        const char *sc;
+        if (win->type != NMZP_MAP) return api_fail(e, NMZP_E_BAD_REQUEST, "\"window\" is a map (size, stride, ...)"), -1;
+        if (!nmzp_get_int(win, "size", &n) || n < 1 || n > 1000000)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "window.size is the rows per window, 1..1000000"), -1;
+        w->window = (int)n;
+        if (nmzp_get_int(win, "stride", &n)) {
+            if (n < 1 || n > 1000000) return api_fail(e, NMZP_E_BAD_REQUEST, "window.stride is 1..1000000"), -1;
+            w->stride = (int)n;
+        }
+        if (nmzp_get_int(win, "horizon", &n)) {
+            if (n < 0 || n > 1000000) return api_fail(e, NMZP_E_BAD_REQUEST, "window.horizon is 0..1000000"), -1;
+            w->horizon = (int)n;
+        }
+        if ((sc = nmzp_get_str(win, "scale")) && nmz_wscale_parse(sc, &w->scale) != NMZ_OK)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "window.scale: %s", nmz_last_error()), -1;
+        w->scale_columns = nmzp_get_str(win, "scale_columns");
+        w->scale_ref = nmzp_get_str(win, "scale_ref");
+        w->series = nmzp_get_str(win, "series");
+        if ((sc = nmzp_get_str(win, "scale_targets"))) {
+            if (!strcmp(sc, "none")) w->scale_targets = 0;
+            else if (!strcmp(sc, "same")) w->scale_targets = 1;
+            else if (!strcmp(sc, "diff")) w->scale_targets = 2;
+            else return api_fail(e, NMZP_E_BAD_REQUEST, "window.scale_targets is none, same or diff"), -1;
+        }
+        *windowed = 1;
+        any = 1;
+    }
+    return any;
+}
+
+int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *req,
+                 int inputs_only, nmz_dataset **out, api_error *e) {
     char path[CFG_PATH], labels[CFG_PATH], format[16];
     nmz_status s;
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts win = nmz_window_defaults();
+    int windowed = 0, chosen;
     *out = NULL;
+    if ((chosen = selection(req, &sel, &win, &windowed, e)) < 0) return -1;
     if (!dataset || !*dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "a dataset is needed");
     if (store_dataset_files(t_project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
     if (nmz_net_is_sequence(net)) {
@@ -155,20 +212,32 @@ int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_
     if (!strcmp(format, "text"))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' is text, but this model is not a text model", dataset);
     if (!strcmp(format, "idx-images")) {
+        if (chosen) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "inputs, targets and window are for csv and nmzd datasets");
         s = nmz_dataset_load_idx(out, path, labels, limit);
-    } else {
-        nmz_csv_opts co = nmz_csv_defaults();
-        co.n_inputs = nmz_net_input_size(net);
-        co.header = header;
-        s = nmz_dataset_load_csv(out, path, &co);
-        if (s == NMZ_OK && limit > 0 && limit < (*out)->n_samples) nmz_dataset_truncate(*out, limit);
+        if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
+    } else { /* csv, nmzd: the parsed table, kept (S36); the dataset is this job's */
+        const nmz_table *t = NULL;
+        dcache_ref ref;
+        char sha[65] = "";
+        store_dataset_sha(t_project, dataset, sha);
+        if (dcache_get(sha, path, dataset, !strcmp(format, "nmzd"), &t, &ref, e)) return -1;
+        sel.header = header;
+        sel.name = dataset; /* messages name the dataset, not the server's file */
+        sel.inputs_only = inputs_only;
+        if (!chosen) sel.n_inputs = nmz_net_input_size(net);
+        win.max_bytes = (size_t)g_srv.cfg.max_dataset_memory_mb << 20;
+        s = windowed ? nmz_table_windows(t, &sel, &win, out) : nmz_table_dataset(t, &sel, out);
+        dcache_release(&ref);
+        if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
+        if (limit > 0 && limit < (*out)->n_samples) nmz_dataset_truncate(*out, limit);
     }
-    if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
-    if ((*out)->n_inputs != nmz_net_input_size(net) || (*out)->n_outputs != nmz_net_output_size(net)) {
+    if ((*out)->n_inputs != nmz_net_input_size(net) ||
+        (!(inputs_only && (*out)->n_outputs == 0) && (*out)->n_outputs != nmz_net_target_size(net))) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT,
-                 "%s has %d input(s) and %d target value(s) per sample%s, but the model has %d input(s) and %d output(s)",
+                 "%s has %d input(s) and %d target value(s) per sample%s, but the model has %d input(s) and %d output(s)%s",
                  dataset, (*out)->n_inputs, (*out)->n_outputs, (*out)->n_classes ? " (one-hot classes)" : "",
-                 nmz_net_input_size(net), nmz_net_output_size(net));
+                 nmz_net_input_size(net), nmz_net_output_size(net),
+                 nmz_net_target_size(net) != nmz_net_output_size(net) ? " (its loss reads fewer targets: see the model)" : "");
         nmz_dataset_free(*out);
         *out = NULL;
         return -1;

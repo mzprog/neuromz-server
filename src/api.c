@@ -620,7 +620,13 @@ static int op_upload_dataset(request *rq, nmzp_mw *w, api_error *e) {
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e) ||
         flag_arg(rq, "overwrite", &overwrite, e))
         return -1;
-    if (!format) return api_fail(e, NMZP_E_BAD_REQUEST, "\"format\" is required: csv, text, idx-images or idx-labels");
+    if (!format) return api_fail(e, NMZP_E_BAD_REQUEST, "\"format\" is required: csv, nmzd, text, idx-images or idx-labels");
+    if (!strcmp(format, "nmzd")) { /* binary (PROTOCOL §13.4): checked whole, CRC included, before it is stored */
+        nmz_table *t = NULL;
+        if (nmz_table_load_nmzd_mem(&t, rq->data.data ? rq->data.data : "", rq->data.len) != NMZ_OK)
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "not a .nmzd dataset NeuroMZ can read: %s", nmz_last_error());
+        nmz_table_free(t);
+    }
     nmzp_mw_map(w);
     nmzp_mw_key(w, "dataset");
     if (store_put_dataset(proj, name, &rq->u, format, labels, rq->data.data ? rq->data.data : "", rq->data.len, overwrite,

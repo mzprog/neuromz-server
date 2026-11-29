@@ -798,15 +798,20 @@ static void write_set_meta(const drec *d) {
     nmzp_buf_free(&b);
 }
 
-static void remove_set_files(const drec *d) {
+static void remove_set_files(const drec *d) { /* lock held */
     char dir[CFG_PATH], p[CFG_PATH];
+    const drec *o;
     if (!strcmp(d->source, "upload")) plat_remove(d->file);
     if (!set_dir(d->project, dir, sizeof dir) && !meta_path(dir, d->name, p, sizeof p)) plat_remove(p);
+    for (o = g_sets; o; o = o->next) /* the parsed copy is shared by every dataset of this content */
+        if (o != d && !strcmp(o->sha256, d->sha256)) return;
+    dcache_forget(d->sha256);
 }
 
 static int check_format(const char *format, const char *labels, api_error *e) {
-    if (strcmp(format, "csv") && strcmp(format, "text") && strcmp(format, "idx-images") && strcmp(format, "idx-labels"))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "format must be csv, text, idx-images or idx-labels, got '%s'", format);
+    if (strcmp(format, "csv") && strcmp(format, "nmzd") && strcmp(format, "text") && strcmp(format, "idx-images") &&
+        strcmp(format, "idx-labels"))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "format must be csv, nmzd, text, idx-images or idx-labels, got '%s'", format);
     if (labels && *labels && !nmzp_name_valid(labels))
         return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name (labels)", labels);
     return 0;

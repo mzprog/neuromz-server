@@ -217,6 +217,25 @@ int store_model_version(const char *project, const char *name, long *version); /
 /* retention (S31): ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
 
+/* ------------------------------------------------------------- dcache */
+
+/* datasets parsed once (S36): a shared table by content hash; release it */
+typedef struct dcache_ref {
+    void *entry;
+    nmz_table *owned; /* a table not kept in memory: this caller's */
+} dcache_ref;
+typedef struct dcache_stats_t {
+    int tables;
+    long long bytes;
+    long hits, disk_hits, parses;
+} dcache_stats_t;
+int dcache_get(const char *sha, const char *path, const char *name, int binary, const nmz_table **out, dcache_ref *ref,
+               api_error *e);
+void dcache_release(dcache_ref *ref);
+void dcache_forget(const char *sha);
+void dcache_stats(dcache_stats_t *st);
+void dcache_shutdown(void);
+
 /* --------------------------------------------------------------- work */
 
 /* the project this thread looks datasets up in (a request's, a job's) */
@@ -227,6 +246,10 @@ int work_load(const char *path, nmz_net **out, api_error *e);
 /* load a dataset for a net (CSV inputs from the net, text with its vocabulary) */
 int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out,
               api_error *e);
+/* the same, with the request's choice of columns and windows (inputs,
+ * targets, window: PROTOCOL §12.3) and inputs_only for predictions */
+int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *sel,
+                 int inputs_only, nmz_dataset **out, api_error *e);
 /* the model's description: the members of the model object that come
  * from the net (params, layers, config, ...), written into w */
 void work_describe(nmz_net *net, int full, nmzp_mw *w);

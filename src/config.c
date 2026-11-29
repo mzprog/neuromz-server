@@ -78,8 +78,19 @@ static const key k_keys[] = {
     {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
      "A job that does not fit waits for the others, then fails cleanly if it still does not."},
+    {"compute", "gpu_idle_release_minutes", T_INT, "5", 0, 100000, NULL, F(gpu_idle_release_minutes),
+     "After this many minutes without a GPU job or request, the server gives back all the GPU\n"
+     "memory it holds (cached memory, per-thread CUDA and cuBLAS state), as Ollama's keep_alive\n"
+     "does; a request's keep_alive keeps it longer. 0 = never (the memory stays until exit)."},
     {"storage", "models_dir", T_STR, "@models", 0, 0, NULL, F(models_dir), "Where the stored models live."},
     {"storage", "datasets_dir", T_STR, "@datasets", 0, 0, NULL, F(datasets_dir), "Where uploaded datasets live."},
+    {"storage", "cache_dir", T_STR, "", 0, 0, NULL, F(cache_dir),
+     "Where parsed datasets are kept, as .nmzd files named by their SHA-256: a dataset is\n"
+     "parsed once, then read in binary (also after a restart). Derived data, not counted in\n"
+     "quotas. Empty = datasets_dir/.cache."},
+    {"storage", "dataset_cache_mb", T_INT, "1024", 0, 10000000, NULL, F(dataset_cache_mb),
+     "Parsed datasets kept in memory (least recently used first out), in MiB; 0 = none (each\n"
+     "job reads the parsed copy from cache_dir)."},
     {"storage", "dataset_roots", T_STR, "", 0, 0, NULL, F(dataset_roots),
      "Directories whose files may be registered as datasets by path (separated by ;); empty = none."},
     {"storage", "default_save", T_ENUM, "server", 0, 0, "server|client", F(default_save),
@@ -123,6 +134,9 @@ static const key k_keys[] = {
     {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
     {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
+    {"limits", "max_dataset_memory_mb", T_INT, "4096", 1, 10000000, NULL, F(max_dataset_memory_mb),
+     "The largest dataset one job may build in memory (windows cut from a series, every file\n"
+     "of a multi-file run), in MiB."},
     {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
      "The largest number in a model description (units, filters, kernel, embedding and input\n"
      "sizes), checked before the model is built; a built model above max_model_mb is refused too."},

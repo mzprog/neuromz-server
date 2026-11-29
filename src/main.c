@@ -207,6 +207,7 @@ int server_run(int service_mode) {
     log_line(LOG_INFO, "stop", "message=%s", log_quote("stopping: running jobs are interrupted and resume after the restart"));
     jobs_stop();
     store_shutdown();
+    dcache_shutdown();
     accounts_shutdown();
     auth_free();
     log_line(LOG_INFO, "stop", "message=%s", log_quote("stopped"));

@@ -95,7 +95,7 @@ else()
 endif()
 
 set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/log.c src/plat.c src/store.c src/accounts.c src/settings.c
-                 src/work.c)
+                 src/work.c src/dcache.c)
 add_library(nmzs_core STATIC ${NMZS_SOURCES})
 set_target_properties(nmzs_core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_include_directories(nmzs_core PUBLIC src)
