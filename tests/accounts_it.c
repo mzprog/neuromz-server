@@ -689,7 +689,7 @@ static void t_settings(void) {
     req r;
     nmzp_val *v = NULL;
     const char *res;
-    char big[2u << 20];
+    static char big[2u << 20]; /* 2 MiB: off the stack (1 MiB on Windows) */
     size_t i;
     begin(&r, "settings.set");
     nmzp_mw_kstr(&r.w, "key", "quota_mb");
@@ -1002,7 +1002,9 @@ static void t_conformance(void) {
     path_in(out, sizeof out, "conformance.log");
     CHECK(proc_start(&p, argv, out) == 0 && proc_wait(&p, 600000, &code) == 0 && code == 0,
           "the conformance suite passes against a users-mode server (exit %d, see %s)", code, out);
-    CHECK(file_has("conformance.log", "ok 26 - password login\n"), "with the password login checked, not skipped");
+    /* the line ends there (not "# SKIP"): with \n, or \r\n from a Windows program's stdout */
+    CHECK(file_has("conformance.log", "ok 26 - password login\n") || file_has("conformance.log", "ok 26 - password login\r\n"),
+          "with the password login checked, not skipped");
 }
 
 /* --------------------------------------------------------------- fuzz */
