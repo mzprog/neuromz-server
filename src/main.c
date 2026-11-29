@@ -216,6 +216,7 @@ int server_run(int service_mode) {
 }
 
 int main(int argc, char **argv) {
+    argv = plat_utf8_args(argc, argv); /* paths on the command line in UTF-8, as in the config file */
     if (parse_args(argc, argv, &g_opt)) return 2;
     if (g_opt.example) {
         config_example(stdout);

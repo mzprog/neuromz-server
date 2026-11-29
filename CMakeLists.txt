@@ -101,7 +101,7 @@ set_target_properties(nmzs_core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON 
 target_include_directories(nmzs_core PUBLIC src)
 target_link_libraries(nmzs_core PUBLIC neuromz::neuromz nmzp::nmzp PRIVATE nmzs_flags)
 if(WIN32)
-  target_link_libraries(nmzs_core PUBLIC advapi32)
+  target_link_libraries(nmzs_core PUBLIC advapi32 shell32) # shell32: CommandLineToArgvW (plat_utf8_args)
 else()
   set(THREADS_PREFER_PTHREAD_FLAG ON)
   find_package(Threads REQUIRED)

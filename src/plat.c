@@ -439,6 +439,32 @@ void plat_dirname(char *path) {
 
 /* --------------------------------------------------------- the system */
 
+/* the program's arguments in UTF-8, like every path inside the server: on
+ * Windows main() gets the ANSI code page's bytes, where a folder named in
+ * Arabic, say, became "????" and could not be opened. Kept for the life of
+ * the program; argv as it was when the conversion is not possible. */
+char **plat_utf8_args(int argc, char **argv) {
+#if defined(_WIN32)
+    int n = 0, i;
+    wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+    char **out = w && n == argc ? calloc((size_t)n + 1, sizeof *out) : NULL;
+    for (i = 0; out && i < n; i++) {
+        int k = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+        if (k <= 0 || !(out[i] = malloc((size_t)k)) ||
+            WideCharToMultiByte(CP_UTF8, 0, w[i], -1, out[i], k, NULL, NULL) <= 0) {
+            while (i >= 0) free(out[i--]);
+            free(out);
+            out = NULL;
+        }
+    }
+    if (w) LocalFree(w);
+    return out ? out : argv;
+#else
+    (void)argc;
+    return argv;
+#endif
+}
+
 const char *plat_getenv(const char *name) {
 #if defined(_WIN32)
     /* the UTF-8 form of a (wide) environment variable; kept per name */
