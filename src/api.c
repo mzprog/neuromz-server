@@ -188,6 +188,14 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "retention");
     nmzp_mw_str(w, "persistent-jobs");
     nmzp_mw_str(w, "batches");
+    /* PROTOCOL §16, P56-P60: data and jobs for real studies */
+    nmzp_mw_str(w, "datasets-nmzd");   /* datasets.upload format nmzd; parsed tables cached */
+    nmzp_mw_str(w, "data-columns");    /* inputs, targets: columns by name, index or range */
+    nmzp_mw_str(w, "data-windows");    /* window: samples cut from a series on the server */
+    nmzp_mw_str(w, "train-datasets");  /* jobs.train datasets [...], shuffle_files, seed, normalize_from/groups */
+    nmzp_mw_str(w, "predict-jobs");    /* jobs.predict and jobs.output */
+    nmzp_mw_str(w, "importance-jobs"); /* jobs.importance */
+    nmzp_mw_str(w, "gpu-release");     /* keep_alive, server.release, holding in the devices */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
         nmzp_mw_str(w, "projects");
@@ -198,10 +206,26 @@ void api_capability_list(nmzp_mw *w) {
 
 static void backend_mp(nmzp_mw *w, const char *name) {
     nmz_device_info di;
+    int cuda = !strcmp(name, "cuda") && g_srv.cuda_usable, released = 0;
     memset(&di, 0, sizeof di);
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "name", name);
-    if (nmz_backend_query(name, &di) != NMZ_OK) {
+    if (cuda) { /* what the server holds there (S38); after a release, the last look */
+        nmzp_mw_key(w, "holding");
+        nmzp_mw_map(w);
+        released = work_gpu_state(w, &di);
+        nmzp_mw_end_map(w);
+    }
+    if (released) {
+        nmzp_mw_kbool(w, "available", 1);
+        nmzp_mw_kstr(w, "device", di.device);
+        nmzp_mw_kint(w, "memory_total_mb", (long long)(di.mem_total >> 20));
+        nmzp_mw_knil(w, "memory_free_mb"); /* asking would start the device again */
+        nmzp_mw_kint(w, "memory_limit_mb", (long long)(di.mem_limit >> 20));
+        nmzp_mw_kfloat(w, "memory_used_mb", 0.0);
+        nmzp_mw_kfloat(w, "memory_peak_mb", (double)di.mem_peak / 1048576.0);
+        nmzp_mw_kint(w, "jobs_running", 0);
+    } else if (nmz_backend_query(name, &di) != NMZ_OK) {
         nmzp_mw_kbool(w, "available", 0);
         nmzp_mw_kstr(w, "reason", di.note);
     } else {
@@ -556,9 +580,13 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
     const char *name, *device = nmzp_get_str(rq->args, "device");
     char proj[65];
     int r = -1;
-    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e)) return -1;
+    long keep = -1;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        work_keep_alive(rq->args, proj, rq->u.name, &keep, e))
+        return -1;
     if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str");
     if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_device(device, used, sizeof used, e)) return -1;
+    work_device_keep(keep); /* the GPU stays this long after the request (S38) */
     if (!work_load(path, &net, e)) {
         nmzp_mw_map(w);
         if (!fn(net, rq->args, w, e)) {
@@ -698,6 +726,19 @@ static int op_train(request *rq, nmzp_mw *w, api_error *e) {
     return jobs_submit(proj, rq->args, &rq->u, w, e);
 }
 
+/* inference over a whole dataset as a job (S37): reading a model is enough */
+static int op_predict_job(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[65];
+    if (api_project(rq, ROLE_READER, proj, e)) return -1;
+    return jobs_submit_type(proj, "predict", rq->args, &rq->u, w, e);
+}
+
+static int op_importance_job(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[65];
+    if (api_project(rq, ROLE_READER, proj, e)) return -1;
+    return jobs_submit_type(proj, "importance", rq->args, &rq->u, w, e);
+}
+
 static int str_or_nil(const request *rq, const char *k, const char **out, api_error *e) {
     const nmzp_val *v = nmzp_get(rq->args, k);
     *out = nmzp_str(v);
@@ -801,6 +842,27 @@ static int op_job_model(request *rq, api_error *e) {
     return r;
 }
 
+/* server.release (admin): the GPU's memory given back now (S38) */
+static int op_release(request *rq, nmzp_mw *w, api_error *e) {
+    size_t freed = 0, held = 0;
+    if (work_gpu_release(&freed, &held, e)) return -1;
+    audit_line("gpu_released", "by=%s freed_mb=%.1f", log_quote(rq->u.name), freed / 1048576.0);
+    nmzp_mw_map(w);
+    nmzp_mw_kfloat(w, "freed_mb", freed / 1048576.0);
+    nmzp_mw_kfloat(w, "held_mb", held / 1048576.0);
+    nmzp_mw_kbool(w, "context_released", held == 0);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* a predict job's rows: CSV, downloaded like a model (§8.2) */
+static int op_job_output(request *rq, api_error *e) {
+    char path[CFG_PATH];
+    const char *id;
+    if (job_id(rq, &id, e) || jobs_output_file(id, &rq->u, path, sizeof path, e)) return 1;
+    return stream_file(rq, path, id, 0, "job", id, 1, e);
+}
+
 /* ----------------------------------------------------- the operations */
 
 typedef int (*op_fn)(request *rq, nmzp_mw *w, api_error *e);
@@ -815,6 +877,7 @@ static const struct op {
 } k_ops[] = {{"health", PERM_READ, 0, op_health, NULL},
              {"server.info", PERM_READ, 0, op_info, NULL},
              {"server.capabilities", PERM_READ, 0, op_capabilities, NULL},
+             {"server.release", PERM_ADMIN, 0, op_release, NULL},
              {"models.create", PERM_TRAIN, 0, op_create, NULL},
              {"models.list", PERM_READ, 0, op_list_models, NULL},
              {"models.describe", PERM_READ, 0, op_describe, NULL},
@@ -837,6 +900,9 @@ static const struct op {
              {"jobs.subscribe", PERM_READ, 0, NULL, op_subscribe},
              {"jobs.model", PERM_READ, 0, NULL, op_job_model},
              {"jobs.retry", PERM_TRAIN, 0, op_retry, NULL},
+             {"jobs.predict", PERM_READ, 0, op_predict_job, NULL},
+             {"jobs.importance", PERM_READ, 0, op_importance_job, NULL},
+             {"jobs.output", PERM_READ, 0, NULL, op_job_output},
              {"batches.create", PERM_TRAIN, 0, op_batch_create, NULL},
              {"batches.list", PERM_READ, 0, op_batches_list, NULL},
              {"batches.status", PERM_READ, 0, op_batch_status, NULL},

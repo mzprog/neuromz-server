@@ -34,6 +34,7 @@ static const struct {
     {"max_epochs", "epochs one job may run", 1, 0},
     {"max_upload_mb", "the largest upload, MiB", 1, 0},
     {"gpu_minutes_per_day", "GPU time per day, minutes (0 = unlimited)", 0, 0},
+    {"max_keep_alive_minutes", "the longest keep_alive a request may ask, minutes (0 = unlimited)", 0, 0},
     {"dataset_retention", "when datasets are deleted", 2, RET_AFTER_TRAINING | RET_TTL},
     {"model_retention", "when stored models are deleted", 2, RET_DOWNLOADED | RET_TTL},
     {"client_model_retention", "when save=client models are deleted", 2, RET_DOWNLOADED | RET_TTL},
@@ -119,6 +120,7 @@ static void system_value(int k, char *out, size_t n) {
     case SET_MAX_EPOCHS: snprintf(out, n, "%d", c->max_epochs); break;
     case SET_MAX_UPLOAD_MB: snprintf(out, n, "%d", c->max_upload_mb); break;
     case SET_GPU_MINUTES: snprintf(out, n, "%d", c->gpu_minutes_per_day); break;
+    case SET_KEEP_ALIVE: snprintf(out, n, "%d", c->max_keep_alive_minutes); break;
     case SET_DATASET_RETENTION: snprintf(out, n, "%s", c->dataset_retention); break;
     case SET_MODEL_RETENTION: snprintf(out, n, "%s", c->model_retention); break;
     case SET_CLIENT_RETENTION:

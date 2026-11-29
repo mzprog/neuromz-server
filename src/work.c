@@ -313,6 +313,52 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
 
 /* ---------------------------------------------------------- devices */
 
+/* ------------------------------------------- GPU idle release (DESIGN S38) */
+
+/* Like Ollama's keep_alive: after gpu_idle_release_minutes without a GPU
+ * job or request, the server gives the GPU back (nmz_backend_release_idle:
+ * every thread's CUDA and cuBLAS state, then the context). A request's
+ * keep_alive keeps it for that long after the request ends. Querying the
+ * device would start the context again, so after a release `show device`
+ * gets the last snapshot. */
+static plat_mutex g_gmu = PLAT_MUTEX_INIT;
+static int g_gpu_active, g_gpu_released, g_gpu_started, g_have_snap;
+static double g_gpu_last, g_keep_until, g_released_at;
+static long long g_freed_total;
+static nmz_device_info g_snap;
+static NMZS_TLS int t_on_gpu;
+static NMZS_TLS long t_keep_s;
+
+/* keep_alive of a request: seconds (int), or "30s", "10m", "2h"; -1 = as long
+ * as max_keep_alive_minutes allows. 0 = ok (*out seconds, -1 none given) */
+int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e) {
+    const nmzp_val *v = nmzp_get(req, "keep_alive");
+    long long sec = -2, cap;
+    *out = -1;
+    if (nmzp_is_nil(v)) return 0;
+    if (nmzp_int(v, &sec)) {
+        if (sec < -1) return api_fail(e, NMZP_E_BAD_REQUEST, "keep_alive is seconds >= 0, -1 (the most allowed), or \"10m\"");
+    } else if (v->type == NMZP_STR) {
+        char *end;
+        double d = strtod(v->s, &end);
+        long mul = !strcmp(end, "s") || !*end ? 1 : !strcmp(end, "m") ? 60 : !strcmp(end, "h") ? 3600 : 0;
+        if (end == v->s || !mul || !(d >= 0) || d > 1e8)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "keep_alive '%s' is not a duration (30s, 10m, 2h)", v->s);
+        sec = (long long)(d * mul);
+    } else {
+        return api_fail(e, NMZP_E_BAD_REQUEST, "keep_alive is seconds (int) or a duration (str)");
+    }
+    cap = settings_int(project, who, SET_KEEP_ALIVE) * 60LL; /* 0 = unlimited */
+    if (sec == -1) sec = cap > 0 ? cap : 100000LL * 60;
+    if (cap > 0 && sec > cap)
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "keep_alive %llds is more than max_keep_alive_minutes allows (%lld)",
+                        sec, cap / 60);
+    *out = (long)sec;
+    return 0;
+}
+
+void work_device_keep(long seconds) { t_keep_s = seconds; }
+
 int work_device(const char *requested, char *used, size_t n, api_error *e) {
     const char *dev = requested && *requested ? requested : g_srv.cfg.backend;
     nmz_status s;
@@ -324,10 +370,109 @@ int work_device(const char *requested, char *used, size_t n, api_error *e) {
     if ((s = nmz_backend_select_thread(dev)) != NMZ_OK)
         return api_fail(e, NMZP_E_UNAVAILABLE, "device %s: %s", dev, nmz_last_error());
     snprintf(used, n, "%s", dev);
+    if (!strcmp(dev, "cuda") && !t_on_gpu) {
+        plat_lock(&g_gmu);
+        g_gpu_active++;
+        g_gpu_released = 0;
+        g_gpu_started = 1;
+        plat_unlock(&g_gmu);
+        t_on_gpu = 1;
+    }
     return 0;
 }
 
-void work_device_done(void) { nmz_backend_select_thread(NULL); }
+void work_device_done(void) {
+    nmz_backend_select_thread(NULL);
+    if (t_on_gpu) {
+        double now = nmzp_clock();
+        plat_lock(&g_gmu);
+        g_gpu_active--;
+        g_gpu_last = now;
+        if (t_keep_s > 0 && now + (double)t_keep_s > g_keep_until) g_keep_until = now + (double)t_keep_s;
+        plat_unlock(&g_gmu);
+        t_on_gpu = 0;
+    }
+    t_keep_s = 0;
+}
+
+/* release now (lock held by the caller: no new GPU work starts meanwhile) */
+static int release_locked(const char *why, size_t *freed, size_t *held) {
+    nmz_device_info di;
+    nmz_status s;
+    memset(&di, 0, sizeof di);
+    if (nmz_backend_query("cuda", &di) == NMZ_OK) { /* the last look, before the context goes */
+        g_snap = di;
+        g_have_snap = 1;
+    }
+    s = nmz_backend_release_idle("cuda", freed, held);
+    if (s != NMZ_OK) {
+        log_line(LOG_WARN, "gpu", "message=%s", log_quote(nmz_last_error()));
+        return -1;
+    }
+    g_gpu_released = 1;
+    g_released_at = nmzp_clock();
+    g_freed_total += (long long)*freed;
+    log_line(LOG_INFO, "gpu", "event=released reason=%s freed_mb=%.1f held_mb=%.1f", why, *freed / 1048576.0,
+             *held / 1048576.0);
+    return 0;
+}
+
+/* the periodic check (the listener's loop): idle long enough, nothing kept alive */
+void work_gpu_idle_check(void) {
+    double now = nmzp_clock(), idle_s = (double)g_srv.cfg.gpu_idle_release_minutes * 60.0;
+    size_t freed = 0, held = 0;
+    if (!g_srv.cuda_usable || g_srv.cfg.gpu_idle_release_minutes <= 0) return;
+    plat_lock(&g_gmu);
+    if (g_gpu_started && !g_gpu_released && g_gpu_active == 0 && jobs_running_on_gpu() == 0 && now - g_gpu_last >= idle_s &&
+        now >= g_keep_until)
+        release_locked("idle", &freed, &held);
+    plat_unlock(&g_gmu);
+}
+
+/* server.release (an admin): now, unless something computes on the GPU */
+int work_gpu_release(size_t *freed, size_t *held, api_error *e) {
+    int r;
+    *freed = *held = 0;
+    if (!g_srv.cuda_usable) return api_fail(e, NMZP_E_UNAVAILABLE, "this server has no usable GPU: nothing to release");
+    plat_lock(&g_gmu);
+    if (g_gpu_active > 0 || jobs_running_on_gpu() > 0) {
+        plat_unlock(&g_gmu);
+        return api_fail(e, NMZP_E_CONFLICT, "the GPU is in use (%d request(s) or job(s)): release it when they end",
+                        g_gpu_active > jobs_running_on_gpu() ? g_gpu_active : jobs_running_on_gpu());
+    }
+    g_keep_until = 0; /* an explicit release ends any keep_alive */
+    r = release_locked("server.release", freed, held);
+    plat_unlock(&g_gmu);
+    return r ? api_fail(e, NMZP_E_INTERNAL, "the GPU could not be released: %s", nmz_last_error()) : 0;
+}
+
+/* what the server holds on the GPU, for server.info / server.capabilities:
+ * 1 = released (*snap holds the last look), 0 = live (query it) */
+int work_gpu_state(nmzp_mw *w, nmz_device_info *snap) {
+    double now = nmzp_clock();
+    int released;
+    plat_lock(&g_gmu);
+    released = g_gpu_released;
+    if (snap && g_have_snap) *snap = g_snap;
+    nmzp_mw_kbool(w, "released", g_gpu_released);
+    nmzp_mw_kint(w, "idle_release_minutes", g_srv.cfg.gpu_idle_release_minutes);
+    nmzp_mw_kint(w, "in_use", g_gpu_active > jobs_running_on_gpu() ? g_gpu_active : jobs_running_on_gpu());
+    if (g_gpu_started && !g_gpu_released && g_gpu_active == 0) {
+        double idle = now - g_gpu_last, left = (double)g_srv.cfg.gpu_idle_release_minutes * 60.0 - idle;
+        if (g_keep_until - now > left) left = g_keep_until - now;
+        nmzp_mw_kfloat(w, "idle_s", idle);
+        if (g_srv.cfg.gpu_idle_release_minutes > 0) nmzp_mw_kfloat(w, "release_in_s", left > 0 ? left : 0);
+        else nmzp_mw_knil(w, "release_in_s");
+    } else {
+        nmzp_mw_knil(w, "idle_s");
+        nmzp_mw_knil(w, "release_in_s");
+    }
+    if (g_keep_until > now) nmzp_mw_kfloat(w, "keep_alive_s", g_keep_until - now);
+    else nmzp_mw_knil(w, "keep_alive_s");
+    nmzp_mw_kfloat(w, "released_mb_total", (double)g_freed_total / 1048576.0);
+    plat_unlock(&g_gmu);
+    return released;
+}
 
 /* -------------------------------------------------------- inference */
 

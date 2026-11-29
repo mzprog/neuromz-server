@@ -711,7 +711,7 @@ static conn *new_conn(nmzp_socket s, const char *peer) {
 
 int conn_run(char *err, size_t errn) {
     nmzp_socket ls = nmzp_listen(g_srv.cfg.bind, g_srv.cfg.port, 128, &g_port, err, errn);
-    double last_sweep = nmzp_clock();
+    double last_sweep = nmzp_clock(), last_gpu_check = nmzp_clock();
     int i;
     if (ls == NMZP_NO_SOCKET) return -1;
     log_line(LOG_INFO, "listen", "address=%s port=%d protocol=%s", g_srv.cfg.bind, g_port, NMZP_PROTOCOL);
@@ -720,6 +720,10 @@ int conn_run(char *err, size_t errn) {
         int timed_out = 0, busy;
         nmzp_socket s = nmzp_accept(ls, 500, &timed_out, peer, sizeof peer);
         conn *c;
+        if (nmzp_clock() - last_gpu_check > 10) { /* the GPU's idle release (S38) */
+            work_gpu_idle_check();
+            last_gpu_check = nmzp_clock();
+        }
         if (nmzp_clock() - last_sweep > 60) {
             store_sweep(nmzp_now());
             jobs_sweep(nmzp_now());

@@ -95,6 +95,7 @@ enum {
     SET_MAX_EPOCHS,
     SET_MAX_UPLOAD_MB,
     SET_GPU_MINUTES,
+    SET_KEEP_ALIVE,
     SET_DATASET_RETENTION,
     SET_MODEL_RETENTION,
     SET_CLIENT_RETENTION,
@@ -256,6 +257,13 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w);
 /* select the device for this thread: "auto", "cpu", "cuda" -> the one used */
 int work_device(const char *requested, char *used, size_t n, api_error *e);
 void work_device_done(void);
+/* GPU idle release (S38): keep_alive of a request (seconds, -1 none given),
+ * this thread's keep_alive, the periodic check, an admin release, the state */
+int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e);
+void work_device_keep(long seconds);
+void work_gpu_idle_check(void);
+int work_gpu_release(size_t *freed, size_t *held, api_error *e);
+int work_gpu_state(nmzp_mw *w, nmz_device_info *snap);
 /* the inference operations: their members (without the device) into w, an open map */
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
@@ -274,6 +282,11 @@ int jobs_start(char *err, size_t errn); /* loads the queue from [jobs] dir; afte
 void jobs_stop(void);                   /* running jobs are interrupted (resumed after the restart) */
 /* validate and queue in project; the job object into w */
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
+/* train, predict or importance (S37): the same queue, devices and limits */
+int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
+                     api_error *e);
+/* a predict job's rows, for jobs.output */
+int jobs_output_file(const char *id, const user *u, char *path, size_t n, api_error *e);
 int jobs_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 /* a page, newest first: project NULL = every project u sees; filters may be NULL */
 int jobs_list_json(const char *project, const char *state, const char *batch, const char *owner, const char *cursor,

@@ -52,6 +52,12 @@ typedef struct job {
     unsigned char *body; /* the request (an encoded map), decoded again by the worker */
     size_t body_n;
     char config[600];
+    char type[12];            /* train, predict, importance (DESIGN S37) */
+    char (*sets)[65];         /* the training datasets, in order (one, or a multi-file run) */
+    int n_sets;
+    char norm_from[65];       /* normalize_from: a dataset the job reads too */
+    unsigned char *result_mp; /* predict, importance: the result, an encoded map */
+    size_t result_n;
     /* progress */
     int epoch, epochs, batch, batches;
     long batches_done;
@@ -139,6 +145,73 @@ static unsigned char *unhex(const char *h, size_t *n) {
     return out;
 }
 
+/* the datasets a request names: "datasets" (an array of names) or "dataset"; 0 = ok */
+static int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
+    const nmzp_val *a = nmzp_get(req, "datasets");
+    const char *one = nmzp_get_str(req, "dataset");
+    size_t k;
+    *out = NULL;
+    *n = 0;
+    if (!nmzp_is_nil(a)) {
+        if (one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" or \"datasets\", not both");
+        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > 10000)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"datasets\" is an array of 1 to 10000 dataset names");
+        if (!(*out = calloc(a->n, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        for (k = 0; k < a->n; k++) {
+            const char *nm = nmzp_str(nmzp_at(a, k));
+            if (!nm || !nmzp_name_valid(nm)) {
+                free(*out);
+                *out = NULL;
+                return api_fail(e, NMZP_E_INVALID_NAME, "datasets[%lu] is not a valid dataset name", (unsigned long)k);
+            }
+            snprintf((*out)[k], sizeof (*out)[k], "%s", nm);
+        }
+        *n = (int)a->n;
+        return 0;
+    }
+    if (!one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" (or \"datasets\") is required");
+    if (!nmzp_name_valid(one)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", one);
+    if (!(*out = calloc(1, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    snprintf((*out)[0], sizeof (*out)[0], "%s", one);
+    *n = 1;
+    return 0;
+}
+
+/* the content of the training datasets in order: one dataset's SHA-256, or a
+ * SHA-256 of theirs; 0 = every one exists */
+static int sets_sha(const char *project, char (*sets)[65], int n, char out[65]) {
+    char *buf;
+    int k;
+    out[0] = '\0';
+    if (n == 1) return store_dataset_sha(project, sets[0], out);
+    if (!(buf = malloc((size_t)n * 64 + 1))) return -1;
+    for (k = 0; k < n; k++) {
+        char one[65];
+        if (store_dataset_sha(project, sets[k], one)) {
+            free(buf);
+            return -1;
+        }
+        memcpy(buf + (size_t)k * 64, one, 64);
+    }
+    nmzp_sha256_hex(buf, (size_t)n * 64, out);
+    free(buf);
+    return 0;
+}
+
+/* the datasets and normalize_from of a job from its request (submit, load) */
+static void fill_from_body(job *j) {
+    nmzp_val *req = nmzp_decode(j->body, j->body_n, NULL, 0);
+    api_error e;
+    const char *nf;
+    free(j->sets);
+    j->sets = NULL;
+    j->n_sets = 0;
+    if (req && request_sets(req, &j->sets, &j->n_sets, &e) != 0) j->n_sets = 0;
+    nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
+    snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && nmzp_name_valid(nf) ? nf : "");
+    nmzp_val_free(req);
+}
+
 static void num_j(nmzp_jw *w, const char *k, double v) {
     if (isfinite(v)) nmzp_jw_knum(w, k, v);
 }
@@ -152,6 +225,7 @@ static void write_job(const job *j) { /* lock held */
     nmzp_jw_init(&w, &b);
     nmzp_jw_obj(&w);
     nmzp_jw_kstr(&w, "id", j->id);
+    nmzp_jw_kstr(&w, "type", j->type);
     nmzp_jw_kint(&w, "seq", j->seq);
     nmzp_jw_kstr(&w, "project", j->project);
     nmzp_jw_kstr(&w, "batch", j->batch_id);
@@ -202,6 +276,7 @@ static void write_job(const job *j) { /* lock held */
     nmzp_jw_kstr(&w, "message", j->err_msg);
     nmzp_jw_knum(&w, "gpu_memory_peak_mb", j->gpu_peak_mb);
     if (j->body) hexs(&w, "request_mp", j->body, j->body_n);
+    if (j->result_mp) hexs(&w, "result_mp", j->result_mp, j->result_n);
     nmzp_jw_end_obj(&w);
     if (!b.oom && plat_write_file(path, b.data, b.len))
         log_line(LOG_ERROR, "job", "id=%s message=%s", j->id, log_quote("cannot write the job's file"));
@@ -224,6 +299,7 @@ static void remove_job_files(const char *id) {
     char p[CFG_PATH];
     if (!job_file(id, ".json", p, sizeof p)) plat_remove(p);
     if (!job_file(id, ".events", p, sizeof p)) plat_remove(p);
+    if (!job_file(id, ".out.csv", p, sizeof p)) plat_remove(p); /* a predict job's rows */
 }
 
 static void write_batch(const batch *b) { /* lock held */
@@ -322,13 +398,20 @@ static long steps_total(const job *j) { return j->batches > 0 && j->epochs > 0 ?
 static void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "id", j->id);
-    nmzp_mw_kstr(w, "type", "train");
+    nmzp_mw_kstr(w, "type", j->type[0] ? j->type : "train");
     nmzp_mw_kstr(w, "state", k_state[j->state]);
     nmzp_mw_kstr(w, "project", j->project);
     nmzp_mw_kstr(w, "batch", j->batch_id[0] ? j->batch_id : NULL);
     nmzp_mw_kstr(w, "owner", j->owner);
     nmzp_mw_kstr(w, "model", j->model);
     nmzp_mw_kstr(w, "dataset", j->dataset);
+    if (j->n_sets > 1) { /* a multi-file run: every dataset, in order */
+        int k;
+        nmzp_mw_key(w, "datasets");
+        nmzp_mw_arr(w);
+        for (k = 0; k < j->n_sets; k++) nmzp_mw_str(w, j->sets[k]);
+        nmzp_mw_end_arr(w);
+    }
     nmzp_mw_kstr(w, "validation", j->validation[0] ? j->validation : NULL);
     nmzp_mw_kstr(w, "device_requested", j->device_req);
     nmzp_mw_kstr(w, "device", j->device[0] ? j->device : NULL);
@@ -360,7 +443,9 @@ static void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_nil(w);
     }
     nmzp_mw_key(w, "result");
-    if (j->has_result) {
+    if (j->has_result && j->result_mp) { /* predict, importance */
+        nmzp_mw_raw(w, j->result_mp, j->result_n);
+    } else if (j->has_result) {
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "epochs", j->res.epochs);
         num_or_null(w, "loss", j->res.loss, 1);
@@ -449,6 +534,8 @@ static void free_events(job *j) {
 static void free_job(job *j) {
     free_events(j);
     free(j->body);
+    free(j->sets);
+    free(j->result_mp);
     free(j);
 }
 
@@ -457,9 +544,14 @@ static void release(job *j) { /* lock held */
     if (j->claimed) store_model_unclaim(j->project, j->model, j->id);
     j->claimed = 0;
     if (j->uses_sets) {
-        int trained = j->state == J_SUCCEEDED || (j->state == J_CANCELLED && j->batches_done > 0);
-        store_dataset_use(j->project, j->dataset, -1, trained);
+        int trained = j->state == J_SUCCEEDED || (j->state == J_CANCELLED && j->batches_done > 0), k;
+        if (strcmp(j->type, "train")) trained = 0; /* delete_after_training: training only */
+        if (j->n_sets)
+            for (k = 0; k < j->n_sets; k++) store_dataset_use(j->project, j->sets[k], -1, trained);
+        else
+            store_dataset_use(j->project, j->dataset, -1, trained);
         if (j->validation[0]) store_dataset_use(j->project, j->validation, -1, 0);
+        if (j->norm_from[0]) store_dataset_use(j->project, j->norm_from, -1, 0);
     }
     j->uses_sets = 0;
 }
@@ -541,10 +633,144 @@ static int on_batch(const nmz_batch_info *info, void *ud) {
 
 /* -------------------------------------------------------------- a run */
 
+/* ------------------------------------------- predict and importance jobs */
+
+/* the name of prediction column k (as the program names them) */
+static void out_name(nmz_net *net, int k, char *buf, size_t n) {
+    int n_out = nmz_net_output_size(net), n_cls = nmz_net_class_count(net);
+    if (n_cls == n_out) snprintf(buf, n, "p_%s", nmz_net_class_name(net, k));
+    else if (nmz_net_loss_kind(net) == NMZ_LOSS_GAUSSIAN_NLL)
+        snprintf(buf, n, "%s%d", k < n_out / 2 ? "mean" : "sd", k < n_out / 2 ? k : k - n_out / 2);
+    else snprintf(buf, n, "out%d", k);
+}
+
+/* predict: every row's predictions (and with_targets, the targets) as CSV
+ * in the job's .out.csv, downloaded with jobs.output (PROTOCOL §12.4) */
+static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, nmzp_mw *w, api_error *e) {
+    nmz_dataset *ds = NULL;
+    float *y = NULL;
+    int with_t = 0, n_out = nmz_net_output_size(net), r, k, rc = -1;
+    char path[CFG_PATH], nm[96];
+    FILE *f = NULL;
+    double loss = NAN, acc = NAN;
+    long long size;
+    nmzp_get_bool(req, "with_targets", &with_t);
+    if (work_data_ex(net, j->dataset, (int)limit, header, 0, req, !with_t, &ds, e)) return -1;
+    if (nmz_net_is_sequence(net)) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "jobs.predict is for rows of numbers; a text model generates");
+        goto out;
+    }
+    if (!(y = malloc(sizeof(float) * (size_t)ds->n_samples * (size_t)n_out + 1))) {
+        api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %d x %d predictions", ds->n_samples, n_out);
+        goto out;
+    }
+    if (nmz_net_predict_batch(net, ds->x, ds->n_samples, y) != NMZ_OK) {
+        api_lib_fail(e, NMZ_ERR_ARG, "predicting");
+        goto out;
+    }
+    if (with_t && ds->n_outputs > 0 && nmz_net_evaluate(net, ds, &loss, &acc) != NMZ_OK) {
+        api_lib_fail(e, NMZ_ERR_ARG, "evaluating");
+        goto out;
+    }
+    if (job_file(j->id, ".out.csv", path, sizeof path) || !(f = plat_fopen(path, "wb"))) {
+        api_fail(e, NMZP_E_INTERNAL, "cannot write the job's output file");
+        goto out;
+    }
+    for (k = 0; k < n_out; k++) {
+        out_name(net, k, nm, sizeof nm);
+        fprintf(f, "%s%s", k ? "," : "", nm);
+    }
+    for (k = 0; with_t && k < ds->n_outputs; k++) fprintf(f, ",target%d", k);
+    fputc('\n', f);
+    for (r = 0; r < ds->n_samples; r++) { /* %.9g: a float reads back exactly */
+        for (k = 0; k < n_out; k++) fprintf(f, "%s%.9g", k ? "," : "", (double)y[(size_t)r * n_out + k]);
+        for (k = 0; with_t && k < ds->n_outputs; k++) fprintf(f, ",%.9g", (double)ds->y[(size_t)r * ds->n_outputs + k]);
+        fputc('\n', f);
+    }
+    if (fclose(f) != 0) {
+        f = NULL;
+        api_fail(e, NMZP_E_INTERNAL, "cannot write the job's output file");
+        goto out;
+    }
+    f = NULL;
+    size = plat_file_size(path);
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "rows", ds->n_samples);
+    nmzp_mw_kint(w, "outputs", n_out);
+    nmzp_mw_kbool(w, "with_targets", with_t && ds->n_outputs > 0);
+    nmzp_mw_kint(w, "size", size);
+    if (with_t && ds->n_outputs > 0) {
+        nmzp_mw_kfloat(w, "loss", loss);
+        if (isnan(acc)) nmzp_mw_knil(w, "accuracy");
+        else nmzp_mw_kfloat(w, "accuracy", acc);
+    }
+    nmzp_mw_end_map(w);
+    rc = 0;
+out:
+    if (f) fclose(f);
+    free(y);
+    nmz_dataset_free(ds);
+    return rc;
+}
+
+/* importance: the library's permutation importance, the result in the job */
+static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, nmzp_mw *w, api_error *e) {
+    nmz_dataset *ds = NULL;
+    nmz_importance_opts io = nmz_importance_defaults();
+    nmz_importance *imp = NULL;
+    int *go = NULL, ng = 0, g, rc = -1;
+    char **names = NULL;
+    long long v;
+    if (nmzp_get_int(req, "repeats", &v)) {
+        if (v < 1 || v > 1000) return api_fail(e, NMZP_E_BAD_REQUEST, "repeats is 1..1000");
+        io.repeats = (int)v;
+    }
+    if (nmzp_get_int(req, "seed", &v)) io.seed = (uint64_t)v;
+    io.limit = (int)limit;
+    if (work_data_ex(net, j->dataset, 0, header, 0, req, 0, &ds, e)) return -1;
+    if (nmz_importance_groups(ds, nmzp_get_str(req, "groups"), &go, &names, &ng) != NMZ_OK ||
+        nmz_net_importance(net, ds, go, names, ng, &io, &imp) != NMZ_OK) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "importance: %s", nmz_last_error());
+        goto out;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "samples", imp->samples);
+    nmzp_mw_kint(w, "repeats", imp->repeats);
+    nmzp_mw_kfloat(w, "base_loss", imp->base_loss);
+    if (isnan(imp->scale_ratio)) nmzp_mw_knil(w, "scale_ratio");
+    else nmzp_mw_kfloat(w, "scale_ratio", imp->scale_ratio);
+    nmzp_mw_key(w, "groups");
+    nmzp_mw_arr(w);
+    for (g = 0; g < imp->n_groups; g++) { /* in the order given: the client ranks them */
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "name", imp->names[g]);
+        nmzp_mw_kint(w, "inputs", imp->size[g]);
+        if (isnan(imp->delta[g])) nmzp_mw_knil(w, "delta");
+        else nmzp_mw_kfloat(w, "delta", imp->delta[g]);
+        if (isnan(imp->ci[g])) nmzp_mw_knil(w, "ci95");
+        else nmzp_mw_kfloat(w, "ci95", imp->ci[g]);
+        if (isnan(imp->weight[g])) nmzp_mw_knil(w, "weight_rms");
+        else nmzp_mw_kfloat(w, "weight_rms", imp->weight[g]);
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_arr(w);
+    nmzp_mw_end_map(w);
+    rc = 0;
+out:
+    nmz_importance_free(imp);
+    for (g = 0; g < ng; g++) free(names[g]);
+    free(names);
+    free(go);
+    nmz_dataset_free(ds);
+    return rc;
+}
+
 static void run_job(job *j) {
     api_error e;
     nmz_net *net = NULL;
-    nmz_dataset *ds = NULL, *vds = NULL;
+    nmz_dataset *ds = NULL, *vds = NULL, **parts = NULL;
+    int n_parts = 0, k;
+    nmz_parts_opts po;
     nmz_train_opts o;
     nmz_train_result res;
     nmzp_val *req = NULL;
@@ -568,6 +794,11 @@ static void run_job(job *j) {
     if (!strcmp(want, "auto") && g_srv.cuda_usable && gpu_exhausted(j)) snprintf(want, sizeof want, "cpu"); /* the budget */
     plat_unlock(&g_mu);
     if (work_device(want, used, sizeof used, &e)) goto failed;
+    {
+        long keep = -1; /* keep_alive: checked at submit; the GPU stays this long after the job (S38) */
+        api_error ke;
+        if (!work_keep_alive(req, j->project, j->owner, &keep, &ke)) work_device_keep(keep);
+    }
     on_gpu = !strcmp(used, "cuda");
     plat_lock(&g_mu);
     snprintf(j->device, sizeof j->device, "%s", used);
@@ -576,6 +807,36 @@ static void run_job(job *j) {
     if (on_gpu) gpu_t0 = nmzp_clock();
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
         goto failed;
+    memset(&po, 0, sizeof po);
+    if (strcmp(j->type, "train")) { /* predict, importance: the model is read, never written */
+        nmzp_buf rb;
+        nmzp_mw rw;
+        long long lv;
+        int r;
+        if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
+        if (nmzp_get_bool(req, "header", &hb)) header = hb;
+        nmzp_buf_init(&rb);
+        nmzp_mw_init(&rw, &rb);
+        plat_lock(&g_mu);
+        snprintf(j->config, sizeof j->config, "%s of %s on %s", j->type, j->model, j->dataset);
+        push_state(j, "state");
+        plat_unlock(&g_mu);
+        r = !strcmp(j->type, "predict") ? run_predict(j, net, req, limit, header, &rw, &e)
+                                        : run_importance(j, net, req, limit, header, &rw, &e);
+        if (r || nmzp_mw_done(&rw)) {
+            if (!r) api_fail(&e, NMZP_E_INTERNAL, "out of memory");
+            nmzp_buf_free(&rb);
+            goto failed;
+        }
+        plat_lock(&g_mu);
+        free(j->result_mp);
+        j->result_mp = (unsigned char *)rb.data;
+        j->result_n = rb.len;
+        j->has_result = 1;
+        finish(j, j->cancel ? J_CANCELLED : J_SUCCEEDED);
+        plat_unlock(&g_mu);
+        goto done;
+    }
     o = *nmz_net_train_config(net);
     if (work_options(req, &o, &e)) goto failed;
     max_epochs = settings_int(j->project, j->owner, SET_MAX_EPOCHS);
@@ -589,8 +850,57 @@ static void run_job(job *j) {
         if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
     }
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
-    if (work_data(net, j->dataset, (int)limit, header, o.seq_len, &ds, &e)) goto failed;
-    if (j->validation[0] && work_data(net, j->validation, 0, header, o.seq_len, &vds, &e)) goto failed;
+    { /* every dataset of the run, from the parsed tables (S36), within max_dataset_memory_mb */
+        double bytes = 0, max = (double)g_srv.cfg.max_dataset_memory_mb * 1048576.0;
+        const char *groups = nmzp_get_str(req, "normalize_groups");
+        n_parts = j->n_sets ? j->n_sets : 1;
+        if (!(parts = calloc((size_t)n_parts, sizeof *parts))) {
+            api_fail(&e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+            goto failed;
+        }
+        for (k = 0; k < n_parts; k++) {
+            if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, 0, &parts[k], &e))
+                goto failed;
+            bytes += (double)parts[k]->n_samples * (parts[k]->n_inputs + parts[k]->n_outputs) * 4.0;
+            if (bytes > max) {
+                api_fail(&e, NMZP_E_INVALID_ARGUMENT, "the run's datasets take more than max_dataset_memory_mb (%d MiB) in "
+                         "memory (at dataset %d of %d)", g_srv.cfg.max_dataset_memory_mb, k + 1, n_parts);
+                goto failed;
+            }
+        }
+        ds = parts[0];
+        if (j->validation[0] && work_data_ex(net, j->validation, 0, header, o.seq_len, req, 0, &vds, &e)) goto failed;
+        if (groups) {
+            if (strcmp(groups, "feature") && strcmp(groups, "channel")) {
+                api_fail(&e, NMZP_E_BAD_REQUEST, "normalize_groups is feature or channel");
+                goto failed;
+            }
+            nmz_net_set_normalization_groups(net, !strcmp(groups, "feature") ? NMZ_NORM_GROUPS_FEATURE
+                                                                             : NMZ_NORM_GROUPS_CHANNEL);
+        }
+        if (j->norm_from[0]) { /* fitted on a dataset you choose, before the run */
+            nmz_dataset *nd = NULL;
+            nmz_status ns;
+            if (nmz_net_normalization(net, NULL, NULL, NULL, NULL) == NMZ_NORM_NONE) {
+                api_fail(&e, NMZP_E_INVALID_ARGUMENT, "normalize_from: the model has no input normalization");
+                goto failed;
+            }
+            if (work_data_ex(net, j->norm_from, 0, header, o.seq_len, req, 0, &nd, &e)) goto failed;
+            ns = nmz_net_fit_normalization(net, nd);
+            nmz_dataset_free(nd);
+            if (ns != NMZ_OK) {
+                api_lib_fail(&e, ns, "normalize_from");
+                goto failed;
+            }
+        }
+        {
+            int b = 0;
+            long long sd;
+            if (nmzp_get_bool(req, "shuffle_files", &b)) po.shuffle_parts = b;
+            if (nmzp_get_int(req, "seed", &sd) && sd >= 0) po.seed = (uint64_t)sd;
+            else po.seed = 1;
+        }
+    }
     {
         char cfg[600];
         nmz_train_describe(&o, cfg, sizeof cfg);
@@ -604,7 +914,10 @@ static void run_job(job *j) {
     o.on_epoch = on_epoch;
     o.on_batch = on_batch;
     o.user = j;
-    s = nmz_net_train_val(net, ds, vds, &o, &res);
+    if (n_parts == 1 && !po.shuffle_parts)
+        s = nmz_net_train_val(net, ds, vds, &o, &res);
+    else
+        s = nmz_net_train_parts(net, (const nmz_dataset *const *)parts, n_parts, vds, &o, &po, &res);
     if (s == NMZ_ERR_NOMEM && on_gpu) {
         plat_lock(&g_mu);
         requeue = g_running_gpu > 1 && !j->retry_alone && !j->cancel && !j->interrupt;
@@ -686,7 +999,8 @@ done:
         plat_unlock(&g_mu);
     }
     work_device_done();
-    nmz_dataset_free(ds);
+    for (k = 0; parts && k < n_parts; k++) nmz_dataset_free(parts[k]);
+    free(parts);
     nmz_dataset_free(vds);
     nmz_net_free(net);
     nmzp_val_free(req);
@@ -865,6 +1179,7 @@ static void load_job(const char *file, void *ud) {
     }
 #define S(field, key) snprintf(j->field, sizeof j->field, "%s", nmzp_json_get_str(o, key) ? nmzp_json_get_str(o, key) : "")
     S(id, "id");
+    S(type, "type");
     S(project, "project");
     S(batch_id, "batch");
     S(owner, "owner");
@@ -924,7 +1239,10 @@ static void load_job(const char *file, void *ud) {
     }
     j->state = state_of(nmzp_json_get_str(o, "state"));
     j->body = unhex(nmzp_json_get_str(o, "request_mp"), &j->body_n);
+    if (nmzp_json_get_str(o, "result_mp")) j->result_mp = unhex(nmzp_json_get_str(o, "result_mp"), &j->result_n);
+    if (!j->type[0]) snprintf(j->type, sizeof j->type, "train"); /* job files from before types */
     nmzp_json_free(o);
+    if (j->body) fill_from_body(j);
     if (!j->project[0]) snprintf(j->project, sizeof j->project, "%s", DEFAULT_PROJECT);
     if (!j->body || !accounts_project_exists(j->project)) {
         log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote("a job file without its request or project: skipped"));
@@ -1003,13 +1321,18 @@ static int hold(job *j, api_error *e) {
     char storage[8], path[CFG_PATH];
     long version;
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, e)) return -1;
-    if ((!strcmp(j->save, "server") || !strcmp(storage, "client")) && !j->claimed) {
-        if (store_model_claim(j->project, j->model, j->id, e)) return -1;
+    if (!strcmp(j->type, "train") && (!strcmp(j->save, "server") || !strcmp(storage, "client")) && !j->claimed) {
+        if (store_model_claim(j->project, j->model, j->id, e)) return -1; /* only training writes the model */
         j->claimed = 1;
     }
     if (!j->uses_sets) {
-        store_dataset_use(j->project, j->dataset, 1, 0);
+        int k;
+        if (j->n_sets)
+            for (k = 0; k < j->n_sets; k++) store_dataset_use(j->project, j->sets[k], 1, 0);
+        else
+            store_dataset_use(j->project, j->dataset, 1, 0);
         if (j->validation[0]) store_dataset_use(j->project, j->validation, 1, 0);
+        if (j->norm_from[0]) store_dataset_use(j->project, j->norm_from, 1, 0);
         j->uses_sets = 1;
     }
     return 0;
@@ -1023,8 +1346,9 @@ static const char *resume_unsafe(const job *j) {
     if (j->cancel) return "it was being cancelled";
     if (store_model_version(j->project, j->model, &version)) return "its model is gone";
     if (j->model_version && version != j->model_version) return "its model changed since it started";
-    if (store_dataset_sha(j->project, j->dataset, sha) || (j->dataset_sha[0] && strcmp(sha, j->dataset_sha)))
-        return "its dataset changed or is gone";
+    if ((j->n_sets ? sets_sha(j->project, j->sets, j->n_sets, sha) : store_dataset_sha(j->project, j->dataset, sha)) ||
+        (j->dataset_sha[0] && strcmp(sha, j->dataset_sha)))
+        return j->n_sets > 1 ? "one of its datasets changed or is gone" : "its dataset changed or is gone";
     if (j->validation[0] && (store_dataset_sha(j->project, j->validation, sha) || (j->validation_sha[0] && strcmp(sha, j->validation_sha))))
         return "its validation dataset changed or is gone";
     return NULL;
@@ -1231,8 +1555,15 @@ static int queue_room(const char *project, const char *owner, api_error *e) {
 }
 
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e) {
+    return jobs_submit_type(project, "train", req, u, w, e);
+}
+
+int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
+                     api_error *e) {
     const char *model = nmzp_get_str(req, "model");
-    const char *dataset = nmzp_get_str(req, "dataset"), *validation = nmzp_get_str(req, "validation");
+    const char *dataset, *validation = nmzp_get_str(req, "validation"), *norm_from = nmzp_get_str(req, "normalize_from");
+    char (*sets)[65] = NULL;
+    int n_sets = 0, k, train = !strcmp(type, "train");
     const char *device = nmzp_get_str(req, "device"), *save = nmzp_get_str(req, "save"), *bid = nmzp_get_str(req, "batch");
     char path[CFG_PATH], format[16], labels[CFG_PATH], storage[8];
     long version;
@@ -1241,9 +1572,17 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
     nmzp_mw bw;
     job *j;
     long max_epochs;
-    if (!model || !dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" and \"dataset\" are required");
-    if (!nmzp_name_valid(model) || !nmzp_name_valid(dataset) || (validation && !nmzp_name_valid(validation)))
+    if (!model) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" and \"dataset\" are required");
+    if (request_sets(req, &sets, &n_sets, e)) return -1;
+    if (!train && n_sets > 1) {
+        free(sets);
+        return api_fail(e, NMZP_E_BAD_REQUEST, "jobs.%s takes one dataset", type);
+    }
+    dataset = sets[0];
+    if (!nmzp_name_valid(model) || (validation && !nmzp_name_valid(validation)) || (norm_from && !nmzp_name_valid(norm_from))) {
+        free(sets);
         return api_fail(e, NMZP_E_INVALID_NAME, "a model or dataset name is not valid");
+    }
     if (!device) device = g_srv.cfg.backend;
     if (strcmp(device, "auto") && strcmp(device, "cpu") && strcmp(device, "cuda"))
         return api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
@@ -1253,12 +1592,29 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
     if (strcmp(save, "server") && strcmp(save, "client")) return api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
     if (!strcmp(save, "server") ? !g_srv.cfg.allow_server : !g_srv.cfg.allow_client)
         return api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
-    if (store_model_file(project, model, path, sizeof path, &version, storage, e)) return -1;
-    if (store_dataset_files(project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
-    if (validation &&
-        store_dataset_files(project, validation, path, sizeof path, format, sizeof format, labels, sizeof labels, e))
+    {
+        long keep;
+        if (work_keep_alive(req, project, u->name, &keep, e)) {
+            free(sets);
+            return -1;
+        }
+    }
+    if (store_model_file(project, model, path, sizeof path, &version, storage, e)) {
+        free(sets);
         return -1;
-    if (work_options(req, &probe, e)) return -1; /* the options are checked now, applied by the worker */
+    }
+    for (k = 0; k < n_sets; k++)
+        if (store_dataset_files(project, sets[k], path, sizeof path, format, sizeof format, labels, sizeof labels, e)) {
+            free(sets);
+            return -1;
+        }
+    if ((validation &&
+         store_dataset_files(project, validation, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
+        (norm_from && store_dataset_files(project, norm_from, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
+        (train && work_options(req, &probe, e))) { /* the options are checked now, applied by the worker */
+        free(sets);
+        return -1;
+    }
     max_epochs = settings_int(project, u->name, SET_MAX_EPOCHS);
     if (nmzp_get(nmzp_get(req, "options"), "epochs") && probe.max_epochs > max_epochs)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", probe.max_epochs,
@@ -1281,13 +1637,21 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
                                 gm, u->name, project);
         }
     }
-    if (!(j = calloc(1, sizeof *j))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    if (!(j = calloc(1, sizeof *j))) {
+        free(sets);
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    }
+    snprintf(j->type, sizeof j->type, "%s", type);
+    j->sets = sets;
+    j->n_sets = n_sets;
+    snprintf(j->norm_from, sizeof j->norm_from, "%s", norm_from ? norm_from : "");
     /* the worker decodes the request again: keep it, encoded */
     nmzp_buf_init(&body);
     nmzp_mw_init(&bw, &body);
     nmzp_mw_val(&bw, req);
     if (nmzp_mw_done(&bw)) {
         nmzp_buf_free(&body);
+        free(j->sets);
         free(j);
         return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
@@ -1302,7 +1666,7 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
     snprintf(j->validation, sizeof j->validation, "%s", validation ? validation : "");
     snprintf(j->device_req, sizeof j->device_req, "%s", device);
     snprintf(j->save, sizeof j->save, "%s", save);
-    store_dataset_sha(project, dataset, j->dataset_sha);
+    sets_sha(project, j->sets, j->n_sets, j->dataset_sha); /* a multi-file run: the hash of their hashes */
     if (validation) store_dataset_sha(project, validation, j->validation_sha);
     j->model_version = version;
     j->created = nmzp_now();
@@ -1313,16 +1677,14 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
         batch *b = find_batch(bid);
         if (!b || strcmp(b->project, project)) {
             plat_unlock(&g_mu);
-            free(j->body);
-            free(j);
+            free_job(j);
             return api_fail(e, NMZP_E_NOT_FOUND, "no batch %s in project %s", bid, project);
         }
         snprintf(j->batch_id, sizeof j->batch_id, "%s", bid);
     }
     if (queue_room(project, u->name, e)) {
         plat_unlock(&g_mu);
-        free(j->body);
-        free(j);
+        free_job(j);
         return -1;
     }
     j->seq = ++g_seq;
@@ -1330,8 +1692,7 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
     if (hold(j, e)) { /* a job that will write the model claims it (one writer at a time) */
         snprintf(e->job, sizeof e->job, "%s", j->id);
         plat_unlock(&g_mu);
-        free(j->body);
-        free(j);
+        free_job(j);
         return -1;
     }
     j->next = g_jobs;
@@ -1473,6 +1834,28 @@ int jobs_model_file(const char *id, const user *u, char *project, size_t pn, cha
     snprintf(project, pn, "%s", proj);
     snprintf(name, nn, "%s", out);
     if (store_model_file(proj, out, path, n, version, NULL, e)) return -1;
+    e->job[0] = '\0';
+    return 0;
+}
+
+/* a predict job's rows (.out.csv), for jobs.output */
+int jobs_output_file(const char *id, const user *u, char *path, size_t n, api_error *e) {
+    job *j;
+    int ok, has = 0;
+    char type[12] = "";
+    plat_lock(&g_mu);
+    j = find(id);
+    ok = j && visible(j, u);
+    if (ok) {
+        snprintf(type, sizeof type, "%s", j->type);
+        has = j->state == J_SUCCEEDED && j->result_mp != NULL;
+    }
+    plat_unlock(&g_mu);
+    snprintf(e->job, sizeof e->job, "%.23s", id);
+    if (!ok) return api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
+    if (strcmp(type, "predict")) return api_fail(e, NMZP_E_NOT_FOUND, "the job %s is a %s job: only predict jobs have rows", id, type);
+    if (!has) return api_fail(e, NMZP_E_CONFLICT, "the job %s has not finished (or failed): no rows yet", id);
+    if (job_file(id, ".out.csv", path, n) || !plat_exists(path)) return api_fail(e, NMZP_E_NOT_FOUND, "the rows of job %s are gone", id);
     e->job[0] = '\0';
     return 0;
 }

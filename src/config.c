@@ -82,6 +82,9 @@ static const key k_keys[] = {
      "After this many minutes without a GPU job or request, the server gives back all the GPU\n"
      "memory it holds (cached memory, per-thread CUDA and cuBLAS state), as Ollama's keep_alive\n"
      "does; a request's keep_alive keeps it longer. 0 = never (the memory stays until exit)."},
+    {"compute", "max_keep_alive_minutes", T_INT, "240", 0, 100000, NULL, F(max_keep_alive_minutes),
+     "The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may\n"
+     "lower it (settings max_keep_alive_minutes)."},
     {"storage", "models_dir", T_STR, "@models", 0, 0, NULL, F(models_dir), "Where the stored models live."},
     {"storage", "datasets_dir", T_STR, "@datasets", 0, 0, NULL, F(datasets_dir), "Where uploaded datasets live."},
     {"storage", "cache_dir", T_STR, "", 0, 0, NULL, F(cache_dir),
