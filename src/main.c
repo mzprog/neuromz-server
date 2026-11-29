@@ -26,6 +26,9 @@ static void usage(FILE *f) {
             "  --print-config           the effective configuration and where each value came from\n"
             "  --example-config         a complete, commented server.conf\n"
             "  --new-token NAME PERMS   a new token (PERMS: read, train, admin) and its line for the tokens file\n"
+            "  --create-admin NAME      an admin account (or a new password for one), for [auth] mode users or\n"
+            "                           both; the password is read from the terminal (twice) or one line of\n"
+            "                           standard input, never from the command line\n"
             "  --foreground             run in this console until Ctrl+C or SIGTERM (the default)\n"
             "%s"
             "  --version  --help\n",
@@ -40,7 +43,7 @@ typedef struct options {
     int n_flags;
     char store[MAX_FLAGS][1200]; /* SECTION.KEY of --set */
     int print_config, example, service, install, uninstall;
-    const char *new_token_name, *new_token_perms;
+    const char *new_token_name, *new_token_perms, *create_admin;
 } options;
 
 static options g_opt;
@@ -90,6 +93,7 @@ static int parse_args(int argc, char **argv, options *o) {
         } else if (!strcmp(a, "--service")) o->service = 1;
         else if (!strcmp(a, "--install-service")) o->install = 1;
         else if (!strcmp(a, "--uninstall-service")) o->uninstall = 1;
+        else if (!strcmp(a, "--create-admin") && i + 1 < argc) o->create_admin = argv[++i];
         else if (!strcmp(a, "--new-token") && i + 2 < argc) {
             o->new_token_name = argv[++i];
             o->new_token_perms = argv[++i];
@@ -166,9 +170,15 @@ int server_run(int service_mode) {
         nmz_backend_select_thread(NULL);
     }
     /* a new admin token is shown once, on a terminal: a service, systemd's journal or a
-     * redirected stderr would keep it in a log, so there the tokens file must exist */
-    if (g_srv.cfg.auth_enabled &&
-        auth_load(g_srv.cfg.tokens_file, !service_mode && plat_stderr_is_terminal(), err, sizeof err)) {
+     * redirected stderr would keep it in a log, so there the tokens file must exist. In
+     * users mode the tokens file is only read (and imported) when it exists. */
+    if (g_srv.cfg.auth_enabled && (accounts_tokens_mode() || plat_exists(g_srv.cfg.tokens_file)) &&
+        auth_load(g_srv.cfg.tokens_file, accounts_tokens_mode() && !service_mode && plat_stderr_is_terminal(), err, sizeof err)) {
+        log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
+        fprintf(stderr, "error: %s\n", err);
+        return 2;
+    }
+    if (settings_init(err, sizeof err) || accounts_init(err, sizeof err)) { /* the configuration's: exit 2 */
         log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
         fprintf(stderr, "error: %s\n", err);
         return 2;
@@ -182,7 +192,8 @@ int server_run(int service_mode) {
     log_line(LOG_INFO, "start",
              "version=%s protocol=%s library=%s device=%s cuda=%s auth=%s tokens=%d max_concurrent=%d config=%s",
              SERVER_VERSION, NMZP_PROTOCOL, NMZ_VERSION_STRING, g_srv.default_device,
-             g_srv.cuda_usable ? log_quote(di.device) : log_quote(g_srv.cuda_reason), g_srv.cfg.auth_enabled ? "on" : "off",
+             g_srv.cuda_usable ? log_quote(di.device) : log_quote(g_srv.cuda_reason),
+             g_srv.cfg.auth_enabled ? g_srv.cfg.mode : "off",
              auth_count(), g_srv.cfg.max_concurrent,
              log_quote(g_srv.cfg.n_files ? g_srv.cfg.files[g_srv.cfg.n_files - 1] : "(defaults)"));
     if (!g_srv.cfg.auth_enabled && strcmp(g_srv.cfg.bind, "127.0.0.1") && strcmp(g_srv.cfg.bind, "::1"))
@@ -193,9 +204,10 @@ int server_run(int service_mode) {
         fprintf(stderr, "error: %s\n", err);
         rc = 1;
     }
-    log_line(LOG_INFO, "stop", "message=%s", log_quote("stopping: cancelling running jobs"));
+    log_line(LOG_INFO, "stop", "message=%s", log_quote("stopping: running jobs are interrupted and resume after the restart"));
     jobs_stop();
     store_shutdown();
+    accounts_shutdown();
     auth_free();
     log_line(LOG_INFO, "stop", "message=%s", log_quote("stopped"));
     log_close();
@@ -215,6 +227,37 @@ int main(int argc, char **argv) {
             return 2;
         }
         printf("token (give it to the user; it is not stored): %s\nline for the tokens file:\n%s\n", token, line);
+        return 0;
+    }
+    if (g_opt.create_admin) {
+        char err[1200], pw[512], again[512];
+        if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, sizeof err)) {
+            fprintf(stderr, "error: %s\n", err);
+            return 2;
+        }
+        if (plat_read_password("password: ", pw, sizeof pw)) {
+            fprintf(stderr, "error: no password on standard input\n");
+            return 2;
+        }
+        if (plat_stdin_is_terminal() && (plat_read_password("again: ", again, sizeof again) || strcmp(pw, again))) {
+            fprintf(stderr, "error: the two passwords differ\n");
+            return 2;
+        }
+        {
+            char dir[CFG_PATH];
+            snprintf(dir, sizeof dir, "%s", g_srv.cfg.accounts_file);
+            plat_dirname(dir);
+            plat_mkdirs(dir);
+        }
+        if (accounts_create_admin(g_opt.create_admin, pw, err, sizeof err)) {
+            memset(pw, 0, sizeof pw);
+            fprintf(stderr, "error: %s\n", err);
+            return 2;
+        }
+        memset(pw, 0, sizeof pw);
+        memset(again, 0, sizeof again);
+        printf("admin %s is ready in %s (PBKDF2, %d iterations); the server takes passwords with [auth] mode = users or both\n",
+               g_opt.create_admin, g_srv.cfg.accounts_file, g_srv.cfg.password_iterations);
         return 0;
     }
     if (g_opt.print_config) {

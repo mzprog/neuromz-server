@@ -44,6 +44,8 @@ extern server g_srv;
 typedef struct api_error {
     int code;
     char message[700];
+    char job[24];       /* the job the error is about ("" = none): sent in details {"job": ...} */
+    long retry_after_s; /* > 0: sent in details {"retry_after_s": ...} */
 } api_error;
 
 int api_fail(api_error *e, int code, const char *fmt, ...)
@@ -62,8 +64,12 @@ const char *api_error_name(const api_error *e);
 #define PERM_ADMIN 4u
 
 typedef struct user {
-    char name[64];
-    unsigned perms;
+    char name[65];
+    unsigned perms;        /* the session's scope: read, train, admin (admin = a system admin) */
+    int legacy;            /* 1 = a token of the tokens file (no account) */
+    char via[16];          /* "hmac-sha256" (a token), "password", "none" */
+    char token[65];        /* an API token's name, when one authenticated */
+    char project[65];      /* the default project */
 } user;
 
 int auth_load(const char *path, int create_if_missing, char *err, size_t errn);
@@ -77,43 +83,144 @@ void auth_perms_text(unsigned perms, char *out, size_t n);
 int auth_new_token(const char *name, const char *perms, char *token, size_t tn, char *line, size_t ln);
 void auth_free(void);
 int auth_count(void);
+/* entry i of the tokens file: its name, permissions and K (the import into accounts); 0 = ok */
+int auth_entry(int i, char *name, size_t n, unsigned *perms, unsigned char key[32]);
+
+/* ----------------------------------------------- settings (DESIGN S30) */
+
+enum {
+    SET_QUOTA_MB,
+    SET_MAX_CONCURRENT,
+    SET_MAX_QUEUED,
+    SET_MAX_EPOCHS,
+    SET_MAX_UPLOAD_MB,
+    SET_GPU_MINUTES,
+    SET_DATASET_RETENTION,
+    SET_MODEL_RETENTION,
+    SET_CLIENT_RETENTION,
+    SET_N
+};
+#define RET_AFTER_TRAINING 1
+#define RET_DOWNLOADED 2
+#define RET_TTL 4
+typedef struct retention {
+    int conds;      /* RET_* (0 = keep) */
+    int ttl_hours;  /* with RET_TTL */
+} retention;
+typedef struct setting_value {
+    char value[64];  /* the effective value */
+    char source[96]; /* "system", "user:NAME", "project:NAME" */
+    char here[64];   /* the value set at the level asked about ("" = inherited) */
+} setting_value;
+
+int settings_init(char *err, size_t errn); /* checks the configuration's values */
+int settings_key(const char *name);       /* SET_*, -1 */
+const char *settings_name(int k);
+const char *settings_what(int k);
+int settings_is_retention(int k);
+int settings_check(int k, const char *v, char *err, size_t errn);
+/* may target (level 0 = a user, 1 = a project) set k to v: 0 = yes */
+int settings_set_allowed(int level, const char *target, int k, const char *v, char *err, size_t errn);
+void settings_of_user(const char *user, int k, setting_value *out);
+void settings_of_project(const char *project, int k, setting_value *out);
+/* the limit enforced for a request in project by user: the stricter of both */
+long settings_int(const char *project, const char *user, int k);
+void settings_retention(const char *project, int k, retention *r);
+int retention_parse(const char *s, retention *r, char *err, size_t errn);
+void retention_text(const retention *r, char *out, size_t n);
+/* every setting for level (0 user, 1 project, -1 system), into an open map */
+void settings_json(int level, const char *target, nmzp_mw *w);
+
+/* ----------------------------------------------- accounts (DESIGN S28, S29) */
+
+enum { ROLE_NONE, ROLE_READER, ROLE_TRAINER, ROLE_OWNER };
+#define DEFAULT_PROJECT "default"
+
+int accounts_init(char *err, size_t errn); /* load or create the accounts file; the first migrations */
+void accounts_shutdown(void);
+int accounts_users_mode(void);  /* [auth] mode users or both: accounts, passwords, projects */
+int accounts_tokens_mode(void); /* tokens or both: the tokens file is read */
+/* §5.5: the CHALLENGE for name (an unknown name gets a fake salt, the same every time) */
+void accounts_challenge(const char *name, unsigned char salt[16], unsigned long *iterations);
+/* the PROOF: 1 = right (u filled; server_key for proof_s) */
+int accounts_check_password(const char *name, const unsigned char ns[32], const unsigned char nc[32],
+                            const unsigned char proof[32], user *u, unsigned char server_key[32]);
+/* a user's API token (hmac-sha256): 1 = right (u, key filled) */
+int accounts_check_token(const unsigned char key_id[8], const unsigned char ns[32], const unsigned char nc[32],
+                         const unsigned char proof[32], user *u, unsigned char key[32]);
+/* failures and locks (name: a user name, or "" for tokens): 1 = locked (*retry_after seconds) */
+int accounts_locked(const char *name, const char *ip, long *retry_after);
+void accounts_failed(const char *name, const char *ip);
+void accounts_succeeded(const char *name, const char *ip);
+/* the audit log: logins and admin actions */
+void audit_line(const char *event, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+/* --create-admin: a new admin (or a new password for an existing one), offline */
+int accounts_create_admin(const char *name, const char *password, char *err, size_t errn);
+/* the user's role in project (ROLE_OWNER for an admin; ROLE_NONE: not a member, or no such project) */
+int accounts_role(const char *project, const user *u);
+int accounts_project_exists(const char *project);
+void accounts_project_owner(const char *project, char *owner, size_t n); /* "" = none */
+/* a stored setting: level 0 = user, 1 = project; v = "" when not set */
+void accounts_setting_get(int level, const char *target, int k, char *v, size_t n);
+/* the projects a user may see (all for an admin), for listings: fn per name */
+void accounts_each_project(const user *u, void (*fn)(const char *project, void *ud), void *ud);
 
 /* -------------------------------------------------------------- store */
 
-int store_init(char *err, size_t errn);
+/* Everything is in a project (DESIGN S29); "default" is the store from before projects. */
+int store_init(char *err, size_t errn); /* after accounts_init: it loads every project */
 void store_shutdown(void);
 /* models (the model object of PROTOCOL.md §13.1, into w) */
-int store_model_json(const char *name, int full, nmzp_mw *w, api_error *e);
-void store_models_json(nmzp_mw *w);
+int store_model_json(const char *project, const char *name, int full, nmzp_mw *w, api_error *e);
+/* a page of the project's models, sorted by name, after cursor (NULL: the first) */
+void store_models_json(const char *project, const char *cursor, long limit, nmzp_mw *w);
 /* the model's file (path) and version, for reading; marks it used */
-int store_model_file(const char *name, char *path, size_t n, long *version, char *storage, api_error *e);
+int store_model_file(const char *project, const char *name, char *path, size_t n, long *version, char *storage,
+                     api_error *e);
+/* a whole download of version: for retention "downloaded" */
+void store_model_downloaded(const char *project, const char *name, long version);
 /* Store a net under name (a new model, or a new version of it).
  * replace: 0 = it must not exist, 1 = it may (owner or admin), 2 = it must
  * exist (a job's result). For a job, busy_job is the job that may write a
  * busy model. */
-int store_put_model(const char *name, const user *u, const char *storage, nmz_net *net, int replace,
+int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
                     const char *busy_job, int *created, api_error *e);
-int store_delete_model(const char *name, const user *u, api_error *e);
+int store_delete_model(const char *project, const char *name, const user *u, api_error *e);
 /* a job trains the model: 0 = marked busy; -1 = busy already (conflict) or missing */
-int store_model_claim(const char *name, const char *job, api_error *e);
-void store_model_unclaim(const char *name, const char *job);
-int store_model_exists(const char *name);
+int store_model_claim(const char *project, const char *name, const char *job, api_error *e);
+void store_model_unclaim(const char *project, const char *name, const char *job);
+int store_model_exists(const char *project, const char *name);
 /* datasets */
-int store_put_dataset(const char *name, const user *u, const char *format, const char *labels, const void *data,
-                      size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e);
-int store_register_dataset(const char *name, const user *u, const char *rel_path, const char *format,
+int store_put_dataset(const char *project, const char *name, const user *u, const char *format, const char *labels,
+                      const void *data, size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e);
+int store_register_dataset(const char *project, const char *name, const user *u, const char *rel_path, const char *format,
                            const char *labels, int overwrite, int *created, nmzp_mw *w, api_error *e);
-int store_dataset_json(const char *name, nmzp_mw *w, api_error *e);
-void store_datasets_json(nmzp_mw *w);
-int store_delete_dataset(const char *name, const user *u, api_error *e);
-/* the files of a dataset: path, format, and (IDX images) the labels file */
-int store_dataset_files(const char *name, char *path, size_t n, char *format, size_t fn, char *labels_path,
-                        size_t ln, api_error *e);
-/* forget expired client models */
+int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_error *e);
+void store_datasets_json(const char *project, const char *cursor, long limit, nmzp_mw *w);
+int store_delete_dataset(const char *project, const char *name, const user *u, api_error *e);
+/* the files of a dataset: path, format, and (IDX images) the labels file; marks it used */
+int store_dataset_files(const char *project, const char *name, char *path, size_t n, char *format, size_t fn,
+                        char *labels_path, size_t ln, api_error *e);
+/* jobs that will read a dataset (+1 queued, -1 done; trained = a job trained on it) */
+void store_dataset_use(const char *project, const char *name, int delta, int trained);
+/* usage in bytes: of a project, and of what a user created (every project) */
+long long store_project_usage(const char *project);
+long long store_owner_usage(const char *owner);
+int store_project_count(const char *project); /* models and datasets */
+int store_project_purge(const char *project, api_error *e); /* deletes them all */
+int store_dataset_sha(const char *project, const char *name, char out[65]);  /* 0 = it exists */
+int store_model_version(const char *project, const char *name, long *version); /* 0 = it exists */
+/* retention (S31): ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
 
 /* --------------------------------------------------------------- work */
 
+/* the project this thread looks datasets up in (a request's, a job's) */
+void work_project(const char *project);
 /* nmz_model_new for the server: explanation lines into w (an array) */
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e);
 int work_load(const char *path, nmz_net **out, api_error *e);
@@ -140,15 +247,26 @@ int work_option_tokens(const nmzp_val *options, char **av, char (*store)[64], in
 
 /* --------------------------------------------------------------- jobs */
 
-int jobs_start(char *err, size_t errn);
-void jobs_stop(void);
-/* validate and queue; the job object into w */
-int jobs_submit(const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
-int jobs_json(const char *id, nmzp_mw *w, api_error *e);
-void jobs_list_json(const char *state, nmzp_mw *w);
+int jobs_start(char *err, size_t errn); /* loads the queue from [jobs] dir; after store_init */
+void jobs_stop(void);                   /* running jobs are interrupted (resumed after the restart) */
+/* validate and queue in project; the job object into w */
+int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
+int jobs_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
+/* a page, newest first: project NULL = every project u sees; filters may be NULL */
+int jobs_list_json(const char *project, const char *state, const char *batch, const char *owner, const char *cursor,
+                   long limit, const user *u, nmzp_mw *w, api_error *e);
 int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
-/* the trained model of a job (path to read) */
-int jobs_model_file(const char *id, char *path, size_t n, api_error *e);
+int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e);
+/* the trained model of a job: its project, name, path to read and version */
+int jobs_model_file(const char *id, const user *u, char *project, size_t pn, char *name, size_t nn, char *path, size_t n,
+                    long *version, api_error *e);
+int jobs_active_in(const char *project); /* queued or running jobs */
+void jobs_forget_project(const char *project);
+/* batches */
+int jobs_batch_create(const char *project, const char *label, const user *u, nmzp_mw *w, api_error *e);
+int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
+int jobs_batches_json(const char *project, const char *cursor, long limit, nmzp_mw *w, api_error *e);
+int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
 
 /* A subscription (PROTOCOL.md §9) writes its frames through send (type,
  * flags, payload: 0 = sent) and pings through ping when it has been quiet;
@@ -161,7 +279,7 @@ typedef struct sub_sink {
     volatile int *abort;
     void *user;
 } sub_sink;
-int jobs_subscribe(const char *id, long long after, sub_sink *s, api_error *e);
+int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, api_error *e);
 void jobs_sweep(long long now);
 int jobs_running_on_gpu(void);
 
@@ -183,6 +301,28 @@ typedef struct request {
 int api_takes_stream(const char *op);
 /* the permission an operation needs (PERM_READ, PERM_TRAIN) */
 unsigned api_permission(const char *op);
+/* the capabilities array (greeting, server.capabilities) */
+void api_capability_list(nmzp_mw *w);
+/* the operations of accounts.c (PROTOCOL.md §12.7-§12.9) */
+int op_users_list(request *rq, nmzp_mw *w, api_error *e);
+int op_users_describe(request *rq, nmzp_mw *w, api_error *e);
+int op_users_create(request *rq, nmzp_mw *w, api_error *e);
+int op_users_passwd(request *rq, nmzp_mw *w, api_error *e);
+int op_users_delete(request *rq, nmzp_mw *w, api_error *e);
+int op_tokens_create(request *rq, nmzp_mw *w, api_error *e);
+int op_tokens_list(request *rq, nmzp_mw *w, api_error *e);
+int op_tokens_delete(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_list(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_describe(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_create(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_delete(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_grant(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_revoke(request *rq, nmzp_mw *w, api_error *e);
+int op_settings_show(request *rq, nmzp_mw *w, api_error *e);
+int op_settings_set(request *rq, nmzp_mw *w, api_error *e);
+/* the project a request acts in ("project", else the session's default) with at least role: 0 = ok
+ * (not a member, or no such project: not_found; a lower role: forbidden) */
+int api_project(const request *rq, int role, char project[65], api_error *e);
 /* run one request and send its answer (RESPONSE, a stream, or ERROR) through conn_send */
 void api_run(request *rq);
 /* the frames of an answer: 0 = sent (conn.c) */

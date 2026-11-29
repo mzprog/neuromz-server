@@ -97,7 +97,19 @@ static int send_code(conn *c, uint32_t id, int code, const char *msg, const void
 }
 
 int conn_send_error(void *cv, uint32_t id, const api_error *e) {
-    return send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, e->message, NULL, 0);
+    nmzp_buf d;
+    nmzp_mw w;
+    int r;
+    if (!e->job[0] && e->retry_after_s <= 0) return send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, e->message, NULL, 0);
+    nmzp_buf_init(&d); /* details: the job it is about, when to try again */
+    nmzp_mw_init(&w, &d);
+    nmzp_mw_map(&w);
+    if (e->job[0]) nmzp_mw_kstr(&w, "job", e->job);
+    if (e->retry_after_s > 0) nmzp_mw_kint(&w, "retry_after_s", e->retry_after_s);
+    nmzp_mw_end_map(&w);
+    r = send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, e->message, d.data, d.len);
+    nmzp_buf_free(&d);
+    return r;
 }
 
 uint32_t conn_max_out(void *cv) { return ((conn *)cv)->max_out; }
@@ -185,18 +197,8 @@ static int read_frame(conn *c, nmzp_buf *rx, int handshake, nmzp_frame_head *h, 
 
 /* ------------------------------------------------------------- handshake */
 
-static void capability_list(nmzp_mw *w) {
-    nmzp_mw_arr(w);
-    nmzp_mw_str(w, "events");
-    nmzp_mw_str(w, "generate");
-    if (g_srv.cfg.trace_enabled) nmzp_mw_str(w, "trace");
-    if (g_srv.cfg.dataset_roots[0]) nmzp_mw_str(w, "server-paths");
-    nmzp_mw_str(w, "f32");
-    nmzp_mw_end_arr(w);
-}
-
 static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
-    unsigned char ns[32], pre[NMZP_PREFIX], key[32], ps[32];
+    unsigned char ns[32], pre[NMZP_PREFIX], key[32], ps[32], nc_saved[32];
     nmzp_buf out;
     nmzp_mw w;
     nmzp_frame_head h;
@@ -215,10 +217,15 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
     nmzp_mw_kstr(&w, "version", SERVER_VERSION);
     nmzp_mw_kint(&w, "min_major", NMZP_PROTOCOL_MAJOR);
     nmzp_mw_kstr(&w, "auth", use_hmac ? "hmac-sha256" : "none");
+    nmzp_mw_key(&w, "auth_methods"); /* §5.1: every method this server takes */
+    nmzp_mw_arr(&w);
+    if (use_hmac) nmzp_mw_str(&w, "hmac-sha256");
+    if (use_hmac && accounts_users_mode()) nmzp_mw_str(&w, "password");
+    nmzp_mw_end_arr(&w);
     nmzp_mw_kbin(&w, "nonce", ns, sizeof ns);
     nmzp_mw_kint(&w, "max_frame", (long long)c->max_in);
     nmzp_mw_key(&w, "capabilities");
-    capability_list(&w);
+    api_capability_list(&w);
     nmzp_mw_kstr(&w, "status", g_srv.stop ? "stopping" : "ok");
     nmzp_mw_end_map(&w);
     r = nmzp_mw_done(&w) || conn_send(c, NMZP_GREETING, 0, 0, out.data, out.len);
@@ -255,24 +262,105 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
     }
     snprintf(c->client, sizeof c->client, "%.40s/%.32s", nmzp_get_str(v, "client") ? nmzp_get_str(v, "client") : "?",
              nmzp_get_str(v, "version") ? nmzp_get_str(v, "version") : "?");
-    if (use_hmac) { /* §6: the proof, never the token */
-        size_t kn = 0, nn = 0, pn = 0;
-        const unsigned char *kid = nmzp_bin(nmzp_get(v, "key_id"), &kn), *nc = nmzp_bin(nmzp_get(v, "nonce"), &nn);
-        const unsigned char *proof = nmzp_bin(nmzp_get(v, "proof"), &pn);
-        const char *auth = nmzp_get_str(v, "auth");
-        if (!auth || strcmp(auth, "hmac-sha256") || !kid || kn != 8 || !nc || nn != 32 || !proof || pn != 32) {
-            nmzp_val_free(v);
-            return fatal(c, NMZP_E_UNAUTHORIZED, "this server needs a token (auth hmac-sha256 with key_id, nonce and proof)");
+    if (use_hmac) { /* §6: a proof, never a token or a password */
+        size_t nn = 0;
+        const unsigned char *nc = nmzp_bin(nmzp_get(v, "nonce"), &nn);
+        const char *auth = nmzp_get_str(v, "auth"), *login = nmzp_get_str(v, "user");
+        long retry = 0;
+        int password = auth && !strcmp(auth, "password");
+        char ip[64];
+        { /* the address without its port: failures count per address */
+            char *colon;
+            snprintf(ip, sizeof ip, "%s", c->peer);
+            if ((colon = strrchr(ip, ':')) != NULL) *colon = '\0';
         }
-        if (!auth_verify(kid, ns, nc, proof, &c->u, key)) {
+        if (!auth || (strcmp(auth, "hmac-sha256") && !password) || !nc || nn != 32 || (password && !accounts_users_mode())) {
             nmzp_val_free(v);
-            return fatal(c, NMZP_E_UNAUTHORIZED, "the token is not valid");
+            return fatal(c, NMZP_E_UNAUTHORIZED,
+                         accounts_users_mode() ? "this server needs a token (auth hmac-sha256) or a password (auth password)"
+                                               : "this server needs a token (auth hmac-sha256 with key_id, nonce and proof)");
         }
-        nmzp_auth_proof(key, 1, ns, nc, ps); /* proof_s: the server holds the key too */
+        memcpy(nc_saved, nc, 32);
+        if (password && (!login || !nmzp_name_valid(login))) {
+            nmzp_val_free(v);
+            return fatal(c, NMZP_E_UNAUTHORIZED, "a password hello names its \"user\" (a valid name)");
+        }
+        if (accounts_locked(password ? login : "", ip, &retry)) { /* locked: before anything is checked */
+            char msg[200];
+            api_error le;
+            snprintf(msg, sizeof msg, "too many failed logins%s: try again in %ld s", password ? " for this user name" : " from this address",
+                     retry);
+            audit_line("login_refused", "user=%s ip=%s reason=locked retry_after_s=%ld", log_quote(password ? login : "-"), c->peer, retry);
+            memset(&le, 0, sizeof le);
+            le.code = NMZP_E_TOO_MANY_FAILURES;
+            snprintf(le.message, sizeof le.message, "%s", msg);
+            le.retry_after_s = retry;
+            conn_send_error(c, 0, &le);
+            nmzp_val_free(v);
+            return -1;
+        }
+        if (!password) {
+            size_t kn = 0, pn = 0;
+            const unsigned char *kid = nmzp_bin(nmzp_get(v, "key_id"), &kn), *proof = nmzp_bin(nmzp_get(v, "proof"), &pn);
+            int ok = kid && kn == 8 && proof && pn == 32;
+            ok = ok && ((accounts_tokens_mode() && auth_verify(kid, ns, nc, proof, &c->u, key)) ||
+                        (accounts_users_mode() && accounts_check_token(kid, ns, nc, proof, &c->u, key)));
+            if (!ok) {
+                accounts_failed("", ip);
+                audit_line("login_failed", "method=token ip=%s session=%s", c->peer, c->session);
+                nmzp_val_free(v);
+                return fatal(c, NMZP_E_UNAUTHORIZED, "the token is not valid");
+            }
+            nmzp_auth_proof(key, 1, ns, nc, ps); /* proof_s: the server holds the key too */
+        } else { /* §5.5: CHALLENGE, PROOF */
+            unsigned char salt[16], proof[32], server_key[32];
+            unsigned long it;
+            char name[65];
+            nmzp_val *pv;
+            size_t pn = 0;
+            const unsigned char *pp;
+            snprintf(name, sizeof name, "%s", login);
+            accounts_challenge(name, salt, &it);
+            nmzp_buf_init(&out);
+            nmzp_mw_init(&w, &out);
+            nmzp_mw_map(&w);
+            nmzp_mw_kbin(&w, "salt", salt, 16);
+            nmzp_mw_kint(&w, "iterations", (long long)it);
+            nmzp_mw_end_map(&w);
+            r = nmzp_mw_done(&w) || conn_send(c, NMZP_CHALLENGE, 0, 0, out.data, out.len);
+            nmzp_buf_free(&out);
+            if (r || (r = read_frame(c, rx, 1, &h, pl)) <= 0) {
+                nmzp_val_free(v);
+                return -1;
+            }
+            if (h.type != NMZP_PROOF || h.id != 0) {
+                nmzp_val_free(v);
+                return fatal(c, NMZP_E_PROTOCOL, "after a CHALLENGE the client sends a PROOF with request id 0");
+            }
+            pv = nmzp_decode(pl->data, pl->len, NULL, 0);
+            pp = nmzp_bin(nmzp_get(pv, "proof"), &pn);
+            if (pp && pn == 32) memcpy(proof, pp, 32);
+            else memset(proof, 0, sizeof proof);
+            nmzp_val_free(pv);
+            if (!accounts_check_password(name, ns, nc_saved, proof, &c->u, server_key)) {
+                accounts_failed(name, ip);
+                audit_line("login_failed", "method=password user=%s ip=%s session=%s", log_quote(name), c->peer, c->session);
+                nmzp_val_free(v);
+                return fatal(c, NMZP_E_UNAUTHORIZED, "the user name or the password is not valid");
+            }
+            nmzp_pw_server_proof(server_key, ns, nc_saved, salt, 16, it, name, ps);
+            memset(server_key, 0, sizeof server_key);
+        }
         memset(key, 0, sizeof key);
+        accounts_succeeded(c->u.name, ip);
+        audit_line("login", "method=%s user=%s token=%s ip=%s session=%s", c->u.via, log_quote(c->u.name),
+                   c->u.token[0] ? log_quote(c->u.token) : "-", c->peer, c->session);
     } else {
+        memset(&c->u, 0, sizeof c->u);
         snprintf(c->u.name, sizeof c->u.name, "anonymous");
         c->u.perms = PERM_READ | PERM_TRAIN | PERM_ADMIN;
+        snprintf(c->u.via, sizeof c->u.via, "none");
+        snprintf(c->u.project, sizeof c->u.project, "%s", DEFAULT_PROJECT);
     }
     if (nmzp_get_int(v, "max_frame", &mf) && mf >= (long long)NMZP_MIN_FRAME && mf < (long long)c->max_out)
         c->max_out = (uint32_t)mf;
@@ -293,17 +381,20 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         nmzp_mw_end_arr(&w);
         if (use_hmac) nmzp_mw_kbin(&w, "proof", ps, 32);
         nmzp_mw_kstr(&w, "session", c->session);
+        nmzp_mw_kstr(&w, "auth", c->u.via);
+        nmzp_mw_kstr(&w, "project", c->u.project[0] ? c->u.project : DEFAULT_PROJECT);
         nmzp_mw_kint(&w, "max_frame", (long long)c->max_in);
         nmzp_mw_kint(&w, "max_frame_out", (long long)c->max_out);
         nmzp_mw_kint(&w, "max_inflight", g_srv.cfg.max_inflight);
         nmzp_mw_kint(&w, "idle_timeout", g_srv.cfg.idle_timeout_s);
+        nmzp_mw_kint(&w, "heartbeat_s", g_srv.cfg.heartbeat_s);
         nmzp_mw_end_map(&w);
         r = nmzp_mw_done(&w) || conn_send(c, NMZP_WELCOME, 0, 0, out.data, out.len);
         nmzp_buf_free(&out);
         if (r) return -1;
         auth_perms_text(c->u.perms, perms, sizeof perms);
-        log_line(LOG_INFO, "connection", "session=%s ip=%s user=%s permissions=%s client=%s", c->session, c->peer,
-                 log_quote(c->u.name), perms, log_quote(c->client));
+        log_line(LOG_INFO, "connection", "session=%s ip=%s user=%s permissions=%s auth=%s project=%s client=%s", c->session,
+                 c->peer, log_quote(c->u.name), perms, c->u.via, c->u.project, log_quote(c->client));
     }
     return 0;
 }
@@ -411,12 +502,19 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             send_code(c, h->id, NMZP_E_BAD_REQUEST, "an upload needs \"size\": the file's bytes", NULL, 0);
             return 0;
         }
-        if (size > (long long)g_srv.cfg.max_upload_mb << 20) {
-            snprintf(msg, sizeof msg, "the file is %.1f MiB; this server takes at most %d MiB", size / 1048576.0,
-                     g_srv.cfg.max_upload_mb);
+        { /* the limit of the request's project and user (settings, DESIGN S30) */
+            const char *proj = nmzp_get_str(v, "project");
+            long mb;
+            if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
+            mb = settings_int(proj, c->u.name, SET_MAX_UPLOAD_MB);
+            if (mb > g_srv.cfg.max_upload_mb) mb = g_srv.cfg.max_upload_mb;
+            if (size > (long long)mb << 20) {
+            snprintf(msg, sizeof msg, "the file is %.1f MiB; project %s takes at most %ld MiB (max_upload_mb)", size / 1048576.0,
+                     proj, mb);
             nmzp_val_free(v);
             send_code(c, h->id, NMZP_E_PAYLOAD_TOO_LARGE, msg, NULL, 0);
             return 0;
+            }
         }
     }
     if (!(f = calloc(1, sizeof *f))) {

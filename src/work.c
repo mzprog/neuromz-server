@@ -30,6 +30,11 @@ static void collect_line(const char *line, void *ud) {
     if (b->lines) nmzp_mw_str(b->lines, line);
 }
 
+/* the project datasets are looked up in: this thread's request or job */
+static NMZS_TLS char t_project[65] = DEFAULT_PROJECT;
+
+void work_project(const char *project) { snprintf(t_project, sizeof t_project, "%s", project ? project : DEFAULT_PROJECT); }
+
 /* --data NAME: a text dataset on this server */
 static int data_path(const char *name, char *path, size_t n, char *err, size_t errn, void *ud) {
     char format[16];
@@ -42,7 +47,7 @@ static int data_path(const char *name, char *path, size_t n, char *err, size_t e
                  name);
         return 1;
     }
-    if (store_dataset_files(name, path, n, format, sizeof format, NULL, 0, &e)) {
+    if (store_dataset_files(t_project, name, path, n, format, sizeof format, NULL, 0, &e)) {
         snprintf(err, errn, "%s", e.message);
         return 1;
     }
@@ -131,7 +136,7 @@ int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_
     nmz_status s;
     *out = NULL;
     if (!dataset || !*dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "a dataset is needed");
-    if (store_dataset_files(dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
+    if (store_dataset_files(t_project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
     if (nmz_net_is_sequence(net)) {
         nmz_text_opts to = nmz_text_defaults();
         const nmz_vocab *v = nmz_net_vocab(net);
@@ -615,7 +620,7 @@ int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     if (nmzp_get_bool(req, "new_only", &b)) new_only = b;
     if (dataset) {
         char format[16];
-        if (store_dataset_files(dataset, data_file, sizeof data_file, format, sizeof format, NULL, 0, e)) return -1;
+        if (store_dataset_files(t_project, dataset, data_file, sizeof data_file, format, sizeof format, NULL, 0, e)) return -1;
     }
     if (new_only && !data_file[0] && nmz_net_knows_item(net, "") < 0)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT,

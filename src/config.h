@@ -12,10 +12,12 @@
 typedef struct server_config {
     /* [network] */
     char bind[64];
-    int port, max_connections, idle_timeout_s, handshake_timeout_s;
+    int port, max_connections, idle_timeout_s, handshake_timeout_s, heartbeat_s;
     /* [auth] */
     int auth_enabled;
-    char tokens_file[CFG_PATH];
+    char mode[8]; /* tokens | users | both (DESIGN S28) */
+    char tokens_file[CFG_PATH], accounts_file[CFG_PATH];
+    int password_iterations, max_failures, lockout_s, ip_max_failures;
     /* [compute] */
     char backend[8];
     int cuda_device, cpu_threads, max_vram_mb;
@@ -23,14 +25,16 @@ typedef struct server_config {
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], dataset_roots[2048];
     char default_save[8];
     int allow_server, allow_client, max_model_mb, quota_per_user_mb, client_model_hours;
+    char dataset_retention[64], model_retention[64], client_model_retention[64];
     /* [jobs] */
-    int max_concurrent, queue_size, keep_finished_hours;
+    int max_concurrent, queue_size, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
+    char jobs_dir[CFG_PATH];
     /* [limits] */
     int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs;
     /* [trace] */
     int trace_enabled, trace_max_events;
     /* [logging] */
-    char log_level[8], log_file[CFG_PATH];
+    char log_level[8], log_file[CFG_PATH], audit_file[CFG_PATH];
     /* where the values came from */
     char files[2][CFG_PATH]; /* the config files read ("" = none) */
     int n_files;

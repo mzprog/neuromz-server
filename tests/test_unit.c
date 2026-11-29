@@ -179,35 +179,46 @@ static void test_paths(void) {
     plat_write_file(file, "1,2,3\n", 6);
     plat_write_file("test_unit_outside.csv", "1,2,3\n", 6);
     plat_realpath(root, g_srv.cfg.dataset_roots, sizeof g_srv.cfg.dataset_roots);
+    plat_join(g_srv.cfg.accounts_file, sizeof g_srv.cfg.accounts_file, base, "accounts.json");
+    plat_join(g_srv.cfg.jobs_dir, sizeof g_srv.cfg.jobs_dir, base, "jobs");
+    g_srv.cfg.audit_file[0] = '\0';
+    plat_remove(g_srv.cfg.accounts_file);
     log_open("", LOG_ERROR);
+    CHECK(settings_init(err, sizeof err) == 0);
+    CHECK(accounts_init(err, sizeof err) == 0);
     CHECK(store_init(err, sizeof err) == 0);
+    memset(&u, 0, sizeof u);
     snprintf(u.name, sizeof u.name, "tester");
     u.perms = PERM_READ | PERM_TRAIN;
+    u.legacy = 1;
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
-    CHECK(store_register_dataset("ok", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) == 0);
-    CHECK(store_register_dataset("up", &u, "../test_unit_outside.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
-    CHECK(store_register_dataset("up2", &u, "mnist/../../test_unit_outside.csv", "csv", NULL, 0, NULL, &w, &e) != 0);
-    CHECK(store_register_dataset("abs", &u, "/etc/passwd", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
-    CHECK(store_register_dataset("drive", &u, "C:/Windows/win.ini", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
-    CHECK(store_register_dataset("back", &u, "mnist\\a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
-    CHECK(store_register_dataset("none", &u, "mnist/nope.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_NOT_FOUND);
-    CHECK(store_register_dataset("../x", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset("..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset("nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset("data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
-    CHECK(store_put_dataset("data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
-    CHECK(store_put_dataset("data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "ok", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) == 0);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "up", &u, "../test_unit_outside.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "up2", &u, "mnist/../../test_unit_outside.csv", "csv", NULL, 0, NULL, &w, &e) != 0);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "abs", &u, "/etc/passwd", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "drive", &u, "C:/Windows/win.ini", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "back", &u, "mnist\\a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "none", &u, "mnist/nope.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_NOT_FOUND);
+    CHECK(store_register_dataset(DEFAULT_PROJECT, "../x", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
     {
         user other;
+        memset(&other, 0, sizeof other);
         snprintf(other.name, sizeof other.name, "mallory");
         other.perms = PERM_READ | PERM_TRAIN;
-        CHECK(store_delete_dataset("data1", &other, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
+        other.legacy = 1;
+        CHECK(store_delete_dataset(DEFAULT_PROJECT, "data1", &other, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
     }
-    CHECK(store_delete_dataset("data1", &u, &e) == 0);
-    CHECK(store_delete_dataset("ok", &u, &e) == 0 && plat_exists(file)); /* a registered file stays */
+    CHECK(store_delete_dataset(DEFAULT_PROJECT, "data1", &u, &e) == 0);
+    CHECK(store_delete_dataset(DEFAULT_PROJECT, "ok", &u, &e) == 0 && plat_exists(file)); /* a registered file stays */
     nmzp_buf_free(&b);
     store_shutdown();
+    accounts_shutdown();
     plat_remove(file);
     plat_remove("test_unit_outside.csv");
 }

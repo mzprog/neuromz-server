@@ -67,6 +67,21 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = tokens;
     argv[a++] = "--log-file";
     argv[a++] = g_log;
+    { /* every file of the server's in the test's directory, none in the state directory */
+        static char acc[1200], jobs[1200], audit[1200], p1[1100], p2[1100], p3[1100];
+        path_in(p1, sizeof p1, "accounts.json");
+        path_in(p2, sizeof p2, "jobs");
+        path_in(p3, sizeof p3, "audit.log");
+        snprintf(acc, sizeof acc, "auth.accounts_file=%s", p1);
+        snprintf(jobs, sizeof jobs, "jobs.dir=%s", p2);
+        snprintf(audit, sizeof audit, "logging.audit_file=%s", p3);
+        argv[a++] = "--set";
+        argv[a++] = acc;
+        argv[a++] = "--set";
+        argv[a++] = jobs;
+        argv[a++] = "--set";
+        argv[a++] = audit;
+    }
     argv[a++] = "--set";
     argv[a++] = "jobs.max_concurrent=2";
     argv[a++] = "--set";
@@ -824,7 +839,7 @@ static void t_restart(void) {
     }
     nmzp_val_free(v);
     CHECK(v1 >= 1 && v1 == v2, "with its version (%lld, then %lld)", v1, v2);
-    CHECK(model_storage("it-client", st, sizeof st) != 0, "a client model does not survive a restart");
+    CHECK(model_storage("it-client", st, sizeof st) == 0 && !strcmp(st, "client"), "a client model survives a restart (its retention decides)");
     v = get("datasets.describe", "name", "it-xor");
     CHECK(v != NULL, "datasets survive a restart");
     nmzp_val_free(v);

@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifndef PATH_MAX
@@ -496,6 +497,51 @@ int plat_stderr_is_terminal(void) {
     return _isatty(_fileno(stderr)) != 0;
 #else
     return isatty(STDERR_FILENO) != 0;
+#endif
+}
+
+int plat_read_password(const char *prompt, char *out, size_t n) {
+    size_t len;
+    int ok;
+#if defined(_WIN32)
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    int tty = _isatty(_fileno(stdin)) && GetConsoleMode(in, &mode);
+    if (tty) {
+        fprintf(stderr, "%s", prompt);
+        SetConsoleMode(in, mode & ~(DWORD)ENABLE_ECHO_INPUT);
+    }
+    ok = fgets(out, (int)n, stdin) != NULL;
+    if (tty) {
+        SetConsoleMode(in, mode);
+        fprintf(stderr, "\n");
+    }
+#else
+    struct termios old, quiet;
+    int tty = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &old) == 0;
+    if (tty) {
+        fprintf(stderr, "%s", prompt);
+        quiet = old;
+        quiet.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
+    }
+    ok = fgets(out, (int)n, stdin) != NULL;
+    if (tty) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+        fprintf(stderr, "\n");
+    }
+#endif
+    if (!ok) return -1;
+    len = strlen(out);
+    while (len && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
+    return 0;
+}
+
+int plat_stdin_is_terminal(void) {
+#if defined(_WIN32)
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
 #endif
 }
 

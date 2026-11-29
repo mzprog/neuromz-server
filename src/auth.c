@@ -217,7 +217,12 @@ int auth_verify(const unsigned char key_id[8], const unsigned char ns[32], const
         found = ok && found < 0 ? i : found;
     }
     if (found >= 0) {
-        if (u) *u = g_tokens[found].u;
+        if (u) {
+            *u = g_tokens[found].u;
+            u->legacy = 1; /* a tokens-file entry: no account; its permissions are its role in "default" */
+            snprintf(u->via, sizeof u->via, "hmac-sha256");
+            snprintf(u->project, sizeof u->project, "%s", DEFAULT_PROJECT);
+        }
         if (key) memcpy(key, g_tokens[found].hash, 32);
     }
     plat_unlock(&g_mu);
@@ -237,3 +242,16 @@ void auth_free(void) {
 }
 
 int auth_count(void) { return g_n; }
+
+int auth_entry(int i, char *name, size_t n, unsigned *perms, unsigned char key[32]) {
+    int r = -1;
+    plat_lock(&g_mu);
+    if (i >= 0 && i < g_n) {
+        snprintf(name, n, "%s", g_tokens[i].u.name);
+        *perms = g_tokens[i].u.perms;
+        memcpy(key, g_tokens[i].hash, 32);
+        r = 0;
+    }
+    plat_unlock(&g_mu);
+    return r;
+}

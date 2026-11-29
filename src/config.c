@@ -38,10 +38,33 @@ static const key k_keys[] = {
      "that want to stay send PING)."},
     {"network", "handshake_timeout_s", T_INT, "10", 1, 3600, NULL, F(handshake_timeout_s),
      "Seconds a client has to send its HELLO after the greeting."},
+    {"network", "heartbeat_s", T_INT, "5", 1, 300, NULL, F(heartbeat_s),
+     "Told to clients in WELCOME: the server answers a PING within this many seconds while the\n"
+     "connection lives, so a client that hears nothing for a few times as long knows the\n"
+     "connection is lost (TCP keepalive is on as well)."},
     {"auth", "enabled", T_BOOL, "true", 0, 0, NULL, F(auth_enabled),
      "Require a token: the client proves it holds one in the handshake (HMAC-SHA256 over the\n"
      "server's nonce), without sending it. If the tokens file does not exist and the server\n"
      "runs in a console, it creates the file with one admin token and prints the token once."},
+    {"auth", "mode", T_ENUM, "tokens", 0, 0, "tokens|users|both", F(mode),
+     "tokens: the tokens file only (as before). users: user accounts with passwords (the password\n"
+     "never travels: PBKDF2 and a challenge and response) and their API tokens; the tokens file\n"
+     "is imported once (each token becomes a user of the project \"default\", see the README).\n"
+     "both: accounts, their API tokens and the tokens file. users and both need an admin first:\n"
+     "`neuromz-server --create-admin NAME`."},
+    {"auth", "accounts_file", T_STR, "@accounts", 0, 0, NULL, F(accounts_file),
+     "Users (salts and verifiers, never passwords), API tokens (hashed), projects, members and\n"
+     "their settings: JSON, written atomically. Readable by the server's account only."},
+    {"auth", "password_iterations", T_INT, "600000", 4096, 10000000, NULL, F(password_iterations),
+     "PBKDF2-HMAC-SHA256 iterations for new and changed passwords (clients derive the key; the\n"
+     "server never runs PBKDF2 at login). 600000 is OWASP's 2023 figure for this hash."},
+    {"auth", "max_failures", T_INT, "5", 1, 1000, NULL, F(max_failures),
+     "Failed logins for one user name (existing or not) before it is locked for lockout_s."},
+    {"auth", "lockout_s", T_INT, "300", 1, 86400, NULL, F(lockout_s),
+     "How long a user name, or an address, stays locked after too many failures (doubling\n"
+     "for each lockout in a row, at most a day). Locks live in memory: a restart clears them."},
+    {"auth", "ip_max_failures", T_INT, "20", 1, 100000, NULL, F(ip_max_failures),
+     "Failed handshakes from one address (any user, any token) before it is locked too."},
     {"auth", "tokens_file", T_STR, "@tokens", 0, 0, NULL, F(tokens_file),
      "One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-\n"
      "separated), the token as sha256:HEX (preferred) or plain text. `neuromz-server\n"
@@ -68,12 +91,32 @@ static const key k_keys[] = {
     {"storage", "quota_per_user_mb", T_INT, "0", 0, 100000000, NULL, F(quota_per_user_mb),
      "Storage per user (their models and datasets), in MiB; 0 = no quota."},
     {"storage", "client_model_hours", T_INT, "24", 1, 100000, NULL, F(client_model_hours),
-     "How long a save=client model is kept after its last use."},
+     "How long a save=client model is kept after its last use, when client_model_retention is\n"
+     "empty (then it is ttl:client_model_hours). Client models survive restarts."},
+    {"storage", "dataset_retention", T_STR, "keep", 0, 0, NULL, F(dataset_retention),
+     "When datasets are deleted: keep, or any of delete_after_training (once no job uses it and\n"
+     "one trained on it), ttl:HOURS (since its last use), comma-separated. The server-wide\n"
+     "policy: users and projects may only make it stricter (settings.set)."},
+    {"storage", "model_retention", T_STR, "keep", 0, 0, NULL, F(model_retention),
+     "When stored (save=server) models are deleted: keep, or any of downloaded (after a whole\n"
+     "download), ttl:HOURS (since last use)."},
+    {"storage", "client_model_retention", T_STR, "", 0, 0, NULL, F(client_model_retention),
+     "When save=client models are deleted: downloaded, ttl:HOURS or both (whichever comes\n"
+     "first); empty = ttl:client_model_hours."},
     {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
     {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
      "Jobs that may wait; more get queue_full."},
     {"jobs", "keep_finished_hours", T_INT, "24", 0, 100000, NULL, F(keep_finished_hours),
-     "How long finished jobs (and their results) stay listed. Jobs are not kept across restarts."},
+     "How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir)."},
+    {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
+     "Where jobs and batches are kept (one file each), so the queue survives a restart."},
+    {"jobs", "resume_interrupted", T_BOOL, "true", 0, 0, NULL, F(resume_interrupted),
+     "After a restart, queue a job that was running again by itself when that is safe (its model\n"
+     "and data unchanged since it started: the result is the one it would have had). Otherwise\n"
+     "it is interrupted, and `jobs.retry` runs it again."},
+    {"jobs", "gpu_minutes_per_day", T_INT, "0", 0, 1440000, NULL, F(gpu_minutes_per_day),
+     "GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over\n"
+     "it, device auto runs on the CPU and device cuda waits for the next day."},
     {"limits", "max_frame_mb", T_INT, "4", 1, 64, NULL, F(max_frame_mb),
      "The largest frame a client may send, in MiB: a request's arguments must fit in one\n"
      "frame (files and datasets travel in chunks and are bounded by max_upload_mb)."},
@@ -92,6 +135,9 @@ static const key k_keys[] = {
     {"logging", "file", T_STR, "", 0, 0, NULL, F(log_file),
      "Append the log to this file; empty = standard error (the Windows service: server.log in the\n"
      "state directory)."},
+    {"logging", "audit_file", T_STR, "@audit", 0, 0, NULL, F(audit_file),
+     "Logins (ok, failed, locked) and admin actions (users, tokens, projects, members, settings),\n"
+     "one logfmt line each; empty = only in the log."},
 };
 #define N_KEYS (sizeof k_keys / sizeof k_keys[0])
 
@@ -131,6 +177,9 @@ static void computed_default(const char *def, char *out, size_t n) {
     config_state_dir(st, sizeof st);
     if (!strcmp(def, "@models")) plat_join(out, n, st, "models");
     else if (!strcmp(def, "@datasets")) plat_join(out, n, st, "datasets");
+    else if (!strcmp(def, "@jobs")) plat_join(out, n, st, "jobs");
+    else if (!strcmp(def, "@accounts")) plat_join(out, n, st, "accounts.json");
+    else if (!strcmp(def, "@audit")) plat_join(out, n, st, "audit.log");
     else if (!strcmp(def, "@tokens"))
         plat_tokens_file(out, n, st);
     else

@@ -1,13 +1,19 @@
-/* store.c — models and datasets on disk.
+/* store.c — models and datasets on disk, by project (DESIGN S9, S29, S31).
  *
- *   models_dir/NAME.nmz + NAME.meta.json     server models (survive restarts)
- *   models_dir/.client/NAME.nmz              client models (memory index only;
- *                                            the directory is emptied at start)
- *   datasets_dir/NAME.data + NAME.meta.json  uploaded datasets
- *   datasets_dir/NAME.meta.json              datasets registered by path
+ *   models_dir/NAME.nmz + NAME.meta.json         project "default", server models
+ *   models_dir/.projects/P/NAME.nmz + ...         project P
+ *   models_dir/.client/[.projects/P/]NAME.nmz     client models, with their
+ *                                                 .meta.json (they survive restarts)
+ *   datasets_dir/[.projects/P/]NAME.data + NAME.meta.json   uploaded datasets
+ *   datasets_dir/[.projects/P/]NAME.meta.json               datasets registered by path
+ *
+ * The project "default" keeps the directories of a store from before
+ * projects, so an older store is the project "default" as it is: nothing
+ * moves. A project's directory starts with ".", which no model, dataset or
+ * project name may, so names and directories never collide.
  *
  * Names are checked by nmzp_name_valid before they become file names (no
- * separators, no "..", no device names), so a path is always the directory
+ * separators, no "..", no device names), so a path is always a directory
  * plus a safe name (decision S9). Files are written whole to a temporary
  * name and renamed into place under the store's lock, so readers see the
  * old or the new version, never half of one. The .meta.json files are the
@@ -15,7 +21,14 @@
  * description as the encoded members of its model object (desc_mp, hex),
  * so a listing never loads a model. An older store (the HTTP server's,
  * its descriptions in JSON) is described afresh from the .nmz files at
- * start-up. */
+ * start-up.
+ *
+ * Quotas: a project's usage against its quota_mb (system → owner →
+ * project), and a user's (what they created, in every project) against
+ * theirs (system → user). Retention (S31) is applied by store_sweep, once a
+ * minute: ttl:H after the last use, downloaded after a whole download,
+ * delete_after_training once a job trained on a dataset and none uses it.
+ * Settings are read before the store's lock is taken, never under it. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,8 +36,8 @@
 #include "server.h"
 
 typedef struct mrec {
-    char name[65], owner[64], storage[8], busy[24];
-    long long created, updated, last_used, size;
+    char project[65], name[65], owner[65], storage[8], busy[24];
+    long long created, updated, last_used, size, downloaded;
     long version;
     unsigned char *desc, *desc_short; /* work_describe's members as an encoded map (full / short) */
     size_t desc_n, desc_short_n;
@@ -32,9 +45,10 @@ typedef struct mrec {
 } mrec;
 
 typedef struct drec {
-    char name[65], owner[64], format[16], labels[65], sha256[65], source[8];
+    char project[65], name[65], owner[65], format[16], labels[65], sha256[65], source[8];
     char rel[CFG_PATH], file[CFG_PATH]; /* registered: the path as given and as resolved */
-    long long size, created;
+    long long size, created, last_used, trained;
+    int in_use; /* queued or running jobs that read it */
     struct drec *next;
 } drec;
 
@@ -43,14 +57,27 @@ static mrec *g_models;
 static drec *g_sets;
 static char g_client_dir[CFG_PATH];
 
-static long long usage_mb_bytes(const char *owner);
-
 /* ------------------------------------------------------------- paths */
 
+/* base for "default", base/.projects/P for another project */
+static int proj_dir(const char *base, const char *project, char *out, size_t n) {
+    char sub[96];
+    if (!strcmp(project, DEFAULT_PROJECT)) {
+        snprintf(out, n, "%s", base);
+        return strlen(base) < n ? 0 : -1;
+    }
+    snprintf(sub, sizeof sub, ".projects%c%s", PLAT_SEP, project);
+    return plat_join(out, n, base, sub);
+}
+
+static int model_dir(const mrec *m, char *out, size_t n) {
+    return proj_dir(strcmp(m->storage, "client") ? g_srv.cfg.models_dir : g_client_dir, m->project, out, n);
+}
+
 static int model_path(const mrec *m, char *out, size_t n) {
-    char file[80];
+    char dir[CFG_PATH], file[80];
     snprintf(file, sizeof file, "%s.nmz", m->name);
-    return plat_join(out, n, strcmp(m->storage, "client") ? g_srv.cfg.models_dir : g_client_dir, file);
+    return model_dir(m, dir, sizeof dir) || plat_join(out, n, dir, file);
 }
 
 static int meta_path(const char *dir, const char *name, char *out, size_t n) {
@@ -59,21 +86,105 @@ static int meta_path(const char *dir, const char *name, char *out, size_t n) {
     return plat_join(out, n, dir, file);
 }
 
-static mrec *find_model(const char *name) {
+static int set_dir(const char *project, char *out, size_t n) { return proj_dir(g_srv.cfg.datasets_dir, project, out, n); }
+
+static mrec *find_model(const char *project, const char *name) {
     mrec *m;
     for (m = g_models; m; m = m->next)
-        if (!strcmp(m->name, name)) return m;
+        if (!strcmp(m->name, name) && !strcmp(m->project, project)) return m;
     return NULL;
 }
 
-static drec *find_set(const char *name) {
+static drec *find_set(const char *project, const char *name) {
     drec *d;
     for (d = g_sets; d; d = d->next)
-        if (!strcmp(d->name, name)) return d;
+        if (!strcmp(d->name, name) && !strcmp(d->project, project)) return d;
     return NULL;
 }
 
-static int may_change(const user *u, const char *owner) { return (u->perms & PERM_ADMIN) || !strcmp(u->name, owner); }
+/* the owner of a thing, its project's owner, or an admin may change it */
+static int may_change(const user *u, const char *project, const char *owner) {
+    return (u->perms & PERM_ADMIN) || !strcmp(u->name, owner) || accounts_role(project, u) >= ROLE_OWNER;
+}
+
+/* ------------------------------------------------------------ usage */
+
+static long long project_usage(const char *project) { /* lock held */
+    long long total = 0;
+    mrec *m;
+    drec *d;
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->project, project)) total += m->size;
+    for (d = g_sets; d; d = d->next)
+        if (!strcmp(d->project, project) && !strcmp(d->source, "upload")) total += d->size;
+    return total;
+}
+
+static long long owner_usage(const char *owner) { /* lock held */
+    long long total = 0;
+    mrec *m;
+    drec *d;
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->owner, owner)) total += m->size;
+    for (d = g_sets; d; d = d->next)
+        if (!strcmp(d->owner, owner) && !strcmp(d->source, "upload")) total += d->size;
+    return total;
+}
+
+long long store_project_usage(const char *project) {
+    long long r;
+    plat_lock(&g_mu);
+    r = project_usage(project);
+    plat_unlock(&g_mu);
+    return r;
+}
+
+long long store_owner_usage(const char *owner) {
+    long long r;
+    plat_lock(&g_mu);
+    r = owner_usage(owner);
+    plat_unlock(&g_mu);
+    return r;
+}
+
+int store_project_count(const char *project) {
+    int n = 0;
+    mrec *m;
+    drec *d;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) n += !strcmp(m->project, project);
+    for (d = g_sets; d; d = d->next) n += !strcmp(d->project, project);
+    plat_unlock(&g_mu);
+    return n;
+}
+
+/* the quotas a write must fit: read before the lock (settings take the accounts lock) */
+typedef struct quota {
+    long long project_bytes, owner_bytes; /* 0 = unlimited */
+    long project_mb, owner_mb;
+} quota;
+
+static void quota_of(const char *project, const char *owner, quota *q) {
+    setting_value pv, uv;
+    settings_of_project(project, SET_QUOTA_MB, &pv);
+    settings_of_user(owner, SET_QUOTA_MB, &uv);
+    q->project_mb = atol(pv.value);
+    q->owner_mb = atol(uv.value);
+    q->project_bytes = (long long)q->project_mb << 20;
+    q->owner_bytes = (long long)q->owner_mb << 20;
+}
+
+/* adding `add` bytes (replacing `old` bytes of the same owner and project): 0 = fits (lock held) */
+static int quota_fits(const quota *q, const char *project, const char *owner, long long add, long long old, api_error *e,
+                      const char *what) {
+    if (q->project_bytes && project_usage(project) - old + add > q->project_bytes)
+        return api_fail(e, NMZP_E_QUOTA_EXCEEDED, "%s (%.1f MiB) would exceed project %s's quota of %ld MiB (%.1f MiB used)",
+                        what, add / 1048576.0, project, q->project_mb, project_usage(project) / 1048576.0);
+    if (q->owner_bytes && owner_usage(owner) - old + add > q->owner_bytes)
+        return api_fail(e, NMZP_E_QUOTA_EXCEEDED, "%s (%.1f MiB) would exceed %s's quota of %ld MiB (%.1f MiB used)", what,
+                        add / 1048576.0, owner, q->owner_mb, owner_usage(owner) / 1048576.0);
+    return 0;
+}
 
 /* --------------------------------------------------------- metadata */
 
@@ -141,37 +252,55 @@ static unsigned char *unhex(const char *h, size_t *n) {
 static void write_model_meta(const mrec *m) {
     nmzp_buf b;
     nmzp_jw w;
-    char path[CFG_PATH];
-    if (strcmp(m->storage, "server") || meta_path(g_srv.cfg.models_dir, m->name, path, sizeof path)) return;
+    char dir[CFG_PATH], path[CFG_PATH];
+    if (model_dir(m, dir, sizeof dir) || meta_path(dir, m->name, path, sizeof path)) return;
     nmzp_buf_init(&b);
     nmzp_jw_init(&w, &b);
     nmzp_jw_obj(&w);
     nmzp_jw_kstr(&w, "owner", m->owner);
     nmzp_jw_kint(&w, "created", m->created);
     nmzp_jw_kint(&w, "updated", m->updated);
+    nmzp_jw_kint(&w, "last_used", m->last_used);
     nmzp_jw_kint(&w, "version", m->version);
+    if (m->downloaded) nmzp_jw_kint(&w, "downloaded", m->downloaded);
     if (m->desc) hex_member(&w, "desc_mp", m->desc, m->desc_n); /* the members of the model object, encoded */
     if (m->desc_short) hex_member(&w, "desc_short_mp", m->desc_short, m->desc_short_n);
     nmzp_jw_end_obj(&w);
     if (!b.oom && plat_write_file(path, b.data, b.len))
-        log_line(LOG_ERROR, "store", "model=%s message=%s", m->name, log_quote("cannot write the metadata"));
+        log_line(LOG_ERROR, "store", "project=%s model=%s message=%s", m->project, m->name, log_quote("cannot write the metadata"));
     nmzp_buf_free(&b);
+}
+
+static void remove_model_files(const mrec *m) {
+    char dir[CFG_PATH], p[CFG_PATH];
+    if (!model_path(m, p, sizeof p)) plat_remove(p);
+    if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, p, sizeof p)) plat_remove(p);
+}
+
+static void free_model(mrec *m) {
+    free(m->desc);
+    free(m->desc_short);
+    free(m);
 }
 
 /* ---------------------------------------------------------- start-up */
 
+typedef struct scan {
+    char project[65], storage[8], dir[CFG_PATH];
+} scan;
+
 static void load_model_meta(const char *file, void *ud) {
+    const scan *sc = (const scan *)ud;
     char path[CFG_PATH], name[80], nmz[CFG_PATH];
     size_t n = strlen(file) - strlen(".meta.json"), len;
     char *text;
     nmzp_json *j;
     mrec *m;
     double d;
-    (void)ud;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!nmzp_name_valid(name) || plat_join(path, sizeof path, g_srv.cfg.models_dir, file)) return;
+    if (!nmzp_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
     if (!(text = plat_read_file(path, 64u << 20, &len))) return;
     j = nmzp_json_parse(text, len, 64, NULL, 0);
     free(text);
@@ -180,12 +309,15 @@ static void load_model_meta(const char *file, void *ud) {
         log_line(LOG_WARN, "store", "file=%s message=%s", log_quote(path), log_quote("unreadable metadata: skipped"));
         return;
     }
+    snprintf(m->project, sizeof m->project, "%s", sc->project);
     snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
     snprintf(m->owner, sizeof m->owner, "%s", nmzp_json_get_str(j, "owner") ? nmzp_json_get_str(j, "owner") : "admin");
-    snprintf(m->storage, sizeof m->storage, "server");
+    snprintf(m->storage, sizeof m->storage, "%s", sc->storage);
     if (nmzp_json_get_num(j, "created", &d)) m->created = (long long)d;
     if (nmzp_json_get_num(j, "updated", &d)) m->updated = (long long)d;
     if (nmzp_json_get_num(j, "version", &d)) m->version = (long)d;
+    if (nmzp_json_get_num(j, "downloaded", &d)) m->downloaded = (long long)d;
+    m->last_used = nmzp_json_get_num(j, "last_used", &d) ? (long long)d : m->updated;
     m->desc = unhex(nmzp_json_get_str(j, "desc_mp"), &m->desc_n);
     m->desc_short = unhex(nmzp_json_get_str(j, "desc_short_mp"), &m->desc_short_n);
     nmzp_json_free(j);
@@ -199,30 +331,28 @@ static void load_model_meta(const char *file, void *ud) {
     }
     if (m->size < 0 || !m->desc) {
         log_line(LOG_WARN, "store", "model=%s message=%s", m->name, log_quote("metadata without its .nmz file: skipped"));
-        free(m->desc);
-        free(m->desc_short);
-        free(m);
+        free_model(m);
         return;
     }
-    m->last_used = m->updated;
     m->next = g_models;
     g_models = m;
 }
 
 /* a .nmz without metadata (copied in by hand): adopt it, owner admin */
 static void adopt_model(const char *file, void *ud) {
+    const scan *sc = (const scan *)ud;
     char name[80], path[CFG_PATH];
     size_t n = strlen(file) - 4;
     nmz_net *net = NULL;
     api_error e;
     mrec *m;
-    (void)ud;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!nmzp_name_valid(name) || find_model(name)) return;
-    if (plat_join(path, sizeof path, g_srv.cfg.models_dir, file) || work_load(path, &net, &e)) return;
+    if (!nmzp_name_valid(name) || find_model(sc->project, name)) return;
+    if (plat_join(path, sizeof path, sc->dir, file) || work_load(path, &net, &e)) return;
     if ((m = calloc(1, sizeof *m)) != NULL) {
+        snprintf(m->project, sizeof m->project, "%s", sc->project);
         snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
         snprintf(m->owner, sizeof m->owner, "admin");
         snprintf(m->storage, sizeof m->storage, "server");
@@ -234,23 +364,36 @@ static void adopt_model(const char *file, void *ud) {
         m->next = g_models;
         g_models = m;
         write_model_meta(m);
-        log_line(LOG_INFO, "store", "model=%s message=%s", name, log_quote("adopted a model file without metadata"));
+        log_line(LOG_INFO, "store", "project=%s model=%s message=%s", sc->project, name,
+                 log_quote("adopted a model file without metadata"));
     }
     nmz_net_free(net);
 }
 
+/* a client model without metadata: one of a server from before they were kept */
+static void wipe_stray_client(const char *file, void *ud) {
+    const scan *sc = (const scan *)ud;
+    char name[80], path[CFG_PATH];
+    size_t n = strlen(file) - 4;
+    if (n == 0 || n >= sizeof name) return;
+    memcpy(name, file, n);
+    name[n] = '\0';
+    if (find_model(sc->project, name)) return;
+    if (!plat_join(path, sizeof path, sc->dir, file)) plat_remove(path);
+}
+
 static void load_set_meta(const char *file, void *ud) {
+    const scan *sc = (const scan *)ud;
     char path[CFG_PATH], name[80];
     size_t n = strlen(file) - strlen(".meta.json"), len;
     char *text;
     nmzp_json *j;
     drec *d;
     double v;
-    (void)ud;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!nmzp_name_valid(name) || plat_join(path, sizeof path, g_srv.cfg.datasets_dir, file)) return;
+    if (!nmzp_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
     if (!(text = plat_read_file(path, 1u << 20, &len))) return;
     j = nmzp_json_parse(text, len, 16, NULL, 0);
     free(text);
@@ -258,6 +401,7 @@ static void load_set_meta(const char *file, void *ud) {
         nmzp_json_free(j);
         return;
     }
+    snprintf(d->project, sizeof d->project, "%s", sc->project);
     snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
 #define S(field, key, def)                                                                                             \
     snprintf(d->field, sizeof d->field, "%s", nmzp_json_get_str(j, key) ? nmzp_json_get_str(j, key) : def)
@@ -271,11 +415,13 @@ static void load_set_meta(const char *file, void *ud) {
 #undef S
     if (nmzp_json_get_num(j, "size", &v)) d->size = (long long)v;
     if (nmzp_json_get_num(j, "created", &v)) d->created = (long long)v;
+    d->last_used = nmzp_json_get_num(j, "last_used", &v) ? (long long)v : d->created;
+    if (nmzp_json_get_num(j, "trained", &v)) d->trained = (long long)v;
     nmzp_json_free(j);
     if (!strcmp(d->source, "upload")) {
         char data[96];
         snprintf(data, sizeof data, "%s.data", name);
-        plat_join(d->file, sizeof d->file, g_srv.cfg.datasets_dir, data);
+        plat_join(d->file, sizeof d->file, sc->dir, data);
     }
     if (!plat_exists(d->file)) {
         log_line(LOG_WARN, "store", "dataset=%s message=%s", name, log_quote("its file is missing: skipped"));
@@ -286,21 +432,28 @@ static void load_set_meta(const char *file, void *ud) {
     g_sets = d;
 }
 
-static void wipe_client(const char *file, void *ud) {
-    char path[CFG_PATH];
+static void load_project(const char *project, void *ud) {
+    scan sc;
     (void)ud;
-    if (!plat_join(path, sizeof path, g_client_dir, file)) plat_remove(path);
-}
-
-static void count_models(int *n, int *ns) {
-    mrec *m;
-    *n = *ns = 0;
-    for (m = g_models; m; m = m->next) (*n)++, *ns += !strcmp(m->storage, "server");
+    snprintf(sc.project, sizeof sc.project, "%s", project);
+    snprintf(sc.storage, sizeof sc.storage, "server");
+    if (!proj_dir(g_srv.cfg.models_dir, project, sc.dir, sizeof sc.dir) && plat_is_dir(sc.dir)) {
+        plat_list_dir(sc.dir, ".meta.json", load_model_meta, &sc);
+        plat_list_dir(sc.dir, ".nmz", adopt_model, &sc);
+    }
+    snprintf(sc.storage, sizeof sc.storage, "client");
+    if (!proj_dir(g_client_dir, project, sc.dir, sizeof sc.dir) && plat_is_dir(sc.dir)) {
+        plat_list_dir(sc.dir, ".meta.json", load_model_meta, &sc);
+        plat_list_dir(sc.dir, ".nmz", wipe_stray_client, &sc);
+    }
+    if (!set_dir(project, sc.dir, sizeof sc.dir) && plat_is_dir(sc.dir)) plat_list_dir(sc.dir, ".meta.json", load_set_meta, &sc);
 }
 
 int store_init(char *err, size_t errn) {
-    int nm, ns, nd = 0;
+    int nm = 0, nd = 0;
+    mrec *m;
     drec *d;
+    user all;
     if (plat_mkdirs(g_srv.cfg.models_dir) || plat_mkdirs(g_srv.cfg.datasets_dir)) {
         snprintf(err, errn, "cannot create %s or %s", g_srv.cfg.models_dir, g_srv.cfg.datasets_dir);
         return -1;
@@ -309,29 +462,22 @@ int store_init(char *err, size_t errn) {
         snprintf(err, errn, "cannot create %s", g_client_dir);
         return -1;
     }
-    plat_list_dir(g_client_dir, ".nmz", wipe_client, NULL); /* client models do not survive a restart */
-    plat_list_dir(g_srv.cfg.models_dir, ".meta.json", load_model_meta, NULL);
-    plat_list_dir(g_srv.cfg.models_dir, ".nmz", adopt_model, NULL);
-    plat_list_dir(g_srv.cfg.datasets_dir, ".meta.json", load_set_meta, NULL);
-    count_models(&nm, &ns);
+    memset(&all, 0, sizeof all);
+    all.perms = PERM_READ | PERM_TRAIN | PERM_ADMIN; /* every project */
+    accounts_each_project(&all, load_project, NULL);
+    for (m = g_models; m; m = m->next) nm++;
     for (d = g_sets; d; d = d->next) nd++;
     log_line(LOG_INFO, "store", "models=%d datasets=%d models_dir=%s datasets_dir=%s", nm, nd,
              log_quote(g_srv.cfg.models_dir), log_quote(g_srv.cfg.datasets_dir));
     return 0;
 }
 
-void store_shutdown(void) {
+void store_shutdown(void) { /* client models stay (with their metadata): their retention decides */
     plat_lock(&g_mu);
     while (g_models) {
         mrec *m = g_models;
         g_models = m->next;
-        if (!strcmp(m->storage, "client")) {
-            char p[CFG_PATH];
-            if (!model_path(m, p, sizeof p)) plat_remove(p);
-        }
-        free(m->desc);
-        free(m->desc_short);
-        free(m);
+        free_model(m);
     }
     while (g_sets) {
         drec *d = g_sets;
@@ -343,61 +489,95 @@ void store_shutdown(void) {
 
 /* ------------------------------------------------------------ models */
 
-static void model_object(const mrec *m, int full, nmzp_mw *w) {
+static long long expiry(const mrec *m, const retention *r) {
+    if (!(r->conds & RET_TTL)) return 0;
+    return m->last_used + (long long)r->ttl_hours * 3600;
+}
+
+static void model_object(const mrec *m, int full, const retention *r, nmzp_mw *w) {
+    long long exp = r ? expiry(m, r) : 0;
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "name", m->name);
+    nmzp_mw_kstr(w, "project", m->project);
     nmzp_mw_kstr(w, "owner", m->owner);
     nmzp_mw_kstr(w, "storage", m->storage);
     nmzp_mw_kint(w, "version", m->version);
     nmzp_mw_kint(w, "created", m->created);
     nmzp_mw_kint(w, "updated", m->updated);
-    if (!strcmp(m->storage, "client")) {
-        nmzp_mw_kint(w, "expires", m->last_used + (long long)g_srv.cfg.client_model_hours * 3600);
-    } else {
-        nmzp_mw_knil(w, "expires");
-    }
+    if (exp) nmzp_mw_kint(w, "expires", exp);
+    else nmzp_mw_knil(w, "expires");
+    if (r && (r->conds & RET_DOWNLOADED)) nmzp_mw_kbool(w, "deleted_when_downloaded", 1);
     nmzp_mw_kint(w, "size", m->size);
     if (m->busy[0]) nmzp_mw_kstr(w, "training_job", m->busy);
     if (full ? m->desc : m->desc_short) nmzp_mw_members(w, full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n);
     nmzp_mw_end_map(w);
 }
 
-int store_model_json(const char *name, int full, nmzp_mw *w, api_error *e) {
-    mrec *m;
-    plat_lock(&g_mu);
-    m = find_model(name);
-    if (m) model_object(m, full, w);
-    plat_unlock(&g_mu);
-    return m ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s'", name);
+static void retentions(const char *project, retention *stored, retention *client) {
+    settings_retention(project, SET_MODEL_RETENTION, stored);
+    settings_retention(project, SET_CLIENT_RETENTION, client);
 }
 
-void store_models_json(nmzp_mw *w) {
+int store_model_json(const char *project, const char *name, int full, nmzp_mw *w, api_error *e) {
     mrec *m;
+    retention rs, rc;
+    retentions(project, &rs, &rc);
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m) model_object(m, full, strcmp(m->storage, "client") ? &rs : &rc, w);
+    plat_unlock(&g_mu);
+    return m ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+}
+
+static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+void store_models_json(const char *project, const char *cursor, long limit, nmzp_mw *w) {
+    mrec *m;
+    const char **names = NULL;
+    size_t n = 0, i, shown = 0;
+    retention rs, rc;
+    retentions(project, &rs, &rc);
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) n += !strcmp(m->project, project);
+    names = calloc(n ? n : 1, sizeof *names);
+    n = 0;
+    for (m = g_models; names && m; m = m->next)
+        if (!strcmp(m->project, project)) names[n++] = m->name;
+    if (names) qsort(names, n, sizeof *names, cmp_str);
     nmzp_mw_map(w);
     nmzp_mw_key(w, "items");
     nmzp_mw_arr(w);
-    plat_lock(&g_mu);
-    for (m = g_models; m; m = m->next) model_object(m, 0, w);
-    plat_unlock(&g_mu);
+    for (i = 0; names && i < n; i++) {
+        if (cursor && strcmp(names[i], cursor) <= 0) continue;
+        if ((long)shown == limit) break;
+        m = find_model(project, names[i]);
+        model_object(m, 0, strcmp(m->storage, "client") ? &rs : &rc, w);
+        shown++;
+    }
     nmzp_mw_end_arr(w);
+    nmzp_mw_kstr(w, "next", names && i < n && (long)shown == limit ? names[i - 1] : NULL);
+    nmzp_mw_kint(w, "total", (long long)n);
     nmzp_mw_end_map(w);
+    plat_unlock(&g_mu);
+    free(names);
 }
 
-int store_model_exists(const char *name) {
+int store_model_exists(const char *project, const char *name) {
     int r;
     plat_lock(&g_mu);
-    r = find_model(name) != NULL;
+    r = find_model(project, name) != NULL;
     plat_unlock(&g_mu);
     return r;
 }
 
-int store_model_file(const char *name, char *path, size_t n, long *version, char *storage, api_error *e) {
+int store_model_file(const char *project, const char *name, char *path, size_t n, long *version, char *storage,
+                     api_error *e) {
     mrec *m;
     int r = 0;
     plat_lock(&g_mu);
-    m = find_model(name);
+    m = find_model(project, name);
     if (!m) {
-        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s'", name);
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
     } else {
         model_path(m, path, n);
         if (version) *version = m->version;
@@ -408,12 +588,23 @@ int store_model_file(const char *name, char *path, size_t n, long *version, char
     return r;
 }
 
-int store_model_claim(const char *name, const char *job, api_error *e) {
+void store_model_downloaded(const char *project, const char *name, long version) {
+    mrec *m;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m && m->version == version) {
+        m->downloaded = nmzp_now();
+        write_model_meta(m);
+    }
+    plat_unlock(&g_mu);
+}
+
+int store_model_claim(const char *project, const char *name, const char *job, api_error *e) {
     mrec *m;
     int r = 0;
     plat_lock(&g_mu);
-    m = find_model(name);
-    if (!m) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s'", name);
+    m = find_model(project, name);
+    if (!m) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
     else if (m->busy[0] && strcmp(m->busy, job))
         r = api_fail(e, NMZP_E_CONFLICT, "model '%s' is being trained by job %s", name, m->busy);
     else
@@ -422,17 +613,17 @@ int store_model_claim(const char *name, const char *job, api_error *e) {
     return r;
 }
 
-void store_model_unclaim(const char *name, const char *job) {
+void store_model_unclaim(const char *project, const char *name, const char *job) {
     mrec *m;
     plat_lock(&g_mu);
-    m = find_model(name);
+    m = find_model(project, name);
     if (m && !strcmp(m->busy, job)) m->busy[0] = '\0';
     plat_unlock(&g_mu);
 }
 
-int store_put_model(const char *name, const user *u, const char *storage, nmz_net *net, int replace,
+int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
                     const char *busy_job, int *created, api_error *e) {
-    char tmp[CFG_PATH], final[CFG_PATH], tname[160];
+    char tmp[CFG_PATH], final[CFG_PATH], tname[160], dir[CFG_PATH];
     unsigned char *desc = NULL, *desc_short = NULL;
     size_t desc_n = 0, desc_short_n = 0;
     unsigned char rnd[6];
@@ -441,18 +632,20 @@ int store_put_model(const char *name, const user *u, const char *storage, nmz_ne
     mrec *m, probe;
     int r = 0, is_new = 0;
     nmz_status s;
+    quota q;
     if (created) *created = 0;
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid model name", name);
     /* the new file, written next to its final place */
     memset(&probe, 0, sizeof probe);
+    snprintf(probe.project, sizeof probe.project, "%s", project);
     snprintf(probe.name, sizeof probe.name, "%s", name);
     snprintf(probe.storage, sizeof probe.storage, "%s", storage);
     nmzp_random(rnd, sizeof rnd);
     nmzp_hex(rnd, sizeof rnd, hex);
     snprintf(tname, sizeof tname, ".%s.%s.tmp", name, hex);
-    if (plat_join(tmp, sizeof tmp, strcmp(storage, "client") ? g_srv.cfg.models_dir : g_client_dir, tname) ||
-        model_path(&probe, final, sizeof final))
+    if (model_dir(&probe, dir, sizeof dir) || plat_join(tmp, sizeof tmp, dir, tname) || model_path(&probe, final, sizeof final))
         return api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
+    if (plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if ((s = nmz_net_save(net, tmp)) != NMZ_OK) {
         plat_remove(tmp);
         return api_lib_fail(e, s, "saving the model");
@@ -471,46 +664,50 @@ int store_put_model(const char *name, const user *u, const char *storage, nmz_ne
         free(desc_short);
         return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
+    {
+        char owner[65];
+        plat_lock(&g_mu);
+        m = find_model(project, name);
+        snprintf(owner, sizeof owner, "%s", m ? m->owner : u->name);
+        plat_unlock(&g_mu);
+        quota_of(project, owner, &q);
+    }
     plat_lock(&g_mu);
-    m = find_model(name);
+    m = find_model(project, name);
     if (m && replace == 0) {
-        r = api_fail(e, NMZP_E_CONFLICT, "a model named '%s' exists (\"overwrite\": true replaces it)", name);
+        r = api_fail(e, NMZP_E_CONFLICT, "a model named '%s' exists in project %s (\"overwrite\": true replaces it)", name, project);
     } else if (!m && replace == 2) {
         r = api_fail(e, NMZP_E_NOT_FOUND, "the model '%s' was deleted while it trained", name);
-    } else if (m && !may_change(u, m->owner) && replace != 2) {
+    } else if (m && replace != 2 && !may_change(u, project, m->owner)) {
         r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", name, m->owner);
     } else if (m && m->busy[0] && (!busy_job || strcmp(m->busy, busy_job))) {
         r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", name, m->busy);
-    } else if (g_srv.cfg.quota_per_user_mb > 0 &&
-               usage_mb_bytes(m ? m->owner : u->name) - (m ? m->size : 0) + size >
-                   (long long)g_srv.cfg.quota_per_user_mb << 20) {
-        r = api_fail(e, NMZP_E_QUOTA_EXCEEDED, "storing this model (%.1f MiB) would exceed the quota of %d MiB",
-                     size / 1048576.0, g_srv.cfg.quota_per_user_mb);
+    } else {
+        r = quota_fits(&q, project, m ? m->owner : u->name, size, m ? m->size : 0, e, "storing this model");
     }
     if (!r && !m) {
         if (!(m = calloc(1, sizeof *m))) {
             r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
         } else {
+            snprintf(m->project, sizeof m->project, "%s", project);
             snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
             snprintf(m->owner, sizeof m->owner, "%s", u->name);
+            snprintf(m->storage, sizeof m->storage, "%s", storage);
             m->created = nmzp_now();
             is_new = 1;
         }
     }
     if (!r) {
-        char old[CFG_PATH] = "";
-        if (!is_new && strcmp(m->storage, storage)) model_path(m, old, sizeof old); /* it moves to the other area */
+        mrec old_place = *m;
+        int moves = !is_new && strcmp(m->storage, storage); /* it moves to the other area */
         if (plat_rename_replace(tmp, final)) {
             r = api_fail(e, NMZP_E_INTERNAL, "cannot store the model file");
             if (is_new) free(m);
         } else {
-            if (old[0]) {
-                char meta[CFG_PATH];
-                plat_remove(old);
-                if (!meta_path(g_srv.cfg.models_dir, name, meta, sizeof meta)) plat_remove(meta);
-            }
+            if (moves) remove_model_files(&old_place);
             snprintf(m->storage, sizeof m->storage, "%s", storage);
             m->updated = m->last_used = nmzp_now();
+            m->downloaded = 0; /* a new version: not downloaded yet */
             m->version++;
             m->size = size;
             free(m->desc);
@@ -535,66 +732,31 @@ int store_put_model(const char *name, const user *u, const char *storage, nmz_ne
     return r;
 }
 
-int store_delete_model(const char *name, const user *u, api_error *e) {
+int store_delete_model(const char *project, const char *name, const user *u, api_error *e) {
     mrec **pp, *m;
     int r = 0;
     plat_lock(&g_mu);
-    for (pp = &g_models; *pp && strcmp((*pp)->name, name); pp = &(*pp)->next) {
+    for (pp = &g_models; *pp && (strcmp((*pp)->name, name) || strcmp((*pp)->project, project)); pp = &(*pp)->next) {
     }
     m = *pp;
-    if (!m) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s'", name);
-    else if (!may_change(u, m->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", name, m->owner);
+    if (!m) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+    else if (!may_change(u, project, m->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", name, m->owner);
     else if (m->busy[0]) r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", name, m->busy);
     else {
-        char p[CFG_PATH];
-        if (!model_path(m, p, sizeof p)) plat_remove(p);
-        if (!strcmp(m->storage, "server") && !meta_path(g_srv.cfg.models_dir, name, p, sizeof p)) plat_remove(p);
+        remove_model_files(m);
         *pp = m->next;
-        free(m->desc);
-        free(m->desc_short);
-        free(m);
+        free_model(m);
     }
     plat_unlock(&g_mu);
     return r;
 }
 
-void store_sweep(long long now) {
-    mrec **pp = &g_models;
-    plat_lock(&g_mu);
-    while (*pp) {
-        mrec *m = *pp;
-        if (!strcmp(m->storage, "client") && !m->busy[0] &&
-            now > m->last_used + (long long)g_srv.cfg.client_model_hours * 3600) {
-            char p[CFG_PATH];
-            if (!model_path(m, p, sizeof p)) plat_remove(p);
-            log_line(LOG_INFO, "store", "model=%s message=%s", m->name, log_quote("a client model expired"));
-            *pp = m->next;
-            free(m->desc);
-            free(m->desc_short);
-            free(m);
-            continue;
-        }
-        pp = &m->next;
-    }
-    plat_unlock(&g_mu);
-}
-
 /* ---------------------------------------------------------- datasets */
 
-static long long usage_mb_bytes(const char *owner) { /* lock held */
-    long long total = 0;
-    mrec *m;
-    drec *d;
-    for (m = g_models; m; m = m->next)
-        if (!strcmp(m->owner, owner)) total += m->size;
-    for (d = g_sets; d; d = d->next)
-        if (!strcmp(d->owner, owner) && !strcmp(d->source, "upload")) total += d->size;
-    return total;
-}
-
-static void dataset_object(const drec *d, nmzp_mw *w) {
+static void dataset_object(const drec *d, const retention *r, nmzp_mw *w) {
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "name", d->name);
+    nmzp_mw_kstr(w, "project", d->project);
     nmzp_mw_kstr(w, "owner", d->owner);
     nmzp_mw_kstr(w, "format", d->format);
     nmzp_mw_kint(w, "size", d->size);
@@ -604,14 +766,17 @@ static void dataset_object(const drec *d, nmzp_mw *w) {
     if (!strcmp(d->source, "path")) nmzp_mw_kstr(w, "path", d->rel);
     if (d->labels[0]) nmzp_mw_kstr(w, "labels", d->labels);
     else nmzp_mw_knil(w, "labels");
+    if (r && (r->conds & RET_TTL)) nmzp_mw_kint(w, "expires", d->last_used + (long long)r->ttl_hours * 3600);
+    else nmzp_mw_knil(w, "expires");
+    if (r && (r->conds & RET_AFTER_TRAINING)) nmzp_mw_kbool(w, "deleted_after_training", 1);
     nmzp_mw_end_map(w);
 }
 
 static void write_set_meta(const drec *d) {
     nmzp_buf b;
     nmzp_jw w;
-    char path[CFG_PATH];
-    if (meta_path(g_srv.cfg.datasets_dir, d->name, path, sizeof path)) return;
+    char dir[CFG_PATH], path[CFG_PATH];
+    if (set_dir(d->project, dir, sizeof dir) || meta_path(dir, d->name, path, sizeof path)) return;
     nmzp_buf_init(&b);
     nmzp_jw_init(&w, &b);
     nmzp_jw_obj(&w);
@@ -622,6 +787,8 @@ static void write_set_meta(const drec *d) {
     nmzp_jw_kstr(&w, "source", d->source);
     nmzp_jw_kint(&w, "size", d->size);
     nmzp_jw_kint(&w, "created", d->created);
+    nmzp_jw_kint(&w, "last_used", d->last_used);
+    if (d->trained) nmzp_jw_kint(&w, "trained", d->trained);
     if (!strcmp(d->source, "path")) {
         nmzp_jw_kstr(&w, "path", d->rel);
         nmzp_jw_kstr(&w, "file", d->file);
@@ -629,6 +796,12 @@ static void write_set_meta(const drec *d) {
     nmzp_jw_end_obj(&w);
     if (!b.oom) plat_write_file(path, b.data, b.len);
     nmzp_buf_free(&b);
+}
+
+static void remove_set_files(const drec *d) {
+    char dir[CFG_PATH], p[CFG_PATH];
+    if (!strcmp(d->source, "upload")) plat_remove(d->file);
+    if (!set_dir(d->project, dir, sizeof dir) && !meta_path(dir, d->name, p, sizeof p)) plat_remove(p);
 }
 
 static int check_format(const char *format, const char *labels, api_error *e) {
@@ -642,15 +815,17 @@ static int check_format(const char *format, const char *labels, api_error *e) {
 /* insert or replace d (lock held); 0 = ok */
 static int put_set(drec *d, const user *u, int overwrite, int *created, api_error *e) {
     drec **pp;
-    for (pp = &g_sets; *pp && strcmp((*pp)->name, d->name); pp = &(*pp)->next) {
+    for (pp = &g_sets; *pp && (strcmp((*pp)->name, d->name) || strcmp((*pp)->project, d->project)); pp = &(*pp)->next) {
     }
     if (*pp && !overwrite)
-        return api_fail(e, NMZP_E_CONFLICT, "a dataset named '%s' exists (\"overwrite\": true replaces it)", d->name);
-    if (*pp && !may_change(u, (*pp)->owner))
+        return api_fail(e, NMZP_E_CONFLICT, "a dataset named '%s' exists in project %s (\"overwrite\": true replaces it)", d->name,
+                        d->project);
+    if (*pp && !may_change(u, d->project, (*pp)->owner))
         return api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", d->name, (*pp)->owner);
     if (*pp) {
         drec *old = *pp;
         snprintf(d->owner, sizeof d->owner, "%s", old->owner);
+        d->in_use = old->in_use;
         d->next = old->next;
         *pp = d;
         free(old);
@@ -664,16 +839,20 @@ static int put_set(drec *d, const user *u, int overwrite, int *created, api_erro
     return 0;
 }
 
-int store_put_dataset(const char *name, const user *u, const char *format, const char *labels, const void *data,
-                      size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e) {
-    char tmp[CFG_PATH], final[CFG_PATH], file[96], tname[160], hex[13];
+int store_put_dataset(const char *project, const char *name, const user *u, const char *format, const char *labels,
+                      const void *data, size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e) {
+    char tmp[CFG_PATH], final[CFG_PATH], file[96], tname[160], hex[13], dir[CFG_PATH];
     unsigned char rnd[6];
-    drec *d;
+    drec *d, *old;
     int r;
+    quota q;
+    retention rt;
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
     if (check_format(format, labels, e)) return -1;
     if (!n) return api_fail(e, NMZP_E_BAD_REQUEST, "the dataset is empty");
+    if (set_dir(project, dir, sizeof dir) || plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    snprintf(d->project, sizeof d->project, "%s", project);
     snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
     snprintf(d->owner, sizeof d->owner, "%s", u->name);
     snprintf(d->format, sizeof d->format, "%s", format);
@@ -681,13 +860,12 @@ int store_put_dataset(const char *name, const user *u, const char *format, const
     snprintf(d->source, sizeof d->source, "upload");
     nmzp_sha256_hex(data, n, d->sha256);
     d->size = (long long)n;
-    d->created = nmzp_now();
+    d->created = d->last_used = nmzp_now();
     snprintf(file, sizeof file, "%s.data", name);
     nmzp_random(rnd, sizeof rnd);
     nmzp_hex(rnd, sizeof rnd, hex);
     snprintf(tname, sizeof tname, ".%s.%s.tmp", name, hex);
-    if (plat_join(final, sizeof final, g_srv.cfg.datasets_dir, file) ||
-        plat_join(tmp, sizeof tmp, g_srv.cfg.datasets_dir, tname)) {
+    if (plat_join(final, sizeof final, dir, file) || plat_join(tmp, sizeof tmp, dir, tname)) {
         free(d);
         return api_fail(e, NMZP_E_INTERNAL, "the dataset path is too long");
     }
@@ -702,41 +880,23 @@ int store_put_dataset(const char *name, const user *u, const char *format, const
             return api_fail(e, NMZP_E_INTERNAL, "cannot write the dataset");
         }
     }
+    quota_of(project, u->name, &q);
+    settings_retention(project, SET_DATASET_RETENTION, &rt);
     plat_lock(&g_mu);
-    if (g_srv.cfg.quota_per_user_mb > 0) {
-        drec *old = find_set(name);
-        long long have = usage_mb_bytes(u->name) - (old && !strcmp(old->owner, u->name) ? old->size : 0);
-        if (have + (long long)n > (long long)g_srv.cfg.quota_per_user_mb << 20) {
-            plat_unlock(&g_mu);
-            plat_remove(tmp);
-            free(d);
-            return api_fail(e, NMZP_E_QUOTA_EXCEEDED, "this upload (%.1f MiB) would exceed the quota of %d MiB",
-                            n / 1048576.0, g_srv.cfg.quota_per_user_mb);
-        }
-    }
-    {
-        drec *old = find_set(name);
-        if (old && !overwrite) {
-            plat_unlock(&g_mu);
-            plat_remove(tmp);
-            free(d);
-            return api_fail(e, NMZP_E_CONFLICT, "a dataset named '%s' exists (\"overwrite\": true replaces it)", name);
-        }
-        if (old && !may_change(u, old->owner)) {
-            plat_unlock(&g_mu);
-            plat_remove(tmp);
-            free(d);
-            return api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", name, old->owner);
-        }
-    }
-    if (plat_rename_replace(tmp, final)) {
+    old = find_set(project, name);
+    r = quota_fits(&q, project, u->name, (long long)n, old && !strcmp(old->owner, u->name) ? old->size : 0, e, "this upload");
+    if (!r && old && !overwrite)
+        r = api_fail(e, NMZP_E_CONFLICT, "a dataset named '%s' exists in project %s (\"overwrite\": true replaces it)", name, project);
+    if (!r && old && !may_change(u, project, old->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", name, old->owner);
+    if (!r && plat_rename_replace(tmp, final)) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the dataset");
+    if (r) {
         plat_unlock(&g_mu);
         plat_remove(tmp);
         free(d);
-        return api_fail(e, NMZP_E_INTERNAL, "cannot store the dataset");
+        return -1;
     }
     r = put_set(d, u, 1, created, e);
-    if (!r && w) dataset_object(d, w);
+    if (!r && w) dataset_object(d, &rt, w);
     plat_unlock(&g_mu);
     return r;
 }
@@ -776,17 +936,21 @@ static int resolve_rooted(const char *rel, char *out, size_t n, api_error *e) {
     return api_fail(e, NMZP_E_NOT_FOUND, "no file '%s' under the allowed dataset roots", rel);
 }
 
-int store_register_dataset(const char *name, const user *u, const char *rel_path, const char *format,
+int store_register_dataset(const char *project, const char *name, const user *u, const char *rel_path, const char *format,
                            const char *labels, int overwrite, int *created, nmzp_mw *w, api_error *e) {
     drec *d;
     int r;
+    char dir[CFG_PATH];
+    retention rt;
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
     if (check_format(format, labels, e)) return -1;
+    if (set_dir(project, dir, sizeof dir) || plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     if (resolve_rooted(rel_path, d->file, sizeof d->file, e)) {
         free(d);
         return -1;
     }
+    snprintf(d->project, sizeof d->project, "%s", project);
     snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
     snprintf(d->owner, sizeof d->owner, "%s", u->name);
     snprintf(d->format, sizeof d->format, "%s", format);
@@ -794,55 +958,75 @@ int store_register_dataset(const char *name, const user *u, const char *rel_path
     snprintf(d->source, sizeof d->source, "path");
     snprintf(d->rel, sizeof d->rel, "%s", rel_path);
     d->size = plat_file_size(d->file);
-    d->created = nmzp_now();
+    d->created = d->last_used = nmzp_now();
     { /* the hash of a registered file (read once) */
         size_t n;
         char *data = plat_read_file(d->file, (size_t)1 << 32, &n);
         if (data) nmzp_sha256_hex(data, n, d->sha256);
         free(data);
     }
+    settings_retention(project, SET_DATASET_RETENTION, &rt);
     plat_lock(&g_mu);
     r = put_set(d, u, overwrite, created, e);
     if (r) free(d);
-    else if (w) dataset_object(d, w);
+    else if (w) dataset_object(d, &rt, w);
     plat_unlock(&g_mu);
     return r;
 }
 
-int store_dataset_json(const char *name, nmzp_mw *w, api_error *e) {
+int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_error *e) {
     drec *d;
+    retention rt;
+    settings_retention(project, SET_DATASET_RETENTION, &rt);
     plat_lock(&g_mu);
-    d = find_set(name);
-    if (d) dataset_object(d, w);
+    d = find_set(project, name);
+    if (d) dataset_object(d, &rt, w);
     plat_unlock(&g_mu);
-    return d ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s'", name);
+    return d ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s' in project %s", name, project);
 }
 
-void store_datasets_json(nmzp_mw *w) {
+void store_datasets_json(const char *project, const char *cursor, long limit, nmzp_mw *w) {
     drec *d;
+    const char **names = NULL;
+    size_t n = 0, i, shown = 0;
+    retention rt;
+    settings_retention(project, SET_DATASET_RETENTION, &rt);
+    plat_lock(&g_mu);
+    for (d = g_sets; d; d = d->next) n += !strcmp(d->project, project);
+    names = calloc(n ? n : 1, sizeof *names);
+    n = 0;
+    for (d = g_sets; names && d; d = d->next)
+        if (!strcmp(d->project, project)) names[n++] = d->name;
+    if (names) qsort(names, n, sizeof *names, cmp_str);
     nmzp_mw_map(w);
     nmzp_mw_key(w, "items");
     nmzp_mw_arr(w);
-    plat_lock(&g_mu);
-    for (d = g_sets; d; d = d->next) dataset_object(d, w);
-    plat_unlock(&g_mu);
+    for (i = 0; names && i < n; i++) {
+        if (cursor && strcmp(names[i], cursor) <= 0) continue;
+        if ((long)shown == limit) break;
+        dataset_object(find_set(project, names[i]), &rt, w);
+        shown++;
+    }
     nmzp_mw_end_arr(w);
+    nmzp_mw_kstr(w, "next", names && i < n && (long)shown == limit ? names[i - 1] : NULL);
+    nmzp_mw_kint(w, "total", (long long)n);
     nmzp_mw_end_map(w);
+    plat_unlock(&g_mu);
+    free(names);
 }
 
-int store_delete_dataset(const char *name, const user *u, api_error *e) {
+int store_delete_dataset(const char *project, const char *name, const user *u, api_error *e) {
     drec **pp, *d;
     int r = 0;
     plat_lock(&g_mu);
-    for (pp = &g_sets; *pp && strcmp((*pp)->name, name); pp = &(*pp)->next) {
+    for (pp = &g_sets; *pp && (strcmp((*pp)->name, name) || strcmp((*pp)->project, project)); pp = &(*pp)->next) {
     }
     d = *pp;
-    if (!d) r = api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s'", name);
-    else if (!may_change(u, d->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", name, d->owner);
+    if (!d) r = api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s' in project %s", name, project);
+    else if (!may_change(u, project, d->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", name, d->owner);
+    else if (d->in_use) r = api_fail(e, NMZP_E_CONFLICT, "the dataset '%s' is used by %d queued or running job(s)", name, d->in_use);
     else {
-        char p[CFG_PATH];
-        if (!strcmp(d->source, "upload")) plat_remove(d->file);
-        if (!meta_path(g_srv.cfg.datasets_dir, name, p, sizeof p)) plat_remove(p);
+        remove_set_files(d);
         *pp = d->next;
         free(d);
     }
@@ -850,27 +1034,28 @@ int store_delete_dataset(const char *name, const user *u, api_error *e) {
     return r;
 }
 
-int store_dataset_files(const char *name, char *path, size_t n, char *format, size_t fn, char *labels_path, size_t ln,
-                        api_error *e) {
+int store_dataset_files(const char *project, const char *name, char *path, size_t n, char *format, size_t fn,
+                        char *labels_path, size_t ln, api_error *e) {
     drec *d, *l = NULL;
     int r = 0;
     if (labels_path && ln) labels_path[0] = '\0';
     plat_lock(&g_mu);
-    d = find_set(name);
+    d = find_set(project, name);
     if (!d) {
-        r = api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s'", name);
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s' in project %s", name, project);
     } else {
+        d->last_used = nmzp_now();
         snprintf(path, n, "%s", d->file);
         snprintf(format, fn, "%s", d->format);
         if (!strcmp(d->format, "idx-images")) {
             if (d->labels[0]) {
-                l = find_set(d->labels);
+                l = find_set(project, d->labels);
             } else { /* the conventional name: ...images... -> ...labels... */
                 char guess[80];
                 const char *at = strstr(d->name, "images");
                 if (at && strlen(d->name) < sizeof guess) {
                     snprintf(guess, sizeof guess, "%.*slabels%s", (int)(at - d->name), d->name, at + 6);
-                    l = find_set(guess);
+                    l = find_set(project, guess);
                 }
             }
             if (!l || strcmp(l->format, "idx-labels"))
@@ -884,4 +1069,169 @@ int store_dataset_files(const char *name, char *path, size_t n, char *format, si
     }
     plat_unlock(&g_mu);
     return r;
+}
+
+void store_dataset_use(const char *project, const char *name, int delta, int trained) {
+    drec *d;
+    plat_lock(&g_mu);
+    d = find_set(project, name);
+    if (d) {
+        d->in_use += delta;
+        if (d->in_use < 0) d->in_use = 0;
+        if (trained) {
+            d->trained = nmzp_now();
+            write_set_meta(d);
+        }
+    }
+    plat_unlock(&g_mu);
+}
+
+/* ------------------------------------------------------------ projects */
+
+int store_project_purge(const char *project, api_error *e) {
+    mrec **pm;
+    drec **pd;
+    int busy = 0;
+    plat_lock(&g_mu);
+    for (pm = &g_models; *pm; pm = &(*pm)->next) busy |= !strcmp((*pm)->project, project) && (*pm)->busy[0];
+    if (busy) {
+        plat_unlock(&g_mu);
+        return api_fail(e, NMZP_E_CONFLICT, "a model of project '%s' is being trained", project);
+    }
+    for (pm = &g_models; *pm;) {
+        mrec *m = *pm;
+        if (strcmp(m->project, project)) {
+            pm = &m->next;
+            continue;
+        }
+        remove_model_files(m);
+        *pm = m->next;
+        free_model(m);
+    }
+    for (pd = &g_sets; *pd;) {
+        drec *d = *pd;
+        if (strcmp(d->project, project)) {
+            pd = &d->next;
+            continue;
+        }
+        remove_set_files(d);
+        *pd = d->next;
+        free(d);
+    }
+    plat_unlock(&g_mu);
+    return 0;
+}
+
+/* ------------------------------------------------------------- retention */
+
+typedef struct pret {
+    char project[65];
+    retention model, client, set;
+} pret;
+
+/* the retention policies of every project with something in it, read before the lock */
+static pret *policies(int *n) {
+    mrec *m;
+    drec *d;
+    pret *p = NULL;
+    int i, cap = 0, k;
+    char (*names)[65] = NULL;
+    *n = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) cap++;
+    for (d = g_sets; d; d = d->next) cap++;
+    names = calloc((size_t)(cap ? cap : 1), sizeof *names);
+    for (m = g_models; names && m; m = m->next) {
+        for (k = 0; k < *n && strcmp(names[k], m->project); k++) {
+        }
+        if (k == *n) snprintf(names[(*n)++], 65, "%s", m->project);
+    }
+    for (d = g_sets; names && d; d = d->next) {
+        for (k = 0; k < *n && strcmp(names[k], d->project); k++) {
+        }
+        if (k == *n) snprintf(names[(*n)++], 65, "%s", d->project);
+    }
+    plat_unlock(&g_mu);
+    if (names) p = calloc((size_t)(*n ? *n : 1), sizeof *p);
+    for (i = 0; p && i < *n; i++) {
+        snprintf(p[i].project, sizeof p[i].project, "%s", names[i]);
+        settings_retention(names[i], SET_MODEL_RETENTION, &p[i].model);
+        settings_retention(names[i], SET_CLIENT_RETENTION, &p[i].client);
+        settings_retention(names[i], SET_DATASET_RETENTION, &p[i].set);
+    }
+    free(names);
+    if (!p) *n = 0;
+    return p;
+}
+
+static const pret *policy_of(const pret *p, int n, const char *project) {
+    int i;
+    for (i = 0; i < n; i++)
+        if (!strcmp(p[i].project, project)) return &p[i];
+    return NULL;
+}
+
+void store_sweep(long long now) {
+    int np;
+    pret *pol = policies(&np);
+    mrec **pp;
+    drec **pd;
+    plat_lock(&g_mu);
+    for (pp = &g_models; *pp;) {
+        mrec *m = *pp;
+        const pret *p = policy_of(pol, np, m->project);
+        const retention *r = p ? (strcmp(m->storage, "client") ? &p->model : &p->client) : NULL;
+        const char *why = NULL;
+        if (r && !m->busy[0]) {
+            if ((r->conds & RET_TTL) && now > m->last_used + (long long)r->ttl_hours * 3600) why = "unused for its ttl";
+            else if ((r->conds & RET_DOWNLOADED) && m->downloaded) why = "downloaded";
+        }
+        if (why) {
+            remove_model_files(m);
+            log_line(LOG_INFO, "store", "project=%s model=%s storage=%s message=%s", m->project, m->name, m->storage,
+                     log_quote(why[0] == 'd' ? "retention: deleted after its download" : "retention: deleted, unused for its ttl"));
+            *pp = m->next;
+            free_model(m);
+            continue;
+        }
+        pp = &m->next;
+    }
+    for (pd = &g_sets; *pd;) {
+        drec *d = *pd;
+        const pret *p = policy_of(pol, np, d->project);
+        const char *why = NULL;
+        if (p && !d->in_use) {
+            if ((p->set.conds & RET_TTL) && now > d->last_used + (long long)p->set.ttl_hours * 3600) why = "unused for its ttl";
+            else if ((p->set.conds & RET_AFTER_TRAINING) && d->trained) why = "trained on";
+        }
+        if (why) {
+            remove_set_files(d);
+            log_line(LOG_INFO, "store", "project=%s dataset=%s message=%s", d->project, d->name,
+                     log_quote(why[0] == 't' && why[1] == 'r' ? "retention: deleted after training" : "retention: deleted, unused for its ttl"));
+            *pd = d->next;
+            free(d);
+            continue;
+        }
+        pd = &d->next;
+    }
+    plat_unlock(&g_mu);
+    free(pol);
+}
+
+int store_dataset_sha(const char *project, const char *name, char out[65]) {
+    drec *d;
+    plat_lock(&g_mu);
+    d = find_set(project, name);
+    if (d) snprintf(out, 65, "%s", d->sha256);
+    plat_unlock(&g_mu);
+    return d ? 0 : -1;
+}
+
+int store_model_version(const char *project, const char *name, long *version) {
+    mrec *m;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m) *version = m->version;
+    plat_unlock(&g_mu);
+    return m ? 0 : -1;
 }
