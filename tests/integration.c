@@ -954,6 +954,60 @@ static void t_resume(void) {
     free(csv);
 }
 
+
+/* jobs on one model run in order (S44); others' jobs run around them; a failed or cancelled job takes its
+ * model's later jobs with it */
+static void t_fifo(void) {
+    char a[24], b[24], c[24], o[24], st[24];
+    nmzp_val *v;
+    int k, saw_wait = 0, other_ran = 0;
+    long long f1 = 0, s2 = 0;
+    req r;
+    make_xor("it-fifo", NULL);
+    make_xor("it-fifo-other", NULL);
+    submit("it-fifo", "it-mid", 3000, 1, "cpu", a, sizeof a);  /* long: cancelled below */
+    submit("it-fifo", "it-mid", 2, 0, "cpu", b, sizeof b);     /* accepted, waits for a */
+    submit("it-fifo", "it-xor", 2, 0, "cpu", c, sizeof c);     /* waits for b */
+    submit("it-fifo-other", "it-xor", 2, 0, "cpu", o, sizeof o); /* another model: not held up */
+    CHECK(a[0] && b[0] && c[0] && o[0], "four jobs accepted, three on one model");
+    for (k = 0; k < 300 && !(saw_wait && other_ran); k++) {
+        v = get("jobs.status", "id", b);
+        if (nmzp_get_str(v, "waiting") && strstr(nmzp_get_str(v, "waiting"), a)) saw_wait = 1;
+        nmzp_val_free(v);
+        other_ran = !strcmp(job_state(o, st, sizeof st), "succeeded");
+        nmzp_sleep_ms(20);
+    }
+    CHECK(saw_wait, "the second job on the model says it waits for %s", a);
+    CHECK(other_ran, "another model's job ran meanwhile");
+    CHECK(!strcmp(job_state(b, st, sizeof st), "queued"), "the second job is still queued: %s", st);
+    begin(&r, "jobs.cancel");
+    nmzp_mw_kstr(&r.w, "id", a);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel the first");
+    nmzp_val_free(job_end(a));
+    v = job_end(b);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "cancelled") && strstr(str_err(v), a) && strstr(str_err(v), "was cancelled"),
+          "the waiting job is cancelled, naming %s: %s", a, v ? str_err(v) : "?");
+    nmzp_val_free(v);
+    v = job_end(c);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "cancelled"), "and the one after it");
+    nmzp_val_free(v);
+    /* in order: the second starts after the first ended, and the claim passes from one to the next */
+    submit("it-fifo", "it-mid", 20, 0, "cpu", a, sizeof a);
+    submit("it-fifo", "it-xor", 2, 0, "cpu", b, sizeof b);
+    v = job_end(b);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "the next job on the model ran after the first");
+    nmzp_get_int(v, "started", &s2);
+    nmzp_val_free(v);
+    v = get("jobs.status", "id", a);
+    nmzp_get_int(v, "finished", &f1);
+    CHECK(!strcmp(nmzp_get_str(v, "state"), "succeeded") && s2 >= f1, "the second started (%lld) after the first ended (%lld)",
+          s2, f1);
+    nmzp_val_free(v);
+    begin(&r, "models.delete"); /* the claim was given back at the end */
+    nmzp_mw_kstr(&r.w, "name", "it-fifo-other");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "a model is free once its queue is done");
+}
+
 static void t_gaps(void) {
     char id[24], id2[24], bid[24] = "", jid[24];
     req r;
@@ -1701,6 +1755,7 @@ int main(int argc, char **argv) {
     t_inflight();
     t_concurrent_jobs();
     t_gaps();
+    t_fifo();
     t_dataset_cache();
     t_cancel_queued();
     t_restart();

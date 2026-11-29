@@ -613,6 +613,20 @@ int store_model_claim(const char *project, const char *name, const char *job, ap
     return r;
 }
 
+/* the model's claim goes from one job straight to the next in its queue (S44): never unclaimed between */
+int store_model_handover(const char *project, const char *name, const char *from, const char *to) {
+    mrec *m;
+    int r = -1;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m && !strcmp(m->busy, from)) {
+        snprintf(m->busy, sizeof m->busy, "%s", to);
+        r = 0;
+    }
+    plat_unlock(&g_mu);
+    return r;
+}
+
 void store_model_unclaim(const char *project, const char *name, const char *job) {
     mrec *m;
     plat_lock(&g_mu);

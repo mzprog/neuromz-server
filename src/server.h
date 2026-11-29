@@ -193,6 +193,7 @@ int store_put_model(const char *project, const char *name, const user *u, const 
 int store_delete_model(const char *project, const char *name, const user *u, api_error *e);
 /* a job trains the model: 0 = marked busy; -1 = busy already (conflict) or missing */
 int store_model_claim(const char *project, const char *name, const char *job, api_error *e);
+int store_model_handover(const char *project, const char *name, const char *from, const char *to);
 void store_model_unclaim(const char *project, const char *name, const char *job);
 int store_model_exists(const char *project, const char *name);
 /* datasets */

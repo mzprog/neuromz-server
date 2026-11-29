@@ -596,6 +596,23 @@ S43. **An upload survives a dropped link** (PROTOCOL P67). A resumable
     resumed within 24 hours are deleted by the sweep (`plat_file_mtime`).
     Without `resume` an upload is as before.
 
+S44. **A queue per model.** `hold()` used to claim the model at submit and
+    refuse a second writer. A job's model queue is the set of earlier jobs on
+    the same project and model that have not ended (`model_ahead`): the
+    scheduler skips a job with one, saying "for jN (an earlier job on model
+    M)", and goes on to other jobs, so other models are not held up. A
+    writing job claims the model at submit when the claim is free (a reader
+    ahead holds none); otherwise the claim is handed straight from the
+    writer that ends to the next writer in the queue (`store_model_handover`,
+    one step under the store's lock, never released in between), and a job
+    that reaches the front unclaimed claims it then or fails with the reason.
+    `finish()` of a failed or cancelled job cancels the model's later queued
+    jobs, each with "job jN, ahead of it on model M, failed: ..." (which in
+    turn cancels the ones after it). After a restart the queue is the same:
+    jobs keep their numbers. Tested by `t_fifo` (waiting text, another
+    model's job running meanwhile, the cancel cascading, the order of start
+    and end, the model free at the end).
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for

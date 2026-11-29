@@ -15,6 +15,10 @@ server (protocol 1), 0.2 the first server of protocol 2.
 
 ### The remaining gaps of a study — 2026-11-29
 
+- **Jobs on one model queue in order** (S44): a later job waits for the
+  earlier ones ("waiting for j124") instead of being refused, other models'
+  jobs run around it, and a failed or cancelled job cancels the model's
+  later jobs with a reason naming it.
 - **The job state `preparing`** (S41): a job reads its model and data
   before it runs, with the time so far (`setup_s`) in its record and
   events; the GPU budget's clock starts when it computes, not before the

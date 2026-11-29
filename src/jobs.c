@@ -558,9 +558,45 @@ static void free_job(job *j) {
     free(j);
 }
 
+/* jobs on one model run in the order they came (S44): the nearest earlier job on j's model that has
+ * not finished, or NULL (lock held) */
+static job *model_ahead(const job *j) {
+    job *k, *best = NULL;
+    for (k = g_jobs; k; k = k->next)
+        if (k != j && k->seq < j->seq && (k->state == J_QUEUED || WORKING(k)) && !strcmp(k->project, j->project) &&
+            !strcmp(k->model, j->model) && (!best || k->seq > best->seq))
+            best = k;
+    return best;
+}
+
+/* the next job in j's model's queue: the earliest queued one after j (lock held) */
+static job *model_next(const job *j) {
+    job *k, *best = NULL;
+    for (k = g_jobs; k; k = k->next)
+        if (k != j && k->seq > j->seq && k->state == J_QUEUED && !strcmp(k->project, j->project) &&
+            !strcmp(k->model, j->model) && (!best || k->seq < best->seq))
+            best = k;
+    return best;
+}
+
+static int writes_model(const job *j, const char *storage) {
+    return !strcmp(j->type, "train") && (!strcmp(j->save, "server") || !strcmp(storage, "client"));
+}
+
 /* what the job held while it waited or ran: the model, its datasets */
 static void release(job *j) { /* lock held */
-    if (j->claimed) store_model_unclaim(j->project, j->model, j->id);
+    if (j->claimed) { /* handed to the next writer in the model's queue, or given up */
+        job *n = model_next(j);
+        char storage[8] = "", path[CFG_PATH];
+        long version;
+        api_error e;
+        memset(&e, 0, sizeof e);
+        if (n && !n->claimed && !store_model_file(n->project, n->model, path, sizeof path, &version, storage, &e) &&
+            writes_model(n, storage) && !store_model_handover(j->project, j->model, j->id, n->id))
+            n->claimed = 1;
+        else
+            store_model_unclaim(j->project, j->model, j->id);
+    }
     j->claimed = 0;
     if (j->uses_sets) {
         int trained = j->state == J_SUCCEEDED || (j->state == J_CANCELLED && j->batches_done > 0), k;
@@ -576,11 +612,22 @@ static void release(job *j) { /* lock held */
 }
 
 static void finish(job *j, int state) { /* lock held */
+    job *n;
     j->state = state;
     j->finished = nmzp_now();
     j->elapsed = j->t0 > 0 ? nmzp_clock() - j->t0 : 0;
     release(j);
     push_state(j, "end");
+    /* the model's later jobs counted on this one (a curriculum, then its shuffled run): they go too, saying why (S44) */
+    while ((state == J_FAILED || state == J_CANCELLED) && (n = model_next(j)) != NULL) {
+        snprintf(n->err_code, sizeof n->err_code, "cancelled");
+        snprintf(n->err_msg, sizeof n->err_msg, "job %s, ahead of it on model %s, %s%s%.500s", j->id, j->model,
+                 state == J_FAILED ? "failed" : "was cancelled", state == J_FAILED ? ": " : "",
+                 state == J_FAILED ? j->err_msg : "");
+        n->cancel = 1;
+        log_line(LOG_INFO, "job", "id=%s message=%s", n->id, log_quote(n->err_msg));
+        finish(n, J_CANCELLED); /* and the jobs after it, in turn */
+    }
 }
 
 static void fail_job(job *j, const api_error *e) { /* lock held */
@@ -1168,6 +1215,13 @@ static job *next_job(void) {
         long *t;
         if (j->state != J_QUEUED) continue;
         j->waiting[0] = '\0';
+        {
+            job *a = model_ahead(j);
+            if (a) { /* FIFO per model; other models' jobs are scheduled around it (S44) */
+                snprintf(j->waiting, sizeof j->waiting, "for %s (an earlier job on model %s)", a->id, j->model);
+                continue;
+            }
+        }
         if (j->retry_alone && g_running_gpu > 0) {
             snprintf(j->waiting, sizeof j->waiting, "for the GPU to be free (it ran out of memory beside other jobs)");
             continue;
@@ -1198,13 +1252,21 @@ static job *next_job(void) {
     return pick;
 }
 
+static int hold(job *j, api_error *e);
+
 static void worker(void *arg) {
     (void)arg;
     plat_lock(&g_mu);
     while (!g_stopping) {
         job *j = next_job();
+        api_error he;
         if (!j) {
             plat_cond_wait(&g_work, &g_mu, 1000);
+            continue;
+        }
+        memset(&he, 0, sizeof he);
+        if (!j->claimed && hold(j, &he)) { /* its turn on the model, and the model is not to be had (S44) */
+            fail_job(j, &he);
             continue;
         }
         j->state = J_PREPARING; /* the model and the data are read; run_job says when it computes (S41) */
@@ -1432,9 +1494,10 @@ static int hold(job *j, api_error *e) {
     char storage[8], path[CFG_PATH];
     long version;
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, e)) return -1;
-    if (!strcmp(j->type, "train") && (!strcmp(j->save, "server") || !strcmp(storage, "client")) && !j->claimed) {
-        if (store_model_claim(j->project, j->model, j->id, e)) return -1; /* only training writes the model */
-        j->claimed = 1;
+    if (writes_model(j, storage) && !j->claimed) { /* only training writes the model */
+        if (!store_model_claim(j->project, j->model, j->id, e)) j->claimed = 1;
+        else if (model_ahead(j)) memset(e, 0, sizeof *e); /* an earlier job holds it: it comes to j in turn (S44) */
+        else return -1;
     }
     if (!j->uses_sets) {
         int k;

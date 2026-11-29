@@ -390,6 +390,9 @@ and writes nothing for them, so they resume. Finished jobs stay listed for
 owners every one). A job is `preparing` while it reads its model and data
 (the time so far is in `jobs show`), then `running`; a GPU budget counts
 from there. Predict jobs report rows done, importance jobs passes.
+Jobs on one model run in the order they were submitted: a later one waits
+(`jobs show`: "waiting for j124"), and when an earlier one fails or is
+cancelled the later ones on that model are cancelled, saying which job.
 
 **Uploads resume.** The bytes of an upload the client marks resumable (the
 program does, against a server with `upload-resume`) are written to
