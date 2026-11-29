@@ -219,6 +219,11 @@ static void backend_mp(nmzp_mw *w, const char *name) {
     if (released) {
         nmzp_mw_kbool(w, "available", 1);
         nmzp_mw_kstr(w, "device", di.device);
+        if (di.cc_major > 0) { /* from the last look, like the total */
+            char cc[16];
+            snprintf(cc, sizeof cc, "%d.%d", di.cc_major, di.cc_minor);
+            nmzp_mw_kstr(w, "compute_capability", cc);
+        }
         nmzp_mw_kint(w, "memory_total_mb", (long long)(di.mem_total >> 20));
         nmzp_mw_knil(w, "memory_free_mb"); /* asking would start the device again */
         nmzp_mw_kint(w, "memory_limit_mb", (long long)(di.mem_limit >> 20));
