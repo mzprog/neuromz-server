@@ -9,7 +9,7 @@ server speaks; there is no HTTP any more); the library's are 1–172 in
 [neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/docs/DESIGN.md)
 (158: threads; 159: models described in words; 160: stopping). Decisions
 here are S1, S2, …; the code refers to them. S22–S27 are shared by every NeuroMZ
-repository. Records here that say "protocol 2" mean the NeuroMZ protocol,
+repository; S28–S35 are users, projects, settings and the queue. Records here that say "protocol 2" mean the NeuroMZ protocol,
 which is protocol 1 (the HTTP stage of early development never counts as a
 protocol version).
 
@@ -123,7 +123,9 @@ S9. **The store: names are file names, writes are atomic.** A model is
     written to a temporary name and renamed into place under the store's
     lock: readers see the old or the new model, never half. Client models
     (`save=client`) live in `models_dir/.client/`, indexed in memory only;
-    the directory is emptied at start. Registered paths are resolved
+    the directory is emptied at start. *(Since S29 and S31: by project, and
+    client models keep metadata and survive restarts; their retention
+    deletes them.)* Registered paths are resolved
     (links included) and must stay under a `dataset_roots` entry.
 
 S10. **Validate before the library.** The server checks everything it
@@ -165,7 +167,7 @@ S13. **Jobs live in memory.** The queue, running jobs and finished jobs
     already (S9), and a persistent job history would need a format,
     migration and clean-up for little gain yet. Recorded as the choice
     the brief left open; a history file can come later without a protocol
-    change.
+    change. *(Superseded by S32: jobs are kept on disk.)*
 
 S14. **Cancel through the library's callback.** A cancel sets a flag; the
     job's `on_batch` callback returns non-zero, and the library stops
@@ -173,7 +175,9 @@ S14. **Cancel through the library's callback.** A cancel sets a flag; the
     removed at once. A cancelled job writes the batches it finished by the
     save rules (protocol decision P7). On shutdown every running job is
     cancelled the same way, so a SIGTERM or a service stop takes at most a
-    batch.
+    batch. *(Since S32 a shutdown interrupts instead: the job stops after
+    its batch the same way but writes nothing, and resumes after the
+    restart.)*
 
 S15. **Services: systemd and a native Windows service.** Linux runs the
     foreground mode under systemd (`dist/neuromz-server.service`: its own
@@ -347,9 +351,136 @@ S27. **Before any push, `linux-check.sh` passes on Linux.** Nothing is
     local testing says. The script never reads the user's `client.conf`,
     so no check can reach a real server.
 
+## Users, projects, settings and the queue
+
+The phase of 2026-11-29 (protocol decisions P48–P54).
+
+S28. **Three authentication modes; accounts in one file.** `[auth] mode`:
+    `tokens` (the tokens file, as before: nothing changes for an existing
+    server), `users` (user accounts with passwords and their API tokens),
+    `both` (accounts and the tokens file). Users, their verifiers (salt,
+    iterations, StoredKey, ServerKey: protocol decision P48), API tokens
+    (their SHA-256, scope, expiry), projects, members and the settings of
+    users and projects live in one JSON file (`accounts_file`), written
+    whole and atomically on every change, readable by people; there are
+    tens of users, not thousands, and one file is one thing to back up and
+    protect. It also keeps the secret from which unknown names' fake salts
+    come (P49). The server never runs PBKDF2 at login; `--create-admin`
+    does, once, on the server's machine, with the password from the
+    terminal (twice, without echo, in `plat.c`) or a line of standard
+    input — never from the command line, where `ps` would show it.
+    Users mode does not start without an admin. Failed logins are counted
+    in memory per name and per address (5 and 20, `lockout_s` doubling per
+    lockout in a row, at most a day); a restart clears the locks, which is
+    the trade for not writing a file on every failure. Logins (ok, failed,
+    locked) and every admin action go to an audit log (`audit_file`), one
+    logfmt line each, and to the log.
+
+S29. **Projects are directories; "default" is the old store.** A project's
+    models and datasets live in `.projects/NAME/` under the models and
+    datasets directories (client models under `.client/`), and the project
+    `"default"` is the directories themselves: a store from before
+    projects is the project `"default"` without a file moved, and going
+    back to tokens mode leaves it readable. Names starting with `.` are not
+    valid names, so a project's directory can never be a model's or a
+    dataset's. **Migration**: in users or both mode the tokens file, when
+    it exists, is imported once (its names are remembered): each entry
+    becomes a user (an admin for an admin token) without a password, its
+    token one of that user's API tokens with the same key — so it keeps
+    working — and a member of `"default"` with the role its permissions
+    gave (train → trainer, read → reader, admin → owner). `"default"` is
+    owned by the first admin. In tokens mode every token is a member of
+    `"default"` by its permission. Every new user gets a project of their
+    own, their default; a deleted user's projects pass, with their data, to
+    the admin who deleted them, so deleting a user never deletes data.
+
+S30. **Settings: one table, three levels, the strictest wins.** The keys
+    (quota, concurrent and queued jobs, epochs, upload size, GPU minutes,
+    three retention policies) are a table in `settings.c`; the system
+    level is the configuration's values (`quota_per_user_mb`,
+    `max_concurrent`, `queue_size`, `max_epochs`, `max_upload_mb`,
+    `gpu_minutes_per_day`, the retention keys), users and projects store
+    their own in the accounts file, and a value is accepted only if it is
+    within the level above (P51). A project's chain runs through its owner
+    (so an admin's limit on a user also limits the user's projects);
+    what a request obeys is the stricter of its project's value and the
+    acting user's. A stored value that a later, stricter configuration
+    exceeds is ignored rather than rejected, so tightening the system never
+    breaks a start. Settings are read before the store's lock is taken,
+    never under it (the accounts' lock is taken after the store's and the
+    jobs' locks, never before them).
+
+S31. **Retention: a small grammar, applied once a minute.** `keep`, or
+    conditions any of which deletes: `ttl:HOURS` since the last use,
+    `downloaded` (a whole download of the current version), and for
+    datasets `delete_after_training` (a job trained on it and none will
+    read it). Nothing in use goes. Client models now keep their metadata
+    and survive a restart — the field report's lost models after a server
+    restart — and their default policy is `ttl:client_model_hours`, the
+    old lifetime without the restart; `downloaded` is not the default,
+    because a client model updated by a train call per shard and saved
+    between them (the field report's loop) must not vanish at its first
+    download. A model or dataset object says when it will go (`expires`,
+    `deleted_when_downloaded`, `deleted_after_training`).
+
+S32. **The queue is on disk, one file per job.** `[jobs] dir` holds
+    `ID.json` (the job and its request, rewritten at each change of state
+    and each epoch) and `ID.events` (its numbered events, appended: a
+    long job does not rewrite a growing file every epoch), and
+    `ID.batch.json`. At start, queued jobs claim their models and datasets
+    again; a job found running (a crash) or interrupted by a stop is queued
+    again by itself when its model's version and its datasets' SHA-256 are
+    what they were when it started (training is deterministic, so the run
+    gives what the first would have; `resume_interrupted` turns it off),
+    and is otherwise `interrupted`, its reason in its error, until
+    `jobs.retry`. A stop interrupts running jobs after their batch and
+    writes nothing, so they can resume; queued jobs stay queued. Job ids
+    keep counting across restarts. Finished jobs and their files go after
+    `keep_finished_hours`; a batch, after its last job.
+
+S33. **Fair scheduling, within the settings and the GPU.** The next job is
+    the oldest of the user who waited longest since a job of theirs
+    started (round robin between users), among the queued jobs whose user
+    and project are below their `max_concurrent_jobs`, and, on the GPU, a
+    job that ran out of memory beside others runs alone (S12). A day's GPU
+    time (UTC) is counted per user and per project (`gpu_usage.json` in
+    the jobs directory); over `gpu_minutes_per_day`, `auto` runs on the
+    CPU and `cuda` waits for the next day (a request for `cuda` then is
+    `budget_exceeded`). A queued job says why it waits (`waiting`). Queue
+    limits hold three times: the server's `queue_size`, the project's and
+    the user's `max_queued_jobs`.
+
+S34. **Every request in a project, checked once.** `api_project()` resolves
+    a request's project (its `"project"`, else the session's default),
+    returns `not_found` for a project the user is not a member of and
+    `forbidden` for a role below what the operation needs (reader for
+    reading, trainer for writing), and sets the project for `work.c`'s
+    dataset lookups (a per-thread project, so the library's helpers keep
+    their arguments). Changing or deleting a thing needs its owner, the
+    project's owner or an admin. Errors about a job carry it in
+    `details.job`.
+
+S35. **Tests run where the brief said they must.** Unit: PBKDF2 against
+    RFC vectors (in the protocol), the settings' inheritance and tightening,
+    the retention grammar and every condition through the sweep, quotas
+    per project and per user, and the queue's state machine across an
+    in-process restart (resume when safe, interrupted when the model
+    changed, retry, cancel naming the job). Integration (`accounts`): a
+    tokens-mode store migrated to users mode, password logins, fake salts,
+    the lockout and its end, two users isolated until a grant, readers and
+    trainers, quotas and limits refused above the level above, API tokens,
+    a password change, the audit log, a batch, 2 000 jobs read in pages of
+    1 000, a crash and a clean stop with a job running and others queued,
+    `jobs.retry`, a silent server noticed by the heartbeat in seconds, the
+    protocol's conformance suite against a users-mode server with a
+    password login, and a fuzz phase of mutated password handshakes and
+    requests of the new operations. Every test keeps its accounts, jobs and
+    audit files in its own directory, never in the state directory.
+
 ## Deferred
 
-TLS (protocol decision P25: an SSH tunnel or a VPN for now); a persistent job history; a model cache for
-inference; a precise memory budget while building a model (a library
+TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for
+inference; locks kept across restarts; a dataset parsed once and kept in binary (the field report's
+2.4 s per call); a precise memory budget while building a model (a library
 hook); per-model access lists; reloading the tokens file without a restart;
 several GPUs; macOS as a tested platform (it should build: POSIX).

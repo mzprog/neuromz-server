@@ -39,12 +39,49 @@ idle_timeout_s = 300
 # 1..3600
 handshake_timeout_s = 10
 
+# Told to clients in WELCOME: the server answers a PING within this many seconds while the
+# connection lives, so a client that hears nothing for a few times as long knows the
+# connection is lost (TCP keepalive is on as well).
+# 1..300
+heartbeat_s = 5
+
 [auth]
 
 # Require a token: the client proves it holds one in the handshake (HMAC-SHA256 over the
 # server's nonce), without sending it. If the tokens file does not exist and the server
 # runs in a console, it creates the file with one admin token and prints the token once.
 enabled = true
+
+# tokens: the tokens file only (as before). users: user accounts with passwords (the password
+# never travels: PBKDF2 and a challenge and response) and their API tokens; the tokens file
+# is imported once (each token becomes a user of the project "default", see the README).
+# both: accounts, their API tokens and the tokens file. users and both need an admin first:
+# `neuromz-server --create-admin NAME`.
+# one of: tokens|users|both
+mode = tokens
+
+# Users (salts and verifiers, never passwords), API tokens (hashed), projects, members and
+# their settings: JSON, written atomically. Readable by the server's account only.
+# default (state): accounts
+# accounts_file =
+
+# PBKDF2-HMAC-SHA256 iterations for new and changed passwords (clients derive the key; the
+# server never runs PBKDF2 at login). 600000 is OWASP's 2023 figure for this hash.
+# 4096..10000000
+password_iterations = 600000
+
+# Failed logins for one user name (existing or not) before it is locked for lockout_s.
+# 1..1000
+max_failures = 5
+
+# How long a user name, or an address, stays locked after too many failures (doubling
+# for each lockout in a row, at most a day). Locks live in memory: a restart clears them.
+# 1..86400
+lockout_s = 300
+
+# Failed handshakes from one address (any user, any token) before it is locked too.
+# 1..100000
+ip_max_failures = 20
 
 # One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-
 # separated), the token as sha256:HEX (preferred) or plain text. `neuromz-server
@@ -100,9 +137,23 @@ max_model_mb = 512
 # 0..100000000
 quota_per_user_mb = 0
 
-# How long a save=client model is kept after its last use.
+# How long a save=client model is kept after its last use, when client_model_retention is
+# empty (then it is ttl:client_model_hours). Client models survive restarts.
 # 1..100000
 client_model_hours = 24
+
+# When datasets are deleted: keep, or any of delete_after_training (once no job uses it and
+# one trained on it), ttl:HOURS (since its last use), comma-separated. The server-wide
+# policy: users and projects may only make it stricter (settings.set).
+dataset_retention = keep
+
+# When stored (save=server) models are deleted: keep, or any of downloaded (after a whole
+# download), ttl:HOURS (since last use).
+model_retention = keep
+
+# When save=client models are deleted: downloaded, ttl:HOURS or both (whichever comes
+# first); empty = ttl:client_model_hours.
+client_model_retention = ""
 
 [jobs]
 
@@ -114,9 +165,23 @@ max_concurrent = 2
 # 0..100000
 queue_size = 16
 
-# How long finished jobs (and their results) stay listed. Jobs are not kept across restarts.
+# How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir).
 # 0..100000
 keep_finished_hours = 24
+
+# Where jobs and batches are kept (one file each), so the queue survives a restart.
+# default (state): jobs
+# dir =
+
+# After a restart, queue a job that was running again by itself when that is safe (its model
+# and data unchanged since it started: the result is the one it would have had). Otherwise
+# it is interrupted, and `jobs.retry` runs it again.
+resume_interrupted = true
+
+# GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over
+# it, device auto runs on the CPU and device cuda waits for the next day.
+# 0..1440000
+gpu_minutes_per_day = 0
 
 [limits]
 
@@ -160,3 +225,8 @@ level = info
 # Append the log to this file; empty = standard error (the Windows service: server.log in the
 # state directory).
 file = ""
+
+# Logins (ok, failed, locked) and admin actions (users, tokens, projects, members, settings),
+# one logfmt line each; empty = only in the log.
+# default (state): audit
+# audit_file =

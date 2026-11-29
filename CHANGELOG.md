@@ -13,6 +13,52 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### Users, projects, settings and a persistent queue — 2026-11-29
+
+- **`[auth] mode = tokens | users | both`** (S28): `tokens` is the server
+  as before; `users` has user accounts with passwords (PBKDF2, the
+  protocol's challenge and response) and their API tokens; `both` takes
+  the tokens file too. `--create-admin NAME` makes the first admin (the
+  password from the terminal or standard input, never argv). Accounts,
+  API tokens, projects, members and settings are in `accounts_file`.
+- **Migration** (S29): in users or both mode the tokens file is imported
+  once — each token a user of the same name, its token still working, a
+  member of the project `default`, which is the existing store as it is.
+- **Projects and roles**: models, datasets, jobs and batches live in
+  projects (`.projects/NAME/`, `default` = the old directories); reader,
+  trainer, owner; isolation between users (a project not yours is
+  `not_found`).
+- **Settings** (S30): quotas, concurrent and queued jobs, epochs, upload
+  size, GPU minutes per day, retention — system → user → project, only
+  ever tightened; quotas per project and per user.
+- **Retention** (S31): `keep`, `ttl:HOURS`, `downloaded`,
+  `delete_after_training`; **client models survive restarts** (they were
+  deleted at every start) and go by their retention.
+- **The queue survives restarts** (S32): one file per job in `[jobs] dir`;
+  a job that was running resumes by itself when its model and data are
+  unchanged, else it is `interrupted` until `jobs.retry`; a clean stop
+  interrupts instead of cancelling. Batches. Progress in `done`/`total`
+  batches.
+- **Fair scheduling** (S33): round robin between users, within the
+  settings; the GPU budget (`auto` falls back to the CPU).
+- **Paged lists** (`jobs.list` no longer outgrows a payload), the
+  heartbeat (`heartbeat_s`), errors naming their job, a lockout after
+  repeated failures, an **audit log** (`audit_file`) of logins and admin
+  actions; `server.capabilities` shows the authentication and the
+  settings in force.
+- New configuration keys: `[network] heartbeat_s`, `[auth] mode`,
+  `accounts_file`, `password_iterations`, `max_failures`, `lockout_s`,
+  `ip_max_failures`, `[storage] dataset_retention`, `model_retention`,
+  `client_model_retention`, `[jobs] dir`, `resume_interrupted`,
+  `gpu_minutes_per_day`, `[logging] audit_file`.
+- Tests: the unit test (117 checks: settings, retention, quotas, the
+  queue across a restart), a new integration test `accounts` (users mode,
+  migration, isolation, lockout, 2 000 jobs in pages, crash and clean
+  restart mid-queue, the heartbeat, conformance with a password login,
+  fuzzing the new handshake); every test keeps its state files in its
+  own directory. The README has an admin's guide and the migration from
+  tokens mode, step by step.
+
 ### GCC 12 and Clang warnings, linux-check.sh — 2026-11-28
 
 - **Warning fixed in `src/config.c`** (GCC 12 `-Wformat-truncation`): the

@@ -208,6 +208,90 @@ enabled = false`) turns authentication off — only for a server nobody else
 can reach; it warns if it listens beyond 127.0.0.1, and clients that hold a
 token refuse such a server unless told otherwise.
 
+## Users and projects (an admin's guide)
+
+With `[auth] mode = users` (or `both`) the server has **user accounts**:
+people log in with a name and a password, scripts with API tokens of
+their own, and their models, datasets and jobs live in **projects**.
+
+**The first admin**, on the server's machine (it reads the same
+configuration as the server):
+
+```sh
+neuromz-server --create-admin root          # asks for the password twice, without echo
+printf '%s\n' "$PW" | neuromz-server --create-admin root   # or one line of standard input
+```
+
+The password is never on the command line, never in a file of the
+server's: the accounts file (`[auth] accounts_file`, `accounts.json` in the
+state directory) keeps a salt and two keys derived with PBKDF2 (600 000
+iterations, `[auth] password_iterations`). Logging in, the password never
+crosses the network either (the client derives the keys and answers a
+challenge, PROTOCOL §6.2). Users mode refuses to start without an admin.
+
+**Everyday administration** is from the `neuromz` program, logged in as an
+admin (a profile with `user = root`, see the program's guide):
+
+```sh
+neuromz user create alice                  # her password, twice; she gets a project "alice"
+neuromz user list
+neuromz project create forecasts --owner alice
+neuromz grant bob trainer --project forecasts   # reader | trainer | owner
+neuromz revoke bob --project forecasts
+neuromz user passwd alice                  # a new password for her (she can change her own)
+neuromz token create ci --scope read --user alice   # an API token, shown once
+neuromz user delete bob                    # his projects and their data pass to you
+```
+
+**Roles**, per project: a *reader* lists, describes, predicts, tests,
+generates, traces and downloads; a *trainer* also uploads, creates and
+trains, and deletes what is their own; an *owner* does everything in the
+project, sets its settings and its members. An admin is owner of every
+project. A token's scope caps the role (a `read` token reads, even in its
+owner's project). A project you are not a member of does not exist for
+you (`not_found`).
+
+**API tokens** belong to a user, with a scope (`read`, `train`, `admin`
+for admins) and an optional expiry (`--expires-hours`); the program draws
+the token and sends only its hash. They are what a script, CI or a web
+application uses; a password is for people.
+
+## Quotas, limits and retention
+
+Settings come in three levels, **system → user → project**: the system
+level is this file's values; an admin may tighten them for a user, a
+project's owner for the project — never loosen them. `neuromz settings
+show` prints each value and the level it comes from:
+
+| setting | system key | |
+|---|---|---|
+| `quota_mb` | `[storage] quota_per_user_mb` | MiB of models and datasets (a project's, and all a user created); 0 = unlimited |
+| `max_concurrent_jobs` | `[jobs] max_concurrent` | jobs training at once (per user, per project; the system: the workers) |
+| `max_queued_jobs` | `[jobs] queue_size` | jobs waiting (per user, per project; the system: the whole queue) |
+| `max_epochs` | `[limits] max_epochs` | epochs of one job |
+| `max_upload_mb` | `[limits] max_upload_mb` | the largest upload |
+| `gpu_minutes_per_day` | `[jobs] gpu_minutes_per_day` | GPU time per user and per project per day (UTC); over it `auto` runs on the CPU and `cuda` waits; 0 = no budget |
+| `dataset_retention` | `[storage] dataset_retention` | when datasets go |
+| `model_retention` | `[storage] model_retention` | when stored models go |
+| `client_model_retention` | `[storage] client_model_retention` | when `save=client` models go (default `ttl:client_model_hours`) |
+
+```sh
+neuromz quota set 2048 --user alice           # admin: alice's own limit
+neuromz quota set 500 --project forecasts     # the project's owner: tighter still
+neuromz settings set max_concurrent_jobs 1 --project forecasts
+neuromz retention set datasets delete_after_training,ttl:168 --project forecasts
+neuromz retention set client-models downloaded,ttl:48
+neuromz settings set quota_mb inherit --project forecasts      # back to the level above
+```
+
+**Retention** is `keep`, or conditions any of which deletes:
+`ttl:HOURS` (unused that long), `downloaded` (models: after a whole
+download), `delete_after_training` (datasets: once a job trained on it and
+none will read it). A lower level must keep every condition of the level
+above (with a `ttl` as short or shorter). Nothing in use is deleted; the
+server applies retention once a minute. Client models now **survive a
+restart**; their retention decides when they go.
+
 ## Devices and GPU memory
 
 `[compute] backend` is the device for requests that do not name one
@@ -226,23 +310,75 @@ that suggests a smaller batch. `cuda_device` picks the GPU,
 
 ## Jobs, storage and the save policy
 
-Jobs wait in a queue (`queue_size`; more get `queue_full`) and run up to
-`max_concurrent` at once. A cancel stops a running job after its current
-batch. Clients follow a job with `jobs.subscribe` (numbered events kept
-with the job, live batch events); finished jobs stay listed for
-`keep_finished_hours`; job history is not kept across restarts (models
-are).
+Jobs wait in a queue (`queue_size`, and each user's and project's
+`max_queued_jobs`; more get `queue_full`) and run up to `max_concurrent`
+at once, taken **round robin between users** within each user's and
+project's `max_concurrent_jobs`. A cancel stops a running job after its
+current batch. Clients follow a job with `jobs.subscribe` (numbered events
+kept with the job, live batch events) and read the queue a page at a time
+(`neuromz jobs list`, `show progress-status`); jobs can be grouped in
+**batches** (one per file, say) whose progress adds up.
+
+**The queue survives restarts** (`[jobs] dir`, one file per job): queued
+jobs are queued again; a job that was running — the server crashed, or
+stopped — is queued again by itself when its model and data are unchanged
+since it started (the run gives what it would have given), and otherwise
+waits as `interrupted` for `neuromz jobs retry ID`. A clean stop
+(SIGTERM, the service's stop) interrupts running jobs after their batch
+and writes nothing for them, so they resume. Finished jobs stay listed for
+`keep_finished_hours`.
 
 Models live in `models_dir` as `NAME.nmz` with `NAME.meta.json` (owner,
 version, times, the description) and survive restarts; datasets in
 `datasets_dir`. Writes go to a temporary file that is renamed into place,
 so a crash never leaves half a model. Each request says where a trained
 model goes, within `allowed_save`: `save=server` keeps it in the store
-(counted in the owner's `quota_per_user_mb`), `save=client` keeps it only
-for the client to download (in memory and a scratch directory, forgotten
-after `client_model_hours` and at a restart). Training with `save=client`
-on a stored model leaves the stored model as it was and gives the result a
-new name, `NAME.jID`.
+(counted in the project's and the owner's `quota_mb`), `save=client` keeps
+it for the client to download (apart from the store, until its retention
+deletes it; it survives restarts). Training with `save=client` on a stored
+model leaves the stored model as it was and gives the result a new name,
+`NAME.jID`. Each project has its own directories (`.projects/NAME/`); the
+project `default` is the directories themselves.
+
+## From tokens mode to users mode, without losing data
+
+A server in tokens mode (the tokens file, as until now) moves to users
+mode in place; its models, datasets and tokens stay. With the server's
+own account (on Windows, an administrator's console with the service's
+configuration):
+
+1. **Back up** the state directory (models, datasets, the tokens file,
+   `server.conf`). Nothing below deletes anything, but this is the moment.
+2. **Stop the server** (`systemctl stop neuromz-server`, or `sc stop
+   NeuroMZServer` / the Services console). Running jobs are interrupted
+   and resume after the start.
+3. **Set the mode** in `server.conf`: `[auth] mode = users` (only
+   accounts and their API tokens) or `mode = both` (accounts, and the
+   tokens file as it is). `both` is the gentler step: nothing that works
+   today stops working.
+4. **Create the first admin** with the same configuration:
+   `neuromz-server --config PATH --create-admin NAME` (the password is
+   asked twice). It owns the project `default`, which is the existing
+   store.
+5. **Start the server.** At the first start in users or both mode, every
+   token of the tokens file becomes a user of the same name (an admin if
+   the token was), its token one of that user's API tokens — the **same
+   token, which keeps working** — and a member of `default` with the role
+   its permissions gave (train → trainer, read → reader). The log says
+   `imported from the tokens file` for each; the audit log has
+   `token_imported`. Models and datasets stay where they were, in the
+   project `default`, owned as before.
+6. **Check** from a client: the old profile (`token = ...`) still works
+   and `neuromz models list` shows the models; `neuromz --user NAME show
+   server` logs the admin in.
+7. **Give people passwords**: `neuromz user passwd laptop` (as the admin)
+   gives the imported user a password; then their profile can say
+   `user = laptop` instead of `token = ...`. Delete the imported token
+   (`neuromz token delete imported --user laptop`) once no profile uses it.
+
+Going back is `mode = tokens`: the tokens file works as before and the
+store is untouched (data made in other projects stays in their
+`.projects/` directories until users mode comes back).
 
 ## Running as a service
 
@@ -314,6 +450,22 @@ default. To serve other machines:
   no replay; the server proves the key back), hashed at rest, compared in
   constant time against every entry, never logged, created and shown only
   on a terminal. The tokens file is what to protect (see above).
+* Passwords (users mode): never sent and never stored. The client runs
+  PBKDF2-HMAC-SHA256 and answers a challenge; the server keeps a salt,
+  StoredKey and ServerKey (SCRAM's design), which do **not** log anyone in
+  if the accounts file is read (unlike the tokens file) — but let the
+  reader guess passwords offline at PBKDF2's cost, and, with a recorded
+  login, log in as that user: keep `accounts.json` readable by the
+  server's account only. An unknown user name gets the same kind of answer
+  as a wrong password, with a salt of its own that never changes, so names
+  cannot be found out; five failures lock a name (existing or not), twenty
+  an address, for `lockout_s` doubling each time (locks are in memory).
+  Logins and admin actions are in the audit log (`audit_file`).
+* **What is not protected**: there is still no TLS. After the handshake
+  the traffic (models, data, answers, a password's *verifier* when an
+  admin sets it) is readable and can be changed on the path. Use the
+  server on a trusted LAN, through an SSH tunnel or a VPN; set passwords
+  over the tunnel, or with `--create-admin` on the machine itself.
 * Strict limits, checked before memory is committed: frames (from their
   header, before the payload is read: 64 KiB in the handshake,
   `max_frame_mb` after), payloads (the protocol's MessagePack subset, at
@@ -322,7 +474,7 @@ default. To serve other machines:
   connections (`max_connections`), requests in flight per connection,
   the handshake and idle timeouts, epochs, trace events, the numbers in a
   model description (`max_layer_size`) and the size of a model
-  (`max_model_mb`), per-user storage (`quota_per_user_mb`).
+  (`max_model_mb`), storage per user and per project (`quota_mb`).
 * Names of models and datasets are checked before they become file names:
   `[A-Za-z0-9._-]`, no separators, no `..`, no Windows device names — so no
   path traversal. Datasets registered by path must lie under a
@@ -367,7 +519,10 @@ SHA-256, errors with stable numeric codes.
 ## Tests
 
 * `unit` — the configuration parser and its precedence, the HTTP stage's
-  keys, tokens, key ids and proofs, names and paths (63 checks).
+  keys, tokens, key ids and proofs, names and paths; settings inheritance
+  and tightening, the retention grammar and every retention condition,
+  quotas per project and per user, the queue's state machine across an
+  in-process restart (117 checks).
 * `integration` — the server as a separate process on a random port: the
   protocol's conformance suite against it (25 areas, among them bad magic,
   versions, HTTP, wrong tokens, replayed proofs, oversized, truncated and
@@ -376,10 +531,18 @@ SHA-256, errors with stable numeric codes.
   that are not frames, HTTP, a slow handshake, a 4 GiB frame, random
   bytes), oversized models, many clients at once, eight requests in flight
   on one connection, jobs at once (never more than `max_concurrent`),
-  cancelling, a restart (server models and datasets survive, client models
-  do not, an older store's metadata is rebuilt), the log, and a fuzz phase of
-  mutated frames (`NMZS_FUZZ`, default 300) after which the server must
-  still answer (61 checks, the suite's 25 areas among them).
+  cancelling, a restart (server and client models and datasets survive, an
+  older store's metadata is rebuilt), the log, and a fuzz phase of mutated
+  frames (`NMZS_FUZZ`, default 300) after which the server must still
+  answer (61 checks, the suite's 30 areas among them).
+* `accounts` — users mode: a tokens-mode store migrated, password logins,
+  fake salts for unknown names, the lockout, isolation between users,
+  roles, settings and quotas, API tokens, a password change, the audit
+  log, batches, 2 000 jobs read in pages, a crash and a clean stop in the
+  middle of the queue, `jobs.retry`, a silent server noticed by the
+  heartbeat, the conformance suite with a password login, and a fuzz phase
+  of the new handshake and operations (`NMZS_IT_JOBS` sets the number of
+  jobs).
 * `gpu` (label `gpu`; skipped without a GPU) — jobs on the GPU, a CPU and a
   GPU job at once, GPU memory reported, generation on the GPU.
 * `example_config` — `dist/server.conf.example` is what the program prints.
@@ -394,12 +557,14 @@ the protocol's CI runs its conformance suite against this server.
 ```
 src/main.c      flags, start-up, shutdown       src/conn.c    the listener: handshake, frames, uploads, a thread per request
 src/config.c    the configuration schema        src/api.c     the operations of the protocol
-src/auth.c      tokens and their proofs         src/jobs.c    the job queue, workers, events, subscriptions
+src/auth.c      tokens and their proofs         src/jobs.c    the job queue on disk, workers, batches, events
+src/accounts.c  users, API tokens, projects,    src/settings.c settings: system -> user -> project, retention
+                logins, locks, the audit log
 src/store.c     models and datasets on disk     src/work.c    every call into the library
 src/plat.c      threads, files (Win32 / POSIX)  src/service.c the Windows service, the port file
 src/log.c       logfmt lines                    tests/        unit, integration (+ conformance, fuzz), gpu
 dist/           the example configuration, the systemd unit
-docs/DESIGN.md  the decisions behind it (S1–S21)
+docs/DESIGN.md  the decisions behind it (S1–S35)
 ```
 
 Changes: [`CHANGELOG.md`](CHANGELOG.md). License: MIT — see [`LICENSE`](LICENSE).
