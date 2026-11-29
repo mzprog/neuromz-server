@@ -320,6 +320,17 @@ lower it) bounds it. `neuromz release` (an admin) releases it now;
 `neuromz show device` says what the server holds, how long it has been
 idle and when it will be released.
 
+Every thread that computes on the GPU (each request runs on a thread of
+its own) uses a *per-thread GPU state*: a CUDA stream, a cuBLAS handle and
+buffers, ~8 MiB. They are as many as threads compute at once and are
+reused by the next threads (the library's decision 203); `show device`
+prints their number and memory, and the log has a line
+`event=gpu message=held ... thread_states=N ... held_mb=X` after every GPU
+job and whenever the number changes. A number that keeps growing with the
+requests is a leak: before 2026-11-29 every finished request left its
+state on the card on Windows, until Windows paged the card to system
+memory ("shared GPU memory" in the Task Manager) and training crawled.
+
 ## Datasets parsed once, columns and windows
 
 A CSV dataset is parsed **once**: the first job that reads it turns it

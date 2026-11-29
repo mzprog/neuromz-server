@@ -515,6 +515,27 @@ S38. **The GPU is released when idle.** A shared card should not stay
     setting in the usual hierarchy (system, user, project): how long one
     request may keep a shared GPU is a policy, like the GPU minutes.
 
+S39. **What the GPU holds per thread is in the log and in `show device`,
+    and a test keeps it flat.** Production on Windows became 28 times
+    slower per epoch after a few thousand requests: every request thread
+    left its CUDA stream, cuBLAS handle and buffers on the card (8.5 MiB),
+    5.8 GB filled the card and Windows paged 11 GB more to system memory.
+    The library now pools those states (its decision 203); the server
+    shows them so that a regression cannot hide again: `thread_states`,
+    `thread_states_busy` and `thread_states_mb` per GPU in
+    `server.capabilities` (P62), and a log line `event=gpu message=held`
+    with the count, the library's memory and the device's free memory
+    after every GPU job and whenever the count changes (one line per
+    request would drown the log; a change is what matters). The GPU test
+    (`server_it --gpu`) sends 500 requests and jobs from separate
+    connections and four client threads, and checks that the states stay
+    as many as compute at once, the device's free memory within 64 MiB,
+    the library's memory within 32 MiB, and an epoch of a fixed workload
+    within twice its time at the start of the same run (a reference
+    measured on the machine itself: a stored number would be one GPU's).
+    The release's log line said `event=gpu event=released`; it is
+    `message=released` now, like every other line.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for

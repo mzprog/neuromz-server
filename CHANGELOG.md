@@ -13,6 +13,21 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The GPU's per-thread states — 2026-11-29
+
+- **Fixed (with the library's decision 203): the GPU filled up request by
+  request on Windows.** Each request thread left ~8.5 MiB of CUDA state on
+  the card; after ~700 requests the card was full, Windows paged it to
+  system memory (11 GB "shared GPU memory" in production) and an epoch
+  took up to 28 times longer. The states are pooled now: 2,800 requests
+  leave the server's GPU memory where it was.
+- **`show device` and `server.capabilities`**: `thread_states`,
+  `thread_states_busy`, `thread_states_mb` per GPU (S39, P62); a log line
+  `event=gpu message=held` after every GPU job and when the count changes;
+  the release's line says `message=released` (it repeated `event=`).
+- **The GPU test**: 500 requests and jobs from separate connections and
+  threads, the memory flat and the epoch time near its reference.
+
 ### Data and jobs for real studies — 2026-11-29
 
 - **Datasets parsed once** (S36): tables cached by content in memory
