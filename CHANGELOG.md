@@ -27,6 +27,9 @@ server (protocol 1), 0.2 the first server of protocol 2.
   the release's line says `message=released` (it repeated `event=`).
 - **The GPU test**: 500 requests and jobs from separate connections and
   threads, the memory flat and the epoch time near its reference.
+- **Windows: the command line in UTF-8** (`plat_utf8_args`): a path on the
+  command line in a folder named outside the ANSI code page (Arabic, say)
+  could not be opened.
 
 ### Data and jobs for real studies — 2026-11-29
 
