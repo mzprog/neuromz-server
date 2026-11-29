@@ -119,7 +119,8 @@ if(NMZS_BUILD_TESTS)
   enable_testing()
   add_executable(test_server tests/test_unit.c)
   add_executable(server_it tests/integration.c tests/proc.c)
-  foreach(t test_server server_it)
+  add_executable(server_accounts_it tests/accounts_it.c tests/proc.c)
+  foreach(t test_server server_it server_accounts_it)
     set_target_properties(${t} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_link_libraries(${t} PRIVATE nmzs_core nmzs_flags)
   endforeach()
@@ -127,6 +128,9 @@ if(NMZS_BUILD_TESTS)
   # the server on a random port, the conformance suite against it, then the server's own checks
   add_test(NAME integration COMMAND server_it --server $<TARGET_FILE:neuromz-server>
                                     --conformance $<TARGET_FILE:nmz-conformance> --dir ${CMAKE_BINARY_DIR}/it)
+  # users, projects, settings, the persistent queue (DESIGN S28-S33), in users mode
+  add_test(NAME accounts COMMAND server_accounts_it --server $<TARGET_FILE:neuromz-server>
+           --conformance $<TARGET_FILE:nmz-conformance> --dir ${CMAKE_BINARY_DIR}/it-accounts)
   add_test(NAME gpu COMMAND server_it --server $<TARGET_FILE:neuromz-server> --dir ${CMAKE_BINARY_DIR}/it-gpu --gpu)
   set_tests_properties(gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   add_test(NAME example_config COMMAND neuromz-server --print-config --config ${PROJECT_SOURCE_DIR}/dist/server.conf.example)

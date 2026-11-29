@@ -223,10 +223,278 @@ static void test_paths(void) {
     plat_remove("test_unit_outside.csv");
 }
 
+/* ------------------------------------------- settings, retention, quotas, the queue */
+
+/* a request as conn.c makes one: op and arguments from an encoded map */
+static void fake_request(request *rq, const user *u, nmzp_buf *args) {
+    memset(rq, 0, sizeof *rq);
+    rq->args = nmzp_decode(args->data, args->len, NULL, 0);
+    rq->u = *u;
+}
+
+/* settings.set through the operation: 0 = ok, else the error code */
+static int set_setting(const user *u, const char *level, const char *target, const char *key, const char *str, long long num) {
+    nmzp_buf a, out;
+    nmzp_mw w;
+    request rq;
+    api_error e;
+    int r;
+    nmzp_buf_init(&a);
+    nmzp_mw_init(&w, &a);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "op", "settings.set");
+    if (level) nmzp_mw_kstr(&w, level, target);
+    nmzp_mw_kstr(&w, "key", key);
+    if (str) nmzp_mw_kstr(&w, "value", str);
+    else if (num >= 0) nmzp_mw_kint(&w, "value", num);
+    else nmzp_mw_knil(&w, "value");
+    nmzp_mw_end_map(&w);
+    fake_request(&rq, u, &a);
+    nmzp_buf_init(&out);
+    nmzp_mw_init(&w, &out);
+    memset(&e, 0, sizeof e);
+    r = op_settings_set(&rq, &w, &e) ? e.code : 0;
+    nmzp_val_free(rq.args);
+    nmzp_buf_free(&a);
+    nmzp_buf_free(&out);
+    return r;
+}
+
+static int wait_job(const char *id, const char *state, int seconds) {
+    int i;
+    user all;
+    memset(&all, 0, sizeof all);
+    all.perms = PERM_READ | PERM_TRAIN | PERM_ADMIN;
+    for (i = 0; i < seconds * 20; i++) {
+        nmzp_buf b;
+        nmzp_mw w;
+        api_error e;
+        nmzp_val *v;
+        int ok;
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        memset(&e, 0, sizeof e);
+        jobs_json(id, &all, &w, &e);
+        v = nmzp_decode(b.data, b.len, NULL, 0);
+        ok = v && nmzp_get_str(v, "state") && !strcmp(nmzp_get_str(v, "state"), state);
+        nmzp_val_free(v);
+        nmzp_buf_free(&b);
+        if (ok) return 1;
+        nmzp_sleep_ms(50);
+    }
+    return 0;
+}
+
+static long long job_int(const char *id, const char *key) {
+    nmzp_buf b;
+    nmzp_mw w;
+    api_error e;
+    nmzp_val *v;
+    long long x = -1;
+    user all;
+    memset(&all, 0, sizeof all);
+    all.perms = PERM_READ | PERM_TRAIN | PERM_ADMIN;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    memset(&e, 0, sizeof e);
+    jobs_json(id, &all, &w, &e);
+    v = nmzp_decode(b.data, b.len, NULL, 0);
+    nmzp_get_int(v, key, &x);
+    nmzp_val_free(v);
+    nmzp_buf_free(&b);
+    return x;
+}
+
+static void test_settings_queue(void) {
+    char base[CFG_PATH], err[300], id[24] = "";
+    user admin, u;
+    api_error e;
+    retention r;
+    setting_value sv;
+    nmzp_buf b;
+    nmzp_mw w;
+    static char big[3u << 20];
+    size_t i;
+    {
+        unsigned char rnd[4];
+        char hex[9];
+        nmzp_random(rnd, sizeof rnd);
+        nmzp_hex(rnd, sizeof rnd, hex);
+        snprintf(base, sizeof base, "test_unit_settings-%s", hex); /* a store of this run's own */
+    }
+    memset(&g_srv, 0, sizeof g_srv);
+    {
+        config_flag f[1];
+        f[0].key = "logging.level";
+        f[0].value = "error";
+        f[0].flag = "test";
+        config_load(&g_srv.cfg, NULL, f, 1, err, sizeof err);
+    }
+    plat_join(g_srv.cfg.models_dir, sizeof g_srv.cfg.models_dir, base, "models");
+    plat_join(g_srv.cfg.datasets_dir, sizeof g_srv.cfg.datasets_dir, base, "datasets");
+    plat_join(g_srv.cfg.accounts_file, sizeof g_srv.cfg.accounts_file, base, "accounts.json");
+    {
+        unsigned char rnd[4];
+        char hex[9], sub[24];
+        nmzp_random(rnd, sizeof rnd);
+        nmzp_hex(rnd, sizeof rnd, hex);
+        snprintf(sub, sizeof sub, "jobs-%s", hex); /* a queue of this run's own */
+        plat_join(g_srv.cfg.jobs_dir, sizeof g_srv.cfg.jobs_dir, base, sub);
+    }
+    g_srv.cfg.audit_file[0] = '\0';
+    plat_remove(g_srv.cfg.accounts_file);
+    g_srv.cfg.quota_per_user_mb = 50;
+    snprintf(g_srv.cfg.dataset_retention, sizeof g_srv.cfg.dataset_retention, "ttl:48");
+    g_srv.cfg.max_concurrent = 1;
+    g_srv.cfg.max_epochs = 100000000;
+    log_open("", LOG_ERROR);
+    /* the retention grammar */
+    CHECK(retention_parse("keep", &r, err, sizeof err) == 0 && r.conds == 0);
+    CHECK(retention_parse("ttl:5,downloaded", &r, err, sizeof err) == 0 && r.conds == (RET_TTL | RET_DOWNLOADED) && r.ttl_hours == 5);
+    CHECK(retention_parse("ttl:0", &r, err, sizeof err) != 0 && retention_parse("forever", &r, err, sizeof err) != 0);
+    CHECK(retention_parse("", &r, err, sizeof err) != 0);
+    CHECK(settings_check(settings_key("dataset_retention"), "downloaded", err, sizeof err) != 0); /* not for datasets */
+    CHECK(settings_check(settings_key("model_retention"), "delete_after_training", err, sizeof err) != 0);
+    CHECK(settings_check(settings_key("max_epochs"), "0", err, sizeof err) != 0);
+    CHECK(settings_check(settings_key("quota_mb"), "0", err, sizeof err) == 0);
+    CHECK(settings_init(err, sizeof err) == 0);
+    CHECK(accounts_init(err, sizeof err) == 0 && store_init(err, sizeof err) == 0);
+    memset(&admin, 0, sizeof admin);
+    snprintf(admin.name, sizeof admin.name, "boss");
+    admin.perms = PERM_READ | PERM_TRAIN | PERM_ADMIN;
+    admin.legacy = 1;
+    memset(&u, 0, sizeof u);
+    snprintf(u.name, sizeof u.name, "tester");
+    u.perms = PERM_READ | PERM_TRAIN;
+    u.legacy = 1;
+    /* inheritance: system 50 -> user tester 20 -> project default 10 */
+    CHECK(set_setting(&admin, "user", "tester", "quota_mb", NULL, 20) == 0);
+    CHECK(set_setting(&u, "user", "tester", "quota_mb", NULL, 10) == NMZP_E_FORBIDDEN); /* a user's are an admin's */
+    CHECK(set_setting(&admin, "user", "tester", "quota_mb", NULL, 60) == NMZP_E_INVALID_ARGUMENT); /* above the system */
+    CHECK(set_setting(&admin, "user", "tester", "quota_mb", NULL, 0) == NMZP_E_INVALID_ARGUMENT);  /* unlimited under 50 */
+    CHECK(set_setting(&u, "project", DEFAULT_PROJECT, "quota_mb", NULL, 10) == NMZP_E_FORBIDDEN);  /* a trainer is no owner */
+    CHECK(set_setting(&admin, "project", DEFAULT_PROJECT, "quota_mb", NULL, 10) == 0);
+    settings_of_user("tester", SET_QUOTA_MB, &sv);
+    CHECK(!strcmp(sv.value, "20") && !strcmp(sv.source, "user:tester") && !strcmp(sv.here, "20"));
+    settings_of_project(DEFAULT_PROJECT, SET_QUOTA_MB, &sv);
+    CHECK(!strcmp(sv.value, "10") && !strcmp(sv.source, "project:default"));
+    settings_of_user("other", SET_QUOTA_MB, &sv);
+    CHECK(!strcmp(sv.value, "50") && !strcmp(sv.source, "system") && !sv.here[0]);
+    CHECK(settings_int(DEFAULT_PROJECT, "tester", SET_QUOTA_MB) == 10);
+    CHECK(set_setting(&admin, "project", DEFAULT_PROJECT, "dataset_retention", "ttl:72", -1) == NMZP_E_INVALID_ARGUMENT);
+    CHECK(set_setting(&admin, "project", DEFAULT_PROJECT, "dataset_retention", "keep", -1) == NMZP_E_INVALID_ARGUMENT);
+    CHECK(set_setting(&admin, "project", DEFAULT_PROJECT, "dataset_retention", "delete_after_training,ttl:24", -1) == 0);
+    settings_retention(DEFAULT_PROJECT, SET_DATASET_RETENTION, &r);
+    CHECK(r.conds == (RET_TTL | RET_AFTER_TRAINING) && r.ttl_hours == 24);
+    /* the quota: 10 MiB for the project */
+    for (i = 0; i + 6 <= sizeof big; i += 6) memcpy(big + i, "0,1,1\n", 6);
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    memset(&e, 0, sizeof e);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0); /* 3 MiB */
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3b", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3c", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
+    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3d", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) != 0 &&
+          e.code == NMZP_E_QUOTA_EXCEEDED && strstr(e.message, "project default"));
+    CHECK(store_project_usage(DEFAULT_PROJECT) == 3 * (long long)i && store_owner_usage("tester") == 3 * (long long)i);
+    /* retention: delete_after_training once no job uses it, ttl:24 after its last use */
+    store_dataset_use(DEFAULT_PROJECT, "d3", 1, 0);
+    store_dataset_use(DEFAULT_PROJECT, "d3", -1, 1); /* a job trained on it */
+    store_sweep(nmzp_now());
+    CHECK(store_dataset_json(DEFAULT_PROJECT, "d3", &w, &e) != 0 && store_dataset_json(DEFAULT_PROJECT, "d3b", &w, &e) == 0);
+    store_dataset_use(DEFAULT_PROJECT, "d3b", 1, 0);
+    store_sweep(nmzp_now() + 30 * 3600); /* in use: kept, however old */
+    CHECK(store_dataset_json(DEFAULT_PROJECT, "d3b", &w, &e) == 0);
+    store_dataset_use(DEFAULT_PROJECT, "d3b", -1, 0);
+    store_sweep(nmzp_now() + 30 * 3600);
+    CHECK(store_dataset_json(DEFAULT_PROJECT, "d3b", &w, &e) != 0 && store_dataset_json(DEFAULT_PROJECT, "d3c", &w, &e) != 0);
+    /* a client model: downloaded, or 12 hours */
+    CHECK(set_setting(&admin, "project", DEFAULT_PROJECT, "client_model_retention", "downloaded,ttl:12", -1) == 0);
+    {
+        char *av[] = {"2", "3", "1"};
+        nmz_net *net = NULL;
+        long ver = 0;
+        char path[CFG_PATH];
+        CHECK(work_build(av, 3, &u, &net, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "cm", &u, "client", net, 0, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &u, "server", net, 0, NULL, NULL, &e) == 0);
+        CHECK(store_put_dataset(DEFAULT_PROJECT, "xor", &u, "csv", NULL, "0,0,0\n0,1,1\n1,0,1\n1,1,0\n", 24, 0, NULL, NULL, &e) == 0);
+        nmz_net_free(net);
+        store_sweep(nmzp_now() + 3600);
+        CHECK(store_model_file(DEFAULT_PROJECT, "cm", path, sizeof path, &ver, NULL, &e) == 0); /* neither yet */
+        store_model_downloaded(DEFAULT_PROJECT, "cm", ver);
+        store_sweep(nmzp_now());
+        CHECK(store_model_exists(DEFAULT_PROJECT, "cm") == 0 && store_model_exists(DEFAULT_PROJECT, "sm") == 1);
+    }
+    /* the queue: a job interrupted by a stop resumes; after its model changed it does not */
+    CHECK(jobs_start(err, sizeof err) == 0);
+    {
+        nmzp_buf rb;
+        nmzp_mw rw;
+        nmzp_val *req;
+        nmzp_buf_init(&rb);
+        nmzp_mw_init(&rw, &rb);
+        nmzp_mw_map(&rw);
+        nmzp_mw_kstr(&rw, "op", "jobs.train");
+        nmzp_mw_kstr(&rw, "model", "sm");
+        nmzp_mw_kstr(&rw, "dataset", "xor");
+        nmzp_mw_kstr(&rw, "device", "cpu");
+        nmzp_mw_kstr(&rw, "save", "server");
+        nmzp_mw_key(&rw, "options");
+        nmzp_mw_map(&rw);
+        nmzp_mw_kint(&rw, "epochs", 50000000);
+        nmzp_mw_kfloat(&rw, "target_loss", 0);
+        nmzp_mw_end_map(&rw);
+        nmzp_mw_end_map(&rw);
+        req = nmzp_decode(rb.data, rb.len, NULL, 0);
+        nmzp_buf_clear(&b);
+        nmzp_mw_init(&w, &b);
+        CHECK(jobs_submit(DEFAULT_PROJECT, req, &u, &w, &e) == 0);
+        {
+            nmzp_val *jv = nmzp_decode(b.data, b.len, NULL, 0);
+            snprintf(id, sizeof id, "%s", nmzp_get_str(jv, "id") ? nmzp_get_str(jv, "id") : "");
+            nmzp_val_free(jv);
+        }
+        nmzp_val_free(req);
+        nmzp_buf_free(&rb);
+    }
+    CHECK(wait_job(id, "running", 30));
+    jobs_stop(); /* a clean stop: interrupted, written to disk */
+    CHECK(jobs_start(err, sizeof err) == 0);
+    CHECK(job_int(id, "attempt") == 2 && (wait_job(id, "running", 30)));
+    jobs_stop();
+    { /* the model changes while the server is down: the job cannot resume as it was */
+        char *av[] = {"2", "5", "1"};
+        nmz_net *net = NULL;
+        user boss = admin;
+        CHECK(work_build(av, 3, &u, &net, NULL, &e) == 0);
+        store_model_unclaim(DEFAULT_PROJECT, "sm", id);
+        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &boss, "server", net, 1, NULL, NULL, &e) == 0);
+        nmz_net_free(net);
+    }
+    CHECK(jobs_start(err, sizeof err) == 0);
+    CHECK(wait_job(id, "interrupted", 5) && job_int(id, "attempt") == 2);
+    nmzp_buf_clear(&b);
+    nmzp_mw_init(&w, &b);
+    CHECK(jobs_retry(id, &u, &w, &e) == 0 && job_int(id, "attempt") == 3);
+    CHECK(wait_job(id, "running", 30));
+    nmzp_buf_clear(&b);
+    nmzp_mw_init(&w, &b);
+    CHECK(jobs_cancel(id, &u, &w, &e) == 0 && wait_job(id, "cancelled", 30));
+    nmzp_buf_clear(&b);
+    nmzp_mw_init(&w, &b);
+    CHECK(jobs_cancel(id, &u, &w, &e) != 0 && e.code == NMZP_E_CONFLICT && !strcmp(e.job, id)); /* the error names the job */
+    jobs_stop();
+    nmzp_buf_free(&b);
+    store_shutdown();
+    accounts_shutdown();
+}
+
 int main(void) {
     test_config();
     test_auth();
     test_paths();
+    test_settings_queue();
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

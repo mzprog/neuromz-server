@@ -36,13 +36,13 @@ static void quote(char *out, size_t n, const char *arg) {
     out[w] = '\0';
 }
 
-int proc_start(proc *p, const char *const *argv, const char *log) {
+int proc_start_in(proc *p, const char *const *argv, const char *log, const char *in) {
     char cmd[8192] = "";
     wchar_t wcmd[8192], wlog[1024];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     SECURITY_ATTRIBUTES sa;
-    HANDLE out;
+    HANDLE out, input = NULL;
     int i;
     for (i = 0; argv[i]; i++) quote(cmd, sizeof cmd, argv[i]);
     MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wcmd, 8192);
@@ -59,11 +59,23 @@ int proc_start(proc *p, const char *const *argv, const char *log) {
     si.hStdOutput = out;
     si.hStdError = out;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    if (in) {
+        wchar_t win[1024];
+        MultiByteToWideChar(CP_UTF8, 0, in, -1, win, 1024);
+        input = CreateFileW(win, GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (input == INVALID_HANDLE_VALUE) {
+            CloseHandle(out);
+            return -1;
+        }
+        si.hStdInput = input;
+    }
     if (!CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi)) {
         CloseHandle(out);
+        if (input) CloseHandle(input);
         return -1;
     }
     CloseHandle(out);
+    if (input) CloseHandle(input);
     CloseHandle(pi.hThread);
     p->handle = (long long)(intptr_t)pi.hProcess;
     p->pid = (int)pi.dwProcessId;
@@ -81,6 +93,14 @@ int proc_wait(proc *p, int timeout_ms, int *code) {
     return 0;
 }
 
+int proc_start(proc *p, const char *const *argv, const char *log) { return proc_start_in(p, argv, log, NULL); }
+
+void proc_kill(proc *p) {
+    if (!p->handle) return;
+    TerminateProcess((HANDLE)(intptr_t)p->handle, 9);
+    proc_wait(p, 5000, NULL);
+}
+
 void proc_stop(proc *p) {
     if (!p->handle) return;
     /* the server stops cleanly on Ctrl+Break; without a console (CI) only a hard stop is possible */
@@ -89,7 +109,7 @@ void proc_stop(proc *p) {
     proc_wait(p, 5000, NULL);
 }
 #else
-int proc_start(proc *p, const char *const *argv, const char *log) {
+int proc_start_in(proc *p, const char *const *argv, const char *log, const char *in) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
@@ -97,6 +117,10 @@ int proc_start(proc *p, const char *const *argv, const char *log) {
         if (fd >= 0) {
             dup2(fd, 1);
             dup2(fd, 2);
+            close(fd);
+        }
+        if (in && (fd = open(in, O_RDONLY)) >= 0) {
+            dup2(fd, 0);
             close(fd);
         }
         execv(argv[0], (char *const *)argv);
@@ -127,6 +151,14 @@ int proc_wait(proc *p, int timeout_ms, int *code) {
         }
         waited += 20;
     }
+}
+
+int proc_start(proc *p, const char *const *argv, const char *log) { return proc_start_in(p, argv, log, NULL); }
+
+void proc_kill(proc *p) {
+    if (!p->handle) return;
+    kill((pid_t)p->pid, SIGKILL);
+    proc_wait(p, 5000, NULL);
 }
 
 void proc_stop(proc *p) {
