@@ -218,8 +218,10 @@ long long plat_file_mtime(const char *path) {
 #if defined(_WIN32)
     wchar_t *wp = wide(path);
     WIN32_FILE_ATTRIBUTE_DATA a;
-    BOOL ok = wp ? GetFileAttributesExW(wp, GetFileExInfoStandard, &a) : FALSE;
+    BOOL ok;
     ULARGE_INTEGER t;
+    memset(&a, 0, sizeof a); /* MSVC cannot see that a failed call leaves it unread (C4701) */
+    ok = wp ? GetFileAttributesExW(wp, GetFileExInfoStandard, &a) : FALSE;
     free(wp);
     if (!ok) return -1;
     t.LowPart = a.ftLastWriteTime.dwLowDateTime;
