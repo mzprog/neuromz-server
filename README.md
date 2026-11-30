@@ -166,7 +166,7 @@ idle_timeout_s = 300                             # default
 
 The sections: `[network]` bind, port, max_connections, idle_timeout_s,
 handshake_timeout_s · `[auth]` enabled, tokens_file · `[compute]` backend,
-cuda_device, cpu_threads, max_vram_mb · `[storage]` models_dir,
+cpu_kernels, gpu_driver, cudnn_path, cuda_device, cpu_threads, max_vram_mb · `[storage]` models_dir,
 datasets_dir, dataset_roots, default_save, allowed_save, max_model_mb,
 quota_per_user_mb, client_model_hours · `[jobs]` max_concurrent,
 queue_size, max_held, keep_finished_hours · `[limits]` max_frame_mb,
@@ -308,6 +308,11 @@ GPU jobs run goes back to the queue and runs again when it has the GPU to
 itself; out of memory alone, it fails with `out_of_memory` and a message
 that suggests a smaller batch. `cuda_device` picks the GPU,
 `cpu_threads` the OpenMP threads of a CPU job, `cpu_kernels` the CPU code (`fast`, the default: the library's packed, vectorised kernels; `reference`: its reference loops, bit for bit).
+`gpu_driver` the GPU code of requests that name none (`native`, the default; `cudnn`: NVIDIA's cuDNN 9
+for the convolutions, 2–4× faster on large ones — the library's decision 210 has the guide — where
+cuDNN is installed, `cudnn_path` naming its directory if it is not on the search path); a request or
+job chooses with `gpu_driver` (`neuromz --gpu-driver cudnn ...`), and `neuromz show device` tells
+which is the default and whether cuDNN is there.
 
 **The GPU is given back when idle**, as Ollama's `keep_alive` does:
 after `[compute] gpu_idle_release_minutes` (default 5; 0 = never) without

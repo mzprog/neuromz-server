@@ -25,6 +25,11 @@ server (protocol 1), 0.2 the first server of protocol 2.
   `server.info` and `server.capabilities` name the server's build ("SHA
   DATE": git short SHA, `-dirty` for a modified tree, the build date) and
   the library's. Capability `build-id`.
+- **The GPU driver** (S48, P75): `[compute] gpu_driver = native | cudnn`
+  (native by default) and `cudnn_path`; a request's or job's `gpu_driver`
+  chooses for it; the cuda backend in `server.capabilities` says the
+  default, cuDNN's version (or why it is missing) and cuDNN's call count.
+  Capability `gpu-driver`.
 - Windows: a taken-over upload removes its partial file even while the old
   connection still holds it (`FILE_SHARE_DELETE`); the GPU test waits
   through `preparing`; `plat_file_mtime` builds under MSVC `/W4 /WX`.

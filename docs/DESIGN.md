@@ -679,6 +679,21 @@ S47. **The build in every version line** (PROTOCOL P73). A field report's
     a new id recompiles one file. The greeting does not carry it (an
     unauthenticated peer learns no more than the version).
 
+S48. **The GPU driver: the server's default, a request's choice**
+    (PROTOCOL P75, capability `gpu-driver`; the library's decision 210).
+    `[compute] gpu_driver = native | cudnn` is set process-wide at start (with
+    `cudnn_path`, cuDNN's directory, when given); a request or a job that
+    names `gpu_driver` gets it on its own thread (`work_gpu_driver`, next to
+    `work_device`, reset by `work_device_done`), checked when a job is
+    submitted. The CUDA backend in `server.capabilities` says the default
+    (`gpu_driver`), cuDNN's version or why it is missing (`cudnn`,
+    `cudnn_reason`) and the convolution calls cuDNN computed
+    (`cudnn_convs`). A job that asks for cudnn where cuDNN is missing runs
+    the native code, as the library does; the device info says so. Native
+    is the default: the jobs here are MLPs, recurrent nets and Transformers,
+    which have no convolution (cuDNN changes nothing for them), and cuDNN is
+    a 1 GB dependency the server does not need otherwise.
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file
