@@ -253,6 +253,16 @@ static void backend_mp(nmzp_mw *w, const char *name) {
         nmzp_mw_kint(w, "thread_states", 0); /* the release took them (S39) */
         nmzp_mw_kint(w, "thread_states_busy", 0);
         nmzp_mw_kfloat(w, "thread_states_mb", 0.0);
+        /* the GPU driver and cuDNN as a live answer has them (S48), without starting the device (S54): the
+         * driver in force here (the server's [compute] gpu_driver: a request's own lasts only while it
+         * computes), and cuDNN from the last look (it is loaded once per process, so what that look saw
+         * still holds; no GPU work has run since, or the GPU would not be released) */
+        nmzp_mw_kstr(w, "gpu_driver", nmz_gpu_driver_name(nmz_gpu_driver_get()));
+        nmzp_mw_kstr(w, "cudnn", di.cudnn[0] ? di.cudnn : NULL);
+        if (!di.cudnn[0])
+            nmzp_mw_kstr(w, "cudnn_reason",
+                         di.cudnn_reason[0] ? di.cudnn_reason : "not known: no look at the GPU before its release");
+        nmzp_mw_kint(w, "cudnn_convs", (long long)di.cudnn_convs);
     } else if (nmz_backend_query(name, &di) != NMZ_OK) {
         nmzp_mw_kbool(w, "available", 0);
         nmzp_mw_kstr(w, "reason", di.note);

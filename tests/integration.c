@@ -2323,6 +2323,61 @@ static void t_gpu_flat(void) {
           e0, e1);
 }
 
+/* --------------------------- the GPU driver line of a released GPU (S54) */
+
+/* the cuda backend's item in server.capabilities (free the whole answer with nmzp_val_free(*all)) */
+static const nmzp_val *cuda_item(nmzp_val **all) {
+    const nmzp_val *b;
+    size_t i;
+    *all = get("server.capabilities", NULL, NULL);
+    b = nmzp_get(*all, "backends");
+    for (i = 0; b && i < b->n; i++)
+        if (nmzp_get_str(b->items[i], "name") && !strcmp(nmzp_get_str(b->items[i], "name"), "cuda")) return b->items[i];
+    return NULL;
+}
+
+static int same_str(const char *a, const char *b) { return (!a && !b) || (a && b && !strcmp(a, b)); }
+
+/* After a release, server.capabilities answered without gpu_driver, cudnn and cudnn_reason: `show device`
+ * lost its driver line whenever the GPU was idle. Now the released answer has them, equal to the live
+ * answer before the release, and the GPU stays released (memory_free_mb nil: nothing was asked of it). */
+static void t_gpu_released(void) {
+    nmzp_val *live_all = NULL, *rel_all = NULL, *again_all = NULL;
+    const nmzp_val *live = cuda_item(&live_all), *rel, *again;
+    long long convs_live = -1, convs_rel = -2;
+    int released = 0, released2 = 0;
+    req r;
+    CHECK(live && nmzp_get_str(live, "gpu_driver"), "the live answer has the GPU driver");
+    CHECK(live && (nmzp_get_str(live, "cudnn") || nmzp_get_str(live, "cudnn_reason")), "and cuDNN or why not");
+    begin(&r, "server.release");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "server.release");
+    rel = cuda_item(&rel_all);
+    CHECK(rel && nmzp_get_bool(nmzp_get(rel, "holding"), "released", &released) && released, "the GPU is released");
+    CHECK(rel && nmzp_is_nil(nmzp_get(rel, "memory_free_mb")), "the answer is the released one (memory_free_mb nil)");
+    CHECK(rel && live && same_str(nmzp_get_str(rel, "gpu_driver"), nmzp_get_str(live, "gpu_driver")),
+          "released: the GPU driver %s, as live (%s)", rel ? nmzp_get_str(rel, "gpu_driver") : "?",
+          live ? nmzp_get_str(live, "gpu_driver") : "?");
+    CHECK(rel && live && same_str(nmzp_get_str(rel, "cudnn"), nmzp_get_str(live, "cudnn")) &&
+              same_str(nmzp_get_str(rel, "cudnn_reason"), nmzp_get_str(live, "cudnn_reason")),
+          "released: cuDNN %s, as live", rel && nmzp_get_str(rel, "cudnn") ? nmzp_get_str(rel, "cudnn") : "(not there)");
+    CHECK(rel && live && nmzp_get_int(live, "cudnn_convs", &convs_live) && nmzp_get_int(rel, "cudnn_convs", &convs_rel) &&
+              convs_live == convs_rel,
+          "released: cudnn_convs %lld, as live (%lld)", convs_rel, convs_live);
+    again = cuda_item(&again_all); /* answering did not start the GPU again */
+    CHECK(again && nmzp_get_bool(nmzp_get(again, "holding"), "released", &released2) && released2 &&
+              nmzp_is_nil(nmzp_get(again, "memory_free_mb")) &&
+              same_str(nmzp_get_str(again, "gpu_driver"), nmzp_get_str(rel, "gpu_driver")),
+          "asked again: still released, the same driver line");
+    {
+        const char *drv = nmzp_get_str(rel, "gpu_driver"), *dn = nmzp_get_str(rel, "cudnn");
+        const char *why = nmzp_get_str(rel, "cudnn_reason");
+        printf("gpu released: driver %s, cuDNN %s\n", drv ? drv : "?", dn ? dn : why ? why : "?");
+    }
+    nmzp_val_free(live_all);
+    nmzp_val_free(rel_all);
+    nmzp_val_free(again_all);
+}
+
 /* ------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
@@ -2372,7 +2427,10 @@ int main(int argc, char **argv) {
     printf("server on port %d\n", g_port);
     if (gpu) {
         rc = t_gpu();
-        if (rc != 77) t_gpu_flat();
+        if (rc != 77) {
+            t_gpu_flat();
+            t_gpu_released();
+        }
         proc_stop(&g_proc);
         if (rc == 77) return 77;
         printf("%d checks, %d failed\n", g_checks, g_fails);
