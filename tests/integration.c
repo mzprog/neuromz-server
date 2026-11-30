@@ -1558,6 +1558,34 @@ static void t_held(void) {
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
 }
 
+/* the cpu backend's thread count in server.capabilities; -1 if absent */
+static long long cpu_threads_now(void) {
+    nmzp_val *caps = get("server.capabilities", NULL, NULL);
+    const nmzp_val *b = nmzp_get(caps, "backends");
+    long long n = -1;
+    size_t i;
+    for (i = 0; b && i < b->n; i++)
+        if (nmzp_get_str(b->items[i], "name") && !strcmp(nmzp_get_str(b->items[i], "name"), "cpu"))
+            nmzp_get_int(b->items[i], "threads", &n);
+    nmzp_val_free(caps);
+    return n;
+}
+
+/* [compute] cpu_threads is the count the library computes with (S49): it set OMP_NUM_THREADS after the OpenMP
+ * runtime had read it, and changed nothing */
+static void t_cpu_threads(void) {
+    const long long t0 = cpu_threads_now();
+    long long t1;
+    proc_stop(&g_proc);
+    CHECK(start_server("compute.cpu_threads", "3") == 0, "the server starts with cpu_threads 3");
+    t1 = cpu_threads_now();
+    /* a build without OpenMP computes on one thread whatever is set */
+    CHECK(t1 == 3 || (t0 == 1 && t1 == 1), "cpu_threads 3: the CPU computes with %lld threads (default %lld)", t1, t0);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    CHECK(cpu_threads_now() == t0, "the default thread count again");
+}
+
 static void t_log(void) {
     size_t n;
     char *text = plat_read_file(g_log, (size_t)64 << 20, &n);
@@ -1907,6 +1935,7 @@ int main(int argc, char **argv) {
     t_cancel_queued();
     t_restart();
     t_held();
+    t_cpu_threads();
     t_log();
     t_fuzz();
     CHECK(server_alive(), "the server is still up");

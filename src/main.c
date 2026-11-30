@@ -120,10 +120,9 @@ static void compute_setup(void) {
         snprintf(v, sizeof v, "%d", g_srv.cfg.cuda_device);
         plat_setenv("CUDA_VISIBLE_DEVICES", v);
     }
-    if (g_srv.cfg.cpu_threads > 0 && !plat_getenv("OMP_NUM_THREADS")) {
-        snprintf(v, sizeof v, "%d", g_srv.cfg.cpu_threads);
-        plat_setenv("OMP_NUM_THREADS", v);
-    }
+    /* the threads of a CPU job's products (S49): the library's own count, since OMP_NUM_THREADS set here would
+     * come after the OpenMP runtime read it (at load, before main); 0 leaves OpenMP's default */
+    if (g_srv.cfg.cpu_threads > 0) nmz_threads_set(g_srv.cfg.cpu_threads);
     { /* the CPU kernels of every job and request (S45; the library's decision 208) */
         nmz_cpu_kernels k = NMZ_CPU_FAST;
         if (nmz_cpu_kernels_parse(g_srv.cfg.cpu_kernels, &k) == NMZ_OK) nmz_cpu_kernels_set(k);

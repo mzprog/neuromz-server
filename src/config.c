@@ -85,7 +85,8 @@ static const key k_keys[] = {
     {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
      "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),
-     "Threads for one CPU job (OpenMP builds; sets OMP_NUM_THREADS); 0 = the library's default."},
+     "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set, S49); 0 = OpenMP's default\n"
+     "(OMP_NUM_THREADS when the server was started with it, else every core)."},
     {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
      "A job that does not fit waits for the others, then fails cleanly if it still does not."},
