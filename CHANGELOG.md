@@ -15,6 +15,12 @@ server (protocol 1), 0.2 the first server of protocol 2.
 
 ### 2.0.0 items — 2026-11-30
 
+- **Float64 columns** (S51, P76, capability `nmzd-f64`): uploads of `.nmzd`
+  version 2 (float64 columns) are read; a CSV's prices are kept in double
+  precision in the parsed copy (now `SHA.f64.nmzd`; a float32 copy from
+  before is replaced), and windows are scaled from the double values, so a
+  CSV and its float64 `.nmzd` train to the same result, bit for bit.
+
 - **Held jobs join the queue as soon as a restart restores it** (S50): the
   restore ends by promoting held jobs into any room the restart left (a
   raised `queue_size` or `max_queued_jobs`), oldest first, and the start-up

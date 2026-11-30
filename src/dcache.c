@@ -11,7 +11,13 @@
  * instead of the text: a binary read, no parsing.
  *
  * Every job makes its own dataset from the shared table (columns, windows,
- * the legacy split), so the table itself is never changed. */
+ * the legacy split), so the table itself is never changed.
+ *
+ * The copy keeps the CSV's float64 columns (S51; the library's decision
+ * 215: numbers float32 cannot hold exactly, such as prices), so windows
+ * scaled from the copy equal those scaled from the CSV. It is named
+ * SHA.f64.nmzd: a copy written before S51 (SHA.nmzd, float32 only) is not
+ * read again, and is removed when its replacement is written. */
 #include "server.h"
 
 #include <stdlib.h>
@@ -40,12 +46,14 @@ static int cache_dir(char *out, size_t n) {
     return plat_join(out, n, g_srv.cfg.datasets_dir, ".cache");
 }
 
-static int cache_file(const char *sha, char *out, size_t n) {
-    char dir[CFG_PATH], name[80];
+static int cache_name(const char *sha, const char *suffix, char *out, size_t n) {
+    char dir[CFG_PATH], name[96];
     if (cache_dir(dir, sizeof dir)) return -1;
-    snprintf(name, sizeof name, "%s.nmzd", sha);
+    snprintf(name, sizeof name, "%s%s", sha, suffix);
     return plat_join(out, n, dir, name);
 }
+
+static int cache_file(const char *sha, char *out, size_t n) { return cache_name(sha, ".f64.nmzd", out, n); }
 
 /* drop unused tables, oldest first, until the memory fits (lock held) */
 static void trim(size_t limit) {
@@ -108,10 +116,14 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
         if (sha[0] && !binary) { /* an uploaded .nmzd is read as it is */
             char dir[CFG_PATH];
             /* kept undecided (the first row as text too): every job decides its header as before */
-            if (!cache_dir(dir, sizeof dir) && !plat_mkdirs(dir) && !cache_file(sha, cf, sizeof cf) &&
-                nmz_table_save_nmzd(t, -2, cf) != NMZ_OK)
-                log_line(LOG_WARN, "dataset", "dataset=%s message=%s", name,
-                         log_quote("the parsed copy could not be written; it is parsed again next time"));
+            if (!cache_dir(dir, sizeof dir) && !plat_mkdirs(dir) && !cache_file(sha, cf, sizeof cf)) {
+                char old[CFG_PATH];
+                if (nmz_table_save_nmzd_f64(t, -2, "auto", cf) != NMZ_OK)
+                    log_line(LOG_WARN, "dataset", "dataset=%s message=%s", name,
+                             log_quote("the parsed copy could not be written; it is parsed again next time"));
+                else if (!cache_name(sha, ".nmzd", old, sizeof old)) /* the float32 copy of before S51 */
+                    plat_remove(old);
+            }
         }
     }
     t_source = from_disk ? "disk" : binary ? "nmzd" : "parsed";
@@ -189,6 +201,7 @@ void dcache_forget(const char *sha) {
         }
     plat_unlock(&g_mu);
     if (!cache_file(sha, cf, sizeof cf)) plat_remove(cf);
+    if (!cache_name(sha, ".nmzd", cf, sizeof cf)) plat_remove(cf); /* a copy of before S51 */
 }
 
 void dcache_stats(dcache_stats_t *st) {

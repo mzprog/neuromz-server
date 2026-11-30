@@ -341,7 +341,7 @@ memory ("shared GPU memory" in the Task Manager) and training crawled.
 
 A CSV dataset is parsed **once**: the first job that reads it turns it
 into a table and writes it to `[storage] cache_dir` (default
-`datasets_dir/.cache`) as `SHA256.nmzd`, named by the content, so the
+`datasets_dir/.cache`) as `SHA256.f64.nmzd`, named by the content, so the
 same file uploaded twice, or into two projects, is parsed once. Tables
 stay in memory up to `dataset_cache_mb` (default 1024; least recently
 used first out; 0 = read the `.nmzd` copy for each job); after a restart
@@ -354,7 +354,11 @@ log's `event=job message=timing` line splits every training job's time
 (S40), and the program's `NEUROMZ_TIMING=1` splits the client's side.
 
 Clients may also upload `.nmzd` themselves (`neuromz pack`, format
-`nmzd`, checked whole before it is stored). Jobs and `models.test` choose
+`nmzd`, checked whole before it is stored), version 2 too: columns kept
+as float64 (`pack --f64-columns`, capability `nmzd-f64`). A CSV's numbers
+that float32 cannot hold exactly (prices such as 2650.123) stay in double
+precision in the parsed copy, and windows are scaled from the double
+values, so a CSV and its float64 `.nmzd` give the same windows (S51). Jobs and `models.test` choose
 **columns** by name, index or range (`inputs`, `targets`) and cut
 **windows** from a series on the server (`window`: size, stride, horizon,
 a series column, per-window `minmax`, `zscore` or `last` scaling), so one

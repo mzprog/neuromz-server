@@ -210,6 +210,7 @@ void api_capability_list(nmzp_mw *w) {
     /* P73, P74 */
     nmzp_mw_str(w, "build-id");           /* server.info and server.capabilities say the build */
     nmzp_mw_str(w, "gpu-driver");         /* gpu_driver in requests and jobs; the cuda backend's driver and cuDNN (S48) */
+    nmzp_mw_str(w, "nmzd-f64");           /* .nmzd version 2: float64 columns read, kept in the cache, windows in double (S51) */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");

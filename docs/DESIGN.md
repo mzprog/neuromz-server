@@ -729,6 +729,23 @@ S50. **Held jobs are promoted as soon as a restart restores the queue.**
     `promoted=2`); `t_held`'s restart, with no room, logs `promoted=0` and
     keeps them held.
 
+S51. **Float64 columns: the parsed copy keeps them, windows are scaled
+    from them** (PROTOCOL P76, capability `nmzd-f64`; the library's decision
+    215). A table now keeps a CSV's numeric columns that float32 cannot
+    hold exactly (prices such as 2650.123) in double precision, and a
+    `.nmzd` version 2 may store float64 columns; windows are scaled from
+    the double values. The server's parsed copy of a CSV (S36) is written
+    with those columns (`nmz_table_save_nmzd_f64(..., "auto")`), so a job
+    reading the copy from disk gets the same windows as one that parsed the
+    CSV. Its name changes to `SHA.f64.nmzd`: a copy written before (float32
+    only) is not read again, and is removed when the new one is written or
+    the dataset goes. Uploaded version-2 files are checked whole, as any
+    `.nmzd`. Tested by `t_nmzd_f64` (a CSV of prices, its float64 `.nmzd`
+    and its float32 `.nmzd`, each trained with minmax windows from the same
+    stored model: the CSV and the float64 file give the same loss to the
+    bit, 0.00093123098632074276, the float32 file another, 0.00093170193;
+    the CSV again from its copy the same; the copy is version 2).
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file

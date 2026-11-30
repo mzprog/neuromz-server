@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "neuromz.h"
 #include "nmzp.h"
 #include "nmzp_json.h"
 #include "plat.h"
@@ -1477,6 +1478,133 @@ static char *batch_of(const char *label, char *bid, size_t n) {
  * order as room frees; a held job cancels at once, the batch's cancel takes them all; held jobs stay
  * held over a restart; a job outside a batch still gets queue_full, and so does every job with
  * max_held 0 */
+/* S51: float64 columns. Windows trained from a CSV of prices, from its .nmzd with float64 columns and from a
+ * float32 .nmzd: the first two give the same loss to the bit (the same windows, scaled in double), the
+ * float32 file another; the server's parsed copy of the CSV is a version-2 file (SHA.f64.nmzd) */
+static int f64_cache_v2 = 0;
+static void f64_cache_file(const char *name, void *ud) {
+    char path[1300];
+    FILE *f;
+    unsigned char h[12];
+    if (!strstr(name, ".f64.nmzd")) return;
+    snprintf(path, sizeof path, "%s/%s", (const char *)ud, name);
+    if ((f = fopen(path, "rb")) != NULL) {
+        if (fread(h, 1, 12, f) == 12 && h[8] == 2) f64_cache_v2++;
+        fclose(f);
+    }
+}
+
+static double f64_train(const char *dataset, char *st, size_t stn) {
+    req r;
+    char id[24];
+    nmzp_val *v;
+    double loss = -1;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-f64");
+    nmzp_mw_kstr(&r.w, "dataset", dataset);
+    nmzp_mw_kstr(&r.w, "inputs", "open..close");
+    nmzp_mw_kstr(&r.w, "targets", "next");
+    nmzp_mw_kbool(&r.w, "header", 1);
+    nmzp_mw_kstr(&r.w, "save", "client"); /* the stored model stays as it was: every job starts from it */
+    nmzp_mw_key(&r.w, "window");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "size", 8);
+    nmzp_mw_kstr(&r.w, "scale", "minmax");
+    nmzp_mw_kstr(&r.w, "scale_targets", "same");
+    nmzp_mw_end_map(&r.w);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 3); /* the model's own seed decides the shuffle: the same order every time */
+    nmzp_mw_end_map(&r.w);
+    submit_req(&r, id, sizeof id, dataset);
+    v = job_end(id);
+    snprintf(st, stn, "%s", v && nmzp_get_str(v, "state") ? nmzp_get_str(v, "state") : "?");
+    if (v) nmzp_get_num(nmzp_get(v, "result"), "loss", &loss);
+    if (v && strcmp(st, "succeeded")) printf("  %s: %s\n", dataset, str_err(v));
+    nmzp_val_free(v);
+    return loss;
+}
+
+static void t_nmzd_f64(void) {
+    char *csv, path[1100], sets[1100], cache[1200], st[24];
+    size_t w = 0, n = 0;
+    int i;
+    double l_csv, l_64, l_32;
+    nmz_table *t = NULL;
+    void *b;
+    nmzp_val *caps = get("server.capabilities", NULL, NULL);
+    const nmzp_val *cl = nmzp_get(caps, "capabilities");
+    int has = 0;
+    for (i = 0; cl && i < (int)cl->n; i++) has |= nmzp_str(cl->items[i]) && !strcmp(nmzp_str(cl->items[i]), "nmzd-f64");
+    CHECK(has, "server.capabilities has nmzd-f64");
+    nmzp_val_free(caps);
+    csv = malloc(400 * 64);
+    w += (size_t)snprintf(csv + w, 400 * 64 - w, "open,high,low,close,next\n");
+    for (i = 0; i < 400; i++) { /* gold-like prices with three decimals: not exact in float32 */
+        double o = 2650.0 + (double)((i * 37) % 101) * 0.013 + i * 0.001, c = o + (double)((i * 53) % 17 - 8) * 0.011;
+        w += (size_t)snprintf(csv + w, 400 * 64 - w, "%.3f,%.3f,%.3f,%.3f,%.3f\n", o, (o > c ? o : c) + 0.123,
+                              (o < c ? o : c) - 0.087, c, c + (double)((i * 29) % 13 - 6) * 0.007);
+    }
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-gold", "csv", csv, w, NULL), "ok"), "upload it-gold.csv");
+    plat_join(path, sizeof path, g_dir, "it-gold.csv");
+    {
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(csv, 1, w, f);
+            fclose(f);
+        }
+    }
+    free(csv);
+    CHECK(nmz_table_load(&t, path, NULL) == NMZ_OK, "the CSV loads locally");
+    plat_join(path, sizeof path, g_dir, "it-gold64.nmzd");
+    CHECK(t && nmz_table_save_nmzd_f64(t, 1, "auto", path) == NMZ_OK, "pack with float64 columns");
+    b = plat_read_file(path, 1u << 26, &n);
+    CHECK(b && n > 12 && ((unsigned char *)b)[8] == 2, "the packed file is version 2");
+    CHECK(b && !strcmp(upload(g_admin, "datasets.upload", "it-gold64", "nmzd", b, n, NULL), "ok"), "upload it-gold64.nmzd");
+    free(b);
+    plat_join(path, sizeof path, g_dir, "it-gold32.nmzd");
+    CHECK(t && nmz_table_save_nmzd(t, 1, path) == NMZ_OK, "pack as float32");
+    b = plat_read_file(path, 1u << 26, &n);
+    CHECK(b && !strcmp(upload(g_admin, "datasets.upload", "it-gold32", "nmzd", b, n, NULL), "ok"), "upload it-gold32.nmzd");
+    free(b);
+    nmz_table_free(t);
+    {
+        req m;
+        begin(&m, "models.create");
+        nmzp_mw_kstr(&m.w, "name", "it-f64");
+        nmzp_mw_key(&m.w, "args");
+        nmzp_mw_arr(&m.w);
+        nmzp_mw_str(&m.w, "8x4");
+        nmzp_mw_str(&m.w, "16:tanh");
+        nmzp_mw_str(&m.w, "1:linear");
+        nmzp_mw_str(&m.w, "--seed");
+        nmzp_mw_str(&m.w, "5");
+        nmzp_mw_str(&m.w, "--optimizer");
+        nmzp_mw_str(&m.w, "adam");
+        nmzp_mw_str(&m.w, "--lr");
+        nmzp_mw_str(&m.w, "0.01");
+        nmzp_mw_end_arr(&m.w);
+        nmzp_mw_kbool(&m.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &m), "ok"), "create it-f64");
+    }
+    l_csv = f64_train("it-gold", st, sizeof st);
+    CHECK(!strcmp(st, "succeeded"), "windows from the CSV: %s", st);
+    l_64 = f64_train("it-gold64", st, sizeof st);
+    CHECK(!strcmp(st, "succeeded"), "windows from the float64 .nmzd: %s", st);
+    l_32 = f64_train("it-gold32", st, sizeof st);
+    CHECK(!strcmp(st, "succeeded"), "windows from the float32 .nmzd: %s", st);
+    printf("  windowed training loss: CSV %.17g, float64 .nmzd %.17g, float32 .nmzd %.17g\n", l_csv, l_64, l_32);
+    CHECK(l_csv >= 0 && l_csv == l_64, "the CSV and the float64 file train to the same loss, bit for bit");
+    CHECK(l_32 != l_csv, "the float32 file's windows differ (its prices were rounded before the scaling)");
+    l_64 = f64_train("it-gold", st, sizeof st); /* again: from the parsed copy in memory */
+    CHECK(l_64 == l_csv, "the CSV again (its parsed copy) gives the same loss");
+    plat_join(sets, sizeof sets, g_dir, "datasets");
+    plat_join(cache, sizeof cache, sets, ".cache");
+    f64_cache_v2 = 0;
+    plat_list_dir(cache, ".nmzd", f64_cache_file, cache);
+    CHECK(f64_cache_v2 >= 1, "the CSV's parsed copy is SHA.f64.nmzd, version 2 (%d)", f64_cache_v2);
+}
+
 static void t_held(void) {
     char id[6][24], bid[24], st[24], name[32];
     nmzp_val *v;
@@ -1975,6 +2103,7 @@ int main(int argc, char **argv) {
     t_gaps();
     t_fifo();
     t_dataset_cache();
+    t_nmzd_f64();
     t_cancel_queued();
     t_restart();
     t_held();
