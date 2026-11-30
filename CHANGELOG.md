@@ -15,6 +15,9 @@ server (protocol 1), 0.2 the first server of protocol 2.
 
 ### The remaining gaps of a study — 2026-11-29
 
+- **The fast CPU kernels** (S45): `[compute] cpu_kernels = fast` (default)
+  or `reference`; OpenMP threads by default (`cpu_threads`); the kernels
+  in `server.capabilities`. `dist/server.conf.example` lists every key again.
 - **Jobs on one model queue in order** (S44): a later job waits for the
   earlier ones ("waiting for j124") instead of being refused, other models'
   jobs run around it, and a failed or cancelled job cancels the model's

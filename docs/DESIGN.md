@@ -613,6 +613,18 @@ S44. **A queue per model.** `hold()` used to claim the model at submit and
     model's job running meanwhile, the cancel cascading, the order of start
     and end, the model free at the end).
 
+S45. **The fast CPU kernels by default** (`[compute] cpu_kernels = fast |
+    reference`, the library's decision 208). Set process-wide at start, so
+    every job and request on the CPU uses it; traces always run on the
+    reference (the library sees to that). `server.capabilities` says which
+    (P72). The server is now built with OpenMP when the compiler has it
+    (`NMZ_OPENMP`, default ON): a CPU job's products use `[compute]
+    cpu_threads` threads (0 = the library's default, every core). With
+    several CPU jobs at once (`max_concurrent_jobs`), set `cpu_threads` to
+    the cores divided by them, or the jobs share the cores badly. The
+    example configuration is generated again (`--example-config`): it had
+    missed keys added since it was last written.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for

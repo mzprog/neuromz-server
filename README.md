@@ -306,7 +306,7 @@ free when the GPU started). A job that runs out of GPU memory while other
 GPU jobs run goes back to the queue and runs again when it has the GPU to
 itself; out of memory alone, it fails with `out_of_memory` and a message
 that suggests a smaller batch. `cuda_device` picks the GPU,
-`cpu_threads` the OpenMP threads of a CPU job.
+`cpu_threads` the OpenMP threads of a CPU job, `cpu_kernels` the CPU code (`fast`, the default: the library's packed, vectorised kernels; `reference`: its reference loops, bit for bit).
 
 **The GPU is given back when idle**, as Ollama's `keep_alive` does:
 after `[compute] gpu_idle_release_minutes` (default 5; 0 = never) without
