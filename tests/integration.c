@@ -762,6 +762,11 @@ static const char *job_state(const char *id, char *out, size_t n) {
     return out;
 }
 
+/* a state of a job that has not ended: waiting (queued, held) or started (preparing, running) */
+static int not_ended(const char *st) {
+    return !strcmp(st, "queued") || !strcmp(st, "held") || !strcmp(st, "preparing") || !strcmp(st, "running");
+}
+
 static void submit(const char *model, const char *dataset, long long epochs, int batch1, const char *device, char *id,
                    size_t n) {
     req r;
@@ -831,7 +836,7 @@ static nmzp_val *job_end(const char *id) {
     for (k = 0; k < 600; k++) {
         nmzp_val *v = get("jobs.status", "id", id);
         const char *st = nmzp_get_str(v, "state");
-        if (st && strcmp(st, "queued") && strcmp(st, "running") && strcmp(st, "preparing")) return v;
+        if (st && !not_ended(st)) return v;
         nmzp_val_free(v);
         nmzp_sleep_ms(100);
     }
@@ -1477,7 +1482,7 @@ static int t_gpu(void) {
         char sa[24], sb[24];
         job_state(ida, sa, sizeof sa);
         job_state(idb, sb, sizeof sb);
-        if (strcmp(sa, "queued") && strcmp(sa, "running") && strcmp(sb, "queued") && strcmp(sb, "running")) break;
+        if (!not_ended(sa) && !not_ended(sb)) break;
         nmzp_sleep_ms(100);
     }
     j = get("jobs.status", "id", ida);
@@ -1557,7 +1562,7 @@ static double flat_job(long long epochs) {
     if (!id[0]) return -1;
     for (k = 0; k < 2400; k++) { /* 120 s */
         job_state(id, st, sizeof st);
-        if (strcmp(st, "queued") && strcmp(st, "running")) break;
+        if (!not_ended(st)) break; /* preparing (S41) is not the end either */
         nmzp_sleep_ms(50);
     }
     v = get("jobs.status", "id", id);
