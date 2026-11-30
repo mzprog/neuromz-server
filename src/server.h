@@ -258,7 +258,6 @@ int mcache_load(const char *project, const char *name, const char *path, unsigne
  * keep_s > 0 = the request's keep_alive */
 void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok);
 void mcache_forget(const char *project, const char *name); /* name NULL: the whole project */
-int mcache_holds(const char *project, const char *name, unsigned long long stamp, const char *device);
 void mcache_idle_check(void);
 size_t mcache_release_device_begin(void);
 void mcache_release_device_end(void);

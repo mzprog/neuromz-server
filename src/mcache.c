@@ -133,18 +133,6 @@ int mcache_load(const char *project, const char *name, const char *path, unsigne
     return 0;
 }
 
-int mcache_holds(const char *project, const char *name, unsigned long long stamp, const char *device) {
-    mc_entry *x;
-    int n = 0;
-    plat_lock(&g_mu);
-    for (x = g_list; x; x = x->next)
-        if (!strcmp(x->project, project) && !strcmp(x->name, name) && x->stamp == stamp && !x->dead &&
-            (!device || !strcmp(x->device, device)))
-            n++;
-    plat_unlock(&g_mu);
-    return n;
-}
-
 void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
     mc_entry **pp, *victims = NULL, **vt = &victims, *x = (mc_entry *)ref->entry, *mine = NULL;
     double now = nmzp_clock();
@@ -278,12 +266,19 @@ void mcache_stats(nmzp_mw *w) {
     nmzp_mw_end_map(w);
 }
 
+/* at exit: the idle entries; a request still computing (the connections had 15 s) keeps its net, which its
+ * mcache_done frees (dead) if it ever comes back */
 void mcache_shutdown(void) {
-    mc_entry *victims;
+    mc_entry **pp, *victims = NULL, **vt = &victims;
     plat_lock(&g_mu);
-    victims = g_list;
-    g_list = NULL;
-    g_bytes = 0;
+    for (pp = &g_list; *pp;) {
+        if ((*pp)->busy) {
+            (*pp)->dead = 1;
+            pp = &(*pp)->next;
+        } else {
+            unlink_entry(pp, &vt);
+        }
+    }
     plat_unlock(&g_mu);
     free_victims(victims, "shutdown");
 }
