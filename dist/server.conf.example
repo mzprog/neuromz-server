@@ -136,6 +136,17 @@ gpu_idle_release_minutes = 5
 # 0..100000
 max_keep_alive_minutes = 240
 
+# Models kept loaded for predict, test and generate, in MiB of host memory (S55): a request
+# then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.
+# A model is read again after any write (upload, overwrite, training). 0 = no cache.
+# 0..10000000
+model_cache_mb = 2048
+
+# A cached model unused this many minutes is freed (a request's keep_alive keeps it longer);
+# its GPU copy goes earlier, with the GPU's idle release. 0 = only the MiB bound frees them.
+# 0..100000
+model_cache_idle_minutes = 30
+
 [storage]
 
 # Where the stored models live.

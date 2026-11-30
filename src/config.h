@@ -33,6 +33,8 @@ typedef struct server_config {
     /* [limits] */
     int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
     int upload_zstd_window_mb; /* S52: the largest window a compressed upload may ask for; 0 = no compressed uploads */
+    /* [compute] the model cache (S55): MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
+    int model_cache_mb, model_cache_idle_minutes;
     /* [trace] */
     int trace_enabled, trace_max_events;
     /* [logging] */

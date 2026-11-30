@@ -457,12 +457,15 @@ void work_device_done(void) {
 static int release_locked(const char *why, size_t *freed, size_t *held) {
     nmz_device_info di;
     nmz_status s;
+    size_t nets;
     memset(&di, 0, sizeof di);
     if (nmz_backend_query("cuda", &di) == NMZ_OK) { /* the last look, before the context goes */
         g_snap = di;
         g_have_snap = 1;
     }
+    nets = mcache_release_device_begin(); /* the cached models' GPU copies first (S55): their host copies stay */
     s = nmz_backend_release_idle("cuda", freed, held);
+    mcache_release_device_end();
     if (s != NMZ_OK) {
         log_line(LOG_WARN, "gpu", "message=%s", log_quote(nmz_last_error()));
         return -1;
@@ -471,8 +474,8 @@ static int release_locked(const char *why, size_t *freed, size_t *held) {
     g_released_at = nmzp_clock();
     g_freed_total += (long long)*freed;
     g_states_logged = 0; /* the release took every per-thread state */
-    log_line(LOG_INFO, "gpu", "message=released reason=%s freed_mb=%.1f held_mb=%.1f thread_states=0", why,
-             *freed / 1048576.0, *held / 1048576.0);
+    log_line(LOG_INFO, "gpu", "message=released reason=%s freed_mb=%.1f held_mb=%.1f thread_states=0 cached_models=%zu", why,
+             *freed / 1048576.0, *held / 1048576.0, nets);
     return 0;
 }
 

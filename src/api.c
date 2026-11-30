@@ -213,6 +213,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "nmzd-f64");           /* .nmzd version 2: float64 columns read, kept in the cache, windows in double (S51) */
     nmzp_mw_str(w, "generate-2");         /* models.generate: BPE models, top_p, stop (a list), repetition_penalty, end (S53) */
     nmzp_mw_str(w, "generate-stream");    /* models.generate_stream: the text as it is produced (S53) */
+    nmzp_mw_str(w, "model-cache"); /* models kept loaded for inference; server.capabilities "model_cache" (S55) */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream (S52) */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
@@ -327,6 +328,8 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     backend_mp(w, "cuda");
     nmzp_mw_end_arr(w);
     nmzp_mw_kstr(w, "default_device", g_srv.default_device);
+    nmzp_mw_key(w, "model_cache"); /* S55: counts and MiB only, no names (they may be other projects') */
+    mcache_stats(w);
     nmzp_mw_key(w, "presets");
     nmzp_mw_arr(w);
     for (i = 0; i < nmz_preset_count(); i++) {
@@ -624,7 +627,13 @@ static int op_download(request *rq, api_error *e) {
     return r;
 }
 
-/* inference: the model loaded for this request, on the device asked for */
+/* where a request's net came from (S55): "model_cache" hit, miss or off, and the seconds it took */
+static void cache_fields(nmzp_mw *w, const mcache_ref *ref) {
+    nmzp_mw_kstr(w, "model_cache", ref->hit ? "hit" : mcache_enabled() ? "miss" : "off");
+    nmzp_mw_kfloat(w, "load_s", ref->load_s);
+}
+
+/* inference: the model for this request (the model cache's, S55, else loaded for it), on the device asked for */
 typedef int (*infer_fn)(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 
 static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
@@ -634,24 +643,27 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
     char proj[65];
     int r = -1;
     long keep = -1;
+    unsigned long long stamp = 0;
+    mcache_ref ref;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         work_keep_alive(rq->args, proj, rq->u.name, &keep, e))
         return -1;
     if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str");
-    if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e) ||
+    if (store_model_file_stamp(proj, name, path, sizeof path, &stamp, e) || work_gpu_driver(rq->args, e) ||
         work_device(device, used, sizeof used, e))
         return -1;
     work_device_keep(keep); /* the GPU stays this long after the request (S38) */
-    if (!work_load(path, &net, e)) {
+    if (!mcache_load(proj, name, path, stamp, used, &net, &ref, e)) {
         nmzp_mw_map(w);
         if (!fn(net, rq->args, w, e)) {
             nmzp_mw_kstr(w, "device", used);
+            cache_fields(w, &ref);
             nmzp_mw_end_map(w);
             r = 0;
         }
+        mcache_done(&ref, net, keep, r == 0); /* before the GPU's count drops: its release never meets this net */
     }
     work_device_done();
-    nmz_net_free(net);
     return r;
 }
 
@@ -667,6 +679,7 @@ typedef struct gen_stream {
     uint64_t size;
     int started, gone;
     char used[8];
+    const mcache_ref *ref;
 } gen_stream;
 
 static int gen_head(gen_stream *gs) {
@@ -678,6 +691,7 @@ static int gen_head(gen_stream *gs) {
     nmzp_mw_map(&w);
     nmzp_mw_kstr(&w, "kind", "text");
     nmzp_mw_kstr(&w, "device", gs->used);
+    if (gs->ref) cache_fields(&w, gs->ref);
     nmzp_mw_end_map(&w);
     r = conn_send(gs->rq->conn, NMZP_RESPONSE, NMZP_MORE, gs->rq->id, head.data, head.len);
     nmzp_buf_free(&head);
@@ -708,6 +722,8 @@ static int op_generate_stream(request *rq, api_error *e) {
     long keep = -1;
     gen_stream gs;
     int r = 1;
+    unsigned long long stamp = 0;
+    mcache_ref ref;
     memset(&gs, 0, sizeof gs);
     gs.rq = rq;
     nmzp_sha256_init(&gs.sha);
@@ -715,11 +731,12 @@ static int op_generate_stream(request *rq, api_error *e) {
         work_keep_alive(rq->args, proj, rq->u.name, &keep, e))
         return 1;
     if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str"), 1;
-    if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e) ||
+    if (store_model_file_stamp(proj, name, path, sizeof path, &stamp, e) || work_gpu_driver(rq->args, e) ||
         work_device(device, gs.used, sizeof gs.used, e))
         return 1;
     work_device_keep(keep);
-    if (!work_load(path, &net, e)) {
+    if (!mcache_load(proj, name, path, stamp, gs.used, &net, &ref, e)) {
+        gs.ref = &ref;
         if (!work_generate_stream(net, rq->args, gen_piece, &gs, e)) {
             if (gs.gone) {
                 r = -1;
@@ -745,9 +762,10 @@ static int op_generate_stream(request *rq, api_error *e) {
         } else if (gs.started) { /* failed after the head: END cannot be sent truthfully; the stream stops here */
             r = -1;
         }
+        /* a generation the client stopped ended cleanly (the library resets the net): the net stays usable */
+        mcache_done(&ref, net, keep, r == 0 || rq->abort || gs.gone);
     }
     work_device_done();
-    nmz_net_free(net);
     return r;
 }
 

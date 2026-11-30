@@ -1921,6 +1921,244 @@ static void t_generate_stream(void) {
     free(nm);
 }
 
+/* ------------------------------------------------------ the model cache (S55) */
+
+/* a generate's answer (caller frees): its text and where its net came from */
+static nmzp_val *mc_generate(const char *model, int seed, const char **text, const char **source, double *load_s) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    const nmzp_val *tx;
+    begin(&r, "models.generate");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_kstr(&r.w, "prime", "the ");
+    nmzp_mw_kint(&r.w, "length", 40);
+    nmzp_mw_kint(&r.w, "seed", seed);
+    *text = *source = NULL;
+    if (load_s) *load_s = -1;
+    if (call(g_admin, &r, &v, &e) != 0) {
+        CHECK(0, "models.generate %s: %s", model, e.message);
+        return v;
+    }
+    tx = nmzp_get(v, "texts");
+    *text = tx && tx->n == 1 ? nmzp_str(tx->items[0]) : NULL;
+    *source = nmzp_get_str(v, "model_cache");
+    if (load_s) nmzp_get_num(v, "load_s", load_s);
+    return v;
+}
+
+/* one predict of a 2-input model: where its net came from ("" = failed) */
+static const char *mc_predict(const char *model) {
+    static char out[4][16];
+    static int k;
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 0);
+    nmzp_mw_int(&r.w, 1);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_end_arr(&r.w);
+    k = (k + 1) % 4;
+    snprintf(out[k], sizeof out[k], "%s", call(g_admin, &r, &v, NULL) == 0 && nmzp_get_str(v, "model_cache") ?
+                                               nmzp_get_str(v, "model_cache") : "");
+    nmzp_val_free(v);
+    return out[k];
+}
+
+/* server.capabilities model_cache: one number (-1 = absent) */
+static double mc_stat(const char *key) {
+    nmzp_val *caps = get("server.capabilities", NULL, NULL);
+    double d = -1;
+    if (!nmzp_get_num(nmzp_get(caps, "model_cache"), key, &d)) d = -1;
+    nmzp_val_free(caps);
+    return d;
+}
+
+static void mc_create(const char *name, const char *a, const char *b, const char *c, const char *d) {
+    req r;
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, a);
+    nmzp_mw_str(&r.w, b);
+    nmzp_mw_str(&r.w, c);
+    if (d) nmzp_mw_str(&r.w, d);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "create %s", name);
+}
+
+typedef struct mc_arg {
+    int ok, same;
+    const char *want;
+} mc_arg;
+
+static void mc_worker(void *arg) {
+    mc_arg *a = (mc_arg *)arg;
+    int i;
+    for (i = 0; i < 3; i++) {
+        const char *t, *src;
+        nmzp_val *v = mc_generate("it-mc", 11, &t, &src, NULL);
+        a->ok += t != NULL;
+        a->same += t && a->want && !strcmp(t, a->want);
+        nmzp_val_free(v);
+    }
+}
+
+static void t_model_cache(void) {
+    const char *t1, *t2, *t3, *t4, *s1, *s2, *s3, *s4;
+    nmzp_val *v1, *v2, *v3, *v4, *caps;
+    double l1 = -1, l2 = -1, last_use, waited = -1;
+    char id[24], *t1_copy = NULL;
+    int i, has = 0;
+    req r;
+    proc_stop(&g_proc);
+    CHECK(start_server("compute.model_cache_idle_minutes", "1") == 0, "the server starts with model_cache_idle_minutes 1");
+    caps = get("server.capabilities", NULL, NULL);
+    for (i = 0; caps && nmzp_get(caps, "capabilities") && i < (int)nmzp_get(caps, "capabilities")->n; i++)
+        has |= nmzp_str(nmzp_get(caps, "capabilities")->items[i]) &&
+               !strcmp(nmzp_str(nmzp_get(caps, "capabilities")->items[i]), "model-cache");
+    nmzp_val_free(caps);
+    CHECK(has && mc_stat("limit_mb") == 2048 && mc_stat("models") == 0, "model-cache announced; 2048 MiB, empty");
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-mc");
+    nmzp_mw_kstr(&r.w, "preset", "char-gpt");
+    nmzp_mw_kstr(&r.w, "dataset", "it-prose");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "a character Transformer it-mc");
+    /* a second generate takes the net from the cache and gives the same text */
+    v1 = mc_generate("it-mc", 11, &t1, &s1, &l1);
+    v2 = mc_generate("it-mc", 11, &t2, &s2, &l2);
+    CHECK(s1 && !strcmp(s1, "miss") && s2 && !strcmp(s2, "hit"), "first from the file (%s), then from the cache (%s)",
+          s1 ? s1 : "?", s2 ? s2 : "?");
+    CHECK(t1 && t2 && !strcmp(t1, t2), "the same text from the cache");
+    CHECK(l2 >= 0 && l2 <= l1, "the cache's net in %.4f s, the file's in %.4f s", l2, l1);
+    printf("  model cache: it-mc read in %.4f s, then taken from the cache in %.6f s\n", l1, l2);
+    if (t1 && (t1_copy = malloc(strlen(t1) + 1)) != NULL) memcpy(t1_copy, t1, strlen(t1) + 1);
+    nmzp_val_free(v1);
+    nmzp_val_free(v2);
+    { /* streamed: the head says hit, the text is the same */
+        nmzp_client c;
+        nmzp_error e;
+        nmzp_buf got;
+        nmzp_val *head = NULL;
+        begin(&r, "models.generate_stream");
+        nmzp_mw_kstr(&r.w, "name", "it-mc");
+        nmzp_mw_kstr(&r.w, "prime", "the ");
+        nmzp_mw_kint(&r.w, "length", 40);
+        nmzp_mw_kint(&r.w, "seed", 11);
+        nmzp_mw_end_map(&r.w);
+        nmzp_buf_init(&got);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 0, "generate_stream: %s", e.message);
+        nmzp_client_close(&c);
+        nmzp_buf_free(&r.b);
+        CHECK(nmzp_get_str(head, "model_cache") && !strcmp(nmzp_get_str(head, "model_cache"), "hit"),
+              "the stream's head: from the cache");
+        CHECK(t1_copy && got.len + 4 == strlen(t1_copy) && !memcmp(t1_copy + 4, got.data, got.len),
+              "the streamed text is the same");
+        nmzp_val_free(head);
+        nmzp_buf_free(&got);
+    }
+    CHECK(mc_stat("models") == 1 && mc_stat("hits") >= 2 && mc_stat("in_use") == 0 && mc_stat("mb") > 0,
+          "server.capabilities: 1 model, %g hits, %g MiB", mc_stat("hits"), mc_stat("mb"));
+    /* concurrent requests on the same model: each its own net, the same text, nothing left in use */
+    {
+        plat_thread th[6];
+        mc_arg a[6];
+        int ok = 0, same = 0;
+        for (i = 0; i < 6; i++) {
+            a[i].ok = a[i].same = 0;
+            a[i].want = t1_copy;
+            plat_thread_start(&th[i], mc_worker, &a[i]);
+        }
+        for (i = 0; i < 6; i++) {
+            plat_thread_join(&th[i]);
+            ok += a[i].ok;
+            same += a[i].same;
+        }
+        CHECK(ok == 18 && same == 18, "18 concurrent generates: %d answered, %d with the same text", ok, same);
+        CHECK(mc_stat("models") == 1 && mc_stat("in_use") == 0, "one copy cached (%g), none in use (%g)",
+              mc_stat("models"), mc_stat("in_use"));
+    }
+    /* retrained: read again, never the old net */
+    submit("it-mc", "it-prose", 1, 0, "cpu", id, sizeof id);
+    nmzp_val_free(job_end(id));
+    v3 = mc_generate("it-mc", 11, &t3, &s3, NULL);
+    v4 = mc_generate("it-mc", 11, &t4, &s4, NULL);
+    CHECK(s3 && !strcmp(s3, "miss") && s4 && !strcmp(s4, "hit"), "after training: from the file (%s), then cached (%s)",
+          s3 ? s3 : "?", s4 ? s4 : "?");
+    CHECK(t3 && t4 && !strcmp(t3, t4), "the retrained model's text from the cache is the file's");
+    CHECK(t3 && t1_copy && strcmp(t3, t1_copy), "and not the old model's");
+    nmzp_val_free(v3);
+    nmzp_val_free(v4);
+    /* overwritten by an upload (another model's file): read again */
+    {
+        nmzp_client c;
+        nmzp_error e;
+        nmzp_buf file;
+        nmzp_val *head = NULL;
+        const char *tp, *sp, *tm, *sm;
+        nmzp_val *vp, *vm;
+        begin(&r, "models.download");
+        nmzp_mw_kstr(&r.w, "name", "it-prose");
+        nmzp_mw_end_map(&r.w);
+        nmzp_buf_init(&file);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &file, &e) == 0, "download it-prose: %s", e.message);
+        nmzp_client_close(&c);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        CHECK(!strcmp(upload(g_admin, "models.upload", "it-mc", NULL, file.data, file.len, NULL), "ok"),
+              "it-mc overwritten with it-prose's file");
+        nmzp_buf_free(&file);
+        vm = mc_generate("it-mc", 11, &tm, &sm, NULL);
+        vp = mc_generate("it-prose", 11, &tp, &sp, NULL);
+        CHECK(sm && !strcmp(sm, "miss") && tm && tp && !strcmp(tm, tp), "after the upload: from the file (%s), it-prose's text",
+              sm ? sm : "?");
+        nmzp_val_free(vm);
+        nmzp_val_free(vp);
+    }
+    free(t1_copy);
+    /* the idle release: a model unused for model_cache_idle_minutes (1) is freed (the check runs every 10 s) */
+    last_use = nmzp_clock();
+    for (i = 0; i < 1000; i++) {
+        if (mc_stat("models") == 0) {
+            waited = nmzp_clock() - last_use;
+            break;
+        }
+        nmzp_sleep_ms(100);
+    }
+    CHECK(waited >= 40 && waited < 85, "the idle models freed %.0f s after their last use (1 minute idle, checked every 10 s)",
+          waited);
+    printf("  model cache: idle models freed %.0f s after their last use\n", waited);
+    /* the bound: model_cache_mb 1; two models of 0.6 MiB: the least recently used goes; 2.5 MiB is never kept */
+    proc_stop(&g_proc);
+    CHECK(start_server("compute.model_cache_mb", "1") == 0, "the server starts with model_cache_mb 1");
+    mc_create("it-mc-a", "2", "400", "400", "1");
+    mc_create("it-mc-b", "2", "400", "400", "1");
+    mc_create("it-mc-big", "2", "800", "800", "1");
+    CHECK(!strcmp(mc_predict("it-mc-a"), "miss") && !strcmp(mc_predict("it-mc-a"), "hit"), "a: read, then cached");
+    CHECK(!strcmp(mc_predict("it-mc-b"), "miss") && !strcmp(mc_predict("it-mc-b"), "hit"), "b: read, then cached");
+    CHECK(!strcmp(mc_predict("it-mc-a"), "miss"), "a went to make room for b (1 MiB)");
+    CHECK(mc_stat("models") == 1 && mc_stat("mb") <= 1.0 && mc_stat("evicted") >= 2, "1 model, %.2f MiB, %g evicted",
+          mc_stat("mb"), mc_stat("evicted"));
+    CHECK(!strcmp(mc_predict("it-mc-big"), "miss") && !strcmp(mc_predict("it-mc-big"), "miss"),
+          "a model larger than the cache is never kept");
+    /* off */
+    proc_stop(&g_proc);
+    CHECK(start_server("compute.model_cache_mb", "0") == 0, "the server starts with model_cache_mb 0");
+    CHECK(!strcmp(mc_predict("it-mc-a"), "off") && !strcmp(mc_predict("it-mc-a"), "off") && mc_stat("models") == 0,
+          "no cache: every request reads its file");
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+}
+
 static void t_held(void) {
     char id[6][24], bid[24], st[24], name[32];
     nmzp_val *v;
@@ -2480,6 +2718,7 @@ int main(int argc, char **argv) {
     t_nmzd_f64();
     t_zstd_upload();
     t_generate_stream();
+    t_model_cache();
     t_cancel_queued();
     t_restart();
     t_held();

@@ -219,6 +219,10 @@ int store_project_count(const char *project); /* models and datasets */
 int store_project_purge(const char *project, api_error *e); /* deletes them all */
 int store_dataset_sha(const char *project, const char *name, char out[65]);  /* 0 = it exists */
 int store_model_version(const char *project, const char *name, long *version); /* 0 = it exists */
+/* the model's file and its stamp: a number that changes at every write of the file, in this process (S55) */
+int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
+                           api_error *e);
+int store_model_stamp(const char *project, const char *name, unsigned long long *stamp); /* 0 = it exists */
 /* retention (S31): ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
 /* resumable uploads (S43, PROTOCOL P67): the bytes of an interrupted upload,
@@ -235,6 +239,31 @@ void partial_release(const char *path, const void *owner);
 int partial_read_all(const char *path, long long size, nmzp_buf *out);
 void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size);
 void partial_sweep(long long now); /* older than 24 h: gone */
+
+/* ------------------------------------------------------------- mcache */
+
+/* models kept loaded for inference (DESIGN S55) */
+typedef struct mcache_ref {
+    void *entry; /* the cache's entry this request checked out (NULL: a net of its own) */
+    char project[65], name[65], device[8];
+    unsigned long long stamp;
+    int hit;       /* 1 = from the cache */
+    double load_s; /* the lookup and, on a miss, the file's load */
+} mcache_ref;
+int mcache_enabled(void);
+/* the net for a request (after its access checks): cached, else loaded from path. 0 = ok */
+int mcache_load(const char *project, const char *name, const char *path, unsigned long long stamp, const char *device,
+                nmz_net **net, mcache_ref *ref, api_error *e);
+/* the request is done with net: back to the cache, or freed (always when !ok: a failed request's net);
+ * keep_s > 0 = the request's keep_alive */
+void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok);
+void mcache_forget(const char *project, const char *name); /* name NULL: the whole project */
+int mcache_holds(const char *project, const char *name, unsigned long long stamp, const char *device);
+void mcache_idle_check(void);
+size_t mcache_release_device_begin(void);
+void mcache_release_device_end(void);
+void mcache_stats(nmzp_mw *w);
+void mcache_shutdown(void);
 
 /* ------------------------------------------------------------- dcache */
 

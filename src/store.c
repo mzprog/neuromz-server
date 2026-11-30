@@ -39,6 +39,7 @@ typedef struct mrec {
     char project[65], name[65], owner[65], storage[8], busy[24];
     long long created, updated, last_used, size, downloaded;
     long version;
+    unsigned long long stamp; /* changes at every write of the file (S55; 0 = not asked yet) */
     unsigned char *desc, *desc_short; /* work_describe's members as an encoded map (full / short) */
     size_t desc_n, desc_short_n;
     struct mrec *next;
@@ -56,6 +57,7 @@ static plat_mutex g_mu = PLAT_MUTEX_INIT;
 static mrec *g_models;
 static drec *g_sets;
 static char g_client_dir[CFG_PATH];
+static unsigned long long g_stamp; /* the last stamp given (S55) */
 
 /* ------------------------------------------------------------- paths */
 
@@ -272,6 +274,7 @@ static void write_model_meta(const mrec *m) {
 }
 
 static void remove_model_files(const mrec *m) {
+    mcache_forget(m->project, m->name); /* a loaded copy is never served again (S55) */
     char dir[CFG_PATH], p[CFG_PATH];
     if (!model_path(m, p, sizeof p)) plat_remove(p);
     if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, p, sizeof p)) plat_remove(p);
@@ -723,6 +726,7 @@ int store_put_model(const char *project, const char *name, const user *u, const 
             m->updated = m->last_used = nmzp_now();
             m->downloaded = 0; /* a new version: not downloaded yet */
             m->version++;
+            m->stamp = ++g_stamp; /* the cached copies are stale now (S55) */
             m->size = size;
             free(m->desc);
             free(m->desc_short);
@@ -740,6 +744,7 @@ int store_put_model(const char *project, const char *name, const user *u, const 
         }
     }
     plat_unlock(&g_mu);
+    if (!r) mcache_forget(project, name);
     if (r) plat_remove(tmp);
     free(desc);
     free(desc_short);
@@ -1251,6 +1256,36 @@ int store_model_version(const char *project, const char *name, long *version) {
     plat_lock(&g_mu);
     m = find_model(project, name);
     if (m) *version = m->version;
+    plat_unlock(&g_mu);
+    return m ? 0 : -1;
+}
+
+int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
+                           api_error *e) {
+    mrec *m;
+    int r = 0;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (!m) {
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+    } else {
+        model_path(m, path, n);
+        if (!m->stamp) m->stamp = ++g_stamp;
+        *stamp = m->stamp;
+        m->last_used = nmzp_now();
+    }
+    plat_unlock(&g_mu);
+    return r;
+}
+
+int store_model_stamp(const char *project, const char *name, unsigned long long *stamp) {
+    mrec *m;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m) {
+        if (!m->stamp) m->stamp = ++g_stamp;
+        *stamp = m->stamp;
+    }
     plat_unlock(&g_mu);
     return m ? 0 : -1;
 }

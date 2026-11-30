@@ -595,6 +595,32 @@ static void t_logins(void) {
     CHECK(!strcmp(login(&g_root, NULL, NULL), "ok"), "the other names were never locked");
 }
 
+/* one predict (inputs [0, 1]) as w: the result's name; *cache = where its net came from, *outs = its outputs */
+static const char *predict_as(const who *w, const char *project, const char *model, char *cache, size_t cn, int *outs) {
+    req r;
+    nmzp_val *v = NULL;
+    const char *res;
+    begin(&r, "models.predict");
+    if (project) nmzp_mw_kstr(&r.w, "project", project);
+    nmzp_mw_kstr(&r.w, "name", model);
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 0);
+    nmzp_mw_int(&r.w, 1);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_end_arr(&r.w);
+    res = call_as(w, &r, &v);
+    snprintf(cache, cn, "%s", nmzp_get_str(v, "model_cache") ? nmzp_get_str(v, "model_cache") : "");
+    {
+        const nmzp_val *sh = nmzp_get(v, "shape"); /* [rows, outputs] */
+        long long n = -1;
+        *outs = sh && sh->n == 2 && nmzp_int(nmzp_at(sh, 1), &n) ? (int)n : -1;
+    }
+    nmzp_val_free(v);
+    return res;
+}
+
 static void t_users_projects(void) {
     req r;
     nmzp_val *v = NULL;
@@ -657,6 +683,21 @@ static void t_users_projects(void) {
         CHECK(v && nmzp_get(v, "items")->n == 0, "nor list it");
         nmzp_val_free(v);
     }
+    { /* the model cache (S55): alice's model, cached, is never served to bob; his own 'am' is his */
+        char src[16];
+        int outs = 0;
+        CHECK(!strcmp(predict_as(&g_alice, NULL, "am", src, sizeof src, &outs), "ok") && outs == 1, "alice predicts");
+        CHECK(!strcmp(predict_as(&g_alice, NULL, "am", src, sizeof src, &outs), "ok") && !strcmp(src, "hit"),
+              "her model is cached (%s)", src);
+        CHECK(!strcmp(predict_as(&g_bob, "alice", "am", src, sizeof src, &outs), "not_found"),
+              "bob cannot predict with her cached model");
+        CHECK(!strcmp(predict_as(&g_bob, NULL, "am", src, sizeof src, &outs), "not_found"), "nor by its name in his project");
+        CHECK(!strcmp(create_model(&g_bob, NULL, "am", "2 4 2"), "ok"), "bob makes an 'am' of his own (2 outputs)");
+        CHECK(!strcmp(predict_as(&g_bob, NULL, "am", src, sizeof src, &outs), "ok") && !strcmp(src, "miss") && outs == 2,
+              "his 'am' is his own model, read from its file (%s, %d outputs)", src, outs);
+        CHECK(!strcmp(predict_as(&g_alice, NULL, "am", src, sizeof src, &outs), "ok") && !strcmp(src, "hit") && outs == 1,
+              "and alice's is still hers (%s, %d output)", src, outs);
+    }
     /* a reader reads */
     begin(&r, "projects.grant");
     nmzp_mw_kstr(&r.w, "name", "alice");
@@ -666,6 +707,12 @@ static void t_users_projects(void) {
     begin(&r, "models.list");
     nmzp_mw_kstr(&r.w, "project", "alice");
     CHECK(!strcmp(call_as(&g_bob, &r, NULL), "ok"), "the reader lists her project");
+    {
+        char src[16];
+        int outs = 0;
+        CHECK(!strcmp(predict_as(&g_bob, "alice", "am", src, sizeof src, &outs), "ok") && !strcmp(src, "hit") && outs == 1,
+              "and, a reader now, predicts with her model (from the cache: %s)", src);
+    }
     CHECK(!strcmp(train(&g_bob, "alice", "am", "d", 1, NULL, NULL, 0), "forbidden"), "the reader does not train");
     begin(&r, "projects.grant");
     nmzp_mw_kstr(&r.w, "name", "alice");

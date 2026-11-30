@@ -13,6 +13,20 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The model cache — 2026-11-30
+
+- **Models stay loaded for inference** (S55, P79, capability
+  `model-cache`): `predict`, `test`, `generate` and `generate_stream` take
+  a recently used model from memory instead of reading its file (GPT-2
+  small: the first token after 0.14–0.16 s instead of 4.3–4.5 s on the
+  laptop's CPU). New keys `[compute] model_cache_mb` (2048; 0 = off) and
+  `model_cache_idle_minutes` (30). A model is read again after any write
+  (upload, overwrite, training), never served stale or across projects;
+  cached nets keep their parameters only (GPT-2 small: 482.6 MiB); the
+  GPU's idle release gives back their GPU copies too. Answers say
+  `model_cache` (hit, miss, off) and `load_s`; `server.capabilities` has a
+  `model_cache` map (`show server` prints it).
+
 ### The Windows check of the 2.0.0 items — 2026-11-30
 
 - **A released GPU still says its driver and cuDNN** (S54): after an idle

@@ -327,6 +327,20 @@ lower it) bounds it. `neuromz release` (an admin) releases it now;
 `neuromz show device` says what the server holds, how long it has been
 idle and when it will be released.
 
+**Models stay loaded for inference** (S55): `predict`, `test` and
+`generate` take a recently used model from memory instead of reading its
+file again, so GPT-2 small's first token comes in a fraction of a second
+instead of after ~5 s. `[compute] model_cache_mb` (default 2048; 0 = off)
+bounds the memory (the least recently used go first; a cached model keeps
+its parameters only, 482.6 MiB for GPT-2 small) and
+`model_cache_idle_minutes` (default 30) frees a model nobody used for that
+long (a request's `keep_alive` keeps it longer). A model is read again
+after any write — an upload, an overwrite, a training job — so no request
+sees an old version, and a cached model is only handed to a request that
+may read it. The GPU's idle release gives back the cached models' GPU
+copies too. `neuromz show server` prints the cache (models held, MiB,
+hits); a remote `generate` says whether the model came from memory.
+
 Every thread that computes on the GPU (each request runs on a thread of
 its own) uses a *per-thread GPU state*: a CUDA stream, a cuBLAS handle and
 buffers, ~8 MiB. They are as many as threads compute at once and are

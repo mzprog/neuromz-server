@@ -803,6 +803,76 @@ S54. **A released GPU still says its driver and cuDNN.** After an idle
     live answer's before the release, and a second answer is still the
     released one.
 
+S55. **A model cache for inference** (PROTOCOL P79, capability
+    `model-cache`; the library's decision 218). Every `models.predict`,
+    `models.test`, `models.generate` and `models.generate_stream` read its
+    model file again (S11: each request its own net), about 5 s for GPT-2
+    small before its first token. Recently used nets now stay loaded
+    (`mcache.c`):
+    - **An entry** is one loaded net: the project, the model's name, the
+      store's *stamp* of the file it was read from, and the device it
+      computes on. The stamp is a process-wide counter the store gives a
+      model at its first use and again at every write of its file (an
+      upload, an overwrite, a training job's save; a deleted and recreated
+      model gets a new one), so a stale net never matches a request: the
+      lookup wants the stamp the store has now, and every write and delete
+      also frees that model's idle entries at once (`mcache_forget`). A
+      request that began before a write finishes on the net it had; a net
+      that comes back after its model was written is freed, not kept.
+    - **Exclusive use.** A request checks its entry out and gives it back
+      (nets are not shared between threads, S11). A second request for a
+      busy model reads the file, as before, and computes beside it; when it
+      gives its net back, at most one copy per model and device stays (the
+      other is freed). A failed request's net is never kept.
+    - **One device per entry.** An entry used on the GPU serves only GPU
+      requests and a CPU entry only CPU ones, so a CPU request never moves
+      a net's GPU memory (which the library would do on the host's thread
+      while the GPU might be releasing).
+    - **Inference only.** A net the cache keeps drops its gradients and
+      optimizer state (`nmz_net_drop_training_state`, decision 218): it
+      holds its parameters alone, 482.6 MiB for GPT-2 small instead of
+      1.9 GiB, with the same output, bit for bit.
+    - **Bounds.** `[compute] model_cache_mb` (default 2048; 0 = no cache):
+      the nets' host memory as `nmz_net_host_bytes` measures it when they
+      come back (activations included); the least recently used idle
+      entries go first, and a net larger than the whole bound is not kept.
+      `[compute] model_cache_idle_minutes` (default 30; 0 = only the bound
+      frees them): an entry unused that long is freed by the listener's
+      periodic check (every 10 s); a request's `keep_alive` (S38) keeps its
+      entry at least that long.
+    - **The GPU's release** (S38) first gives back the cached nets' device
+      copies (`nmz_net_release_device`: parameters to the host, caches
+      dropped), so no cached tensor holds the context and the release frees
+      it as before; the host copies stay, and the next GPU request uploads
+      the parameters again (no file read). Until the release has ended, no
+      cached net gives GPU memory back elsewhere (one lock), and a request
+      gives its net back before its GPU count drops, so the release never
+      meets a net in use.
+    - **Access.** The lookup comes after the request's project and role
+      checks (`api_project`, reader) and the store's lookup of that project
+      and name: a cached net is only handed to a request that may read that
+      very model. `server.capabilities` reports counts and MiB only, never
+      names (they may be other projects').
+    - **What it reports.** Each inference answer (and a stream's head) has
+      `model_cache`: `hit`, `miss` or `off`, and `load_s`; the map
+      `server.capabilities` → `model_cache` has `limit_mb`, `idle_minutes`,
+      `models`, `in_use`, `mb`, `hits`, `misses`, `evicted` (`show server`
+      prints it). `models.trace` still loads its own net (it records the
+      reference path and sets a trace on the net).
+    Measured on the laptop (CPU, 1 thread, GPT-2 small, a streamed
+    `generate` of 30 tokens, four in a row): the server before the cache
+    (b8acb33) gave its first text after 4.25–4.47 s every time; with the
+    cache the first request took 4.47 s and the next three 0.14–0.16 s, the
+    same text, the tokens per second unchanged (14–20). Tested by `t_model_cache`: a second generate is a hit with
+    the same text, plainly and streamed; 18 concurrent generates on one
+    model give the same text and leave one copy, none in use; a retrained
+    model and an overwritten one are read again (a miss, the new text); the
+    idle release (1 minute: freed 69 s after the last use); the bound (two
+    0.6 MiB models in 1 MiB: the older goes; 2.5 MiB is never kept); `off`.
+    `accounts_it` checks access: alice's cached model is not found for bob
+    (by project or by name), his own `am` is his, and once she grants him
+    reader he predicts from her cached entry.
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file
@@ -810,8 +880,7 @@ stayed (and `datasets.upload_offset` still counted it) until the sweep.
 
 ## Deferred
 
-TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for
-inference (the dataset cache, S36, came first); locks kept across restarts; windows gathered
+TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered
 lazily instead of materialized (S36 bounds them with max_dataset_memory_mb); a precise memory budget while building a model (a library
 hook); per-model access lists; reloading the tokens file without a restart;
 several GPUs; macOS as a tested platform (it should build: POSIX).

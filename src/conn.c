@@ -910,6 +910,7 @@ int conn_run(char *err, size_t errn) {
         conn *c;
         if (nmzp_clock() - last_gpu_check > 10) { /* the GPU's idle release (S38) */
             work_gpu_idle_check();
+            mcache_idle_check(); /* the model cache's idle release (S55) */
             last_gpu_check = nmzp_clock();
         }
         if (nmzp_clock() - last_sweep > 60) {

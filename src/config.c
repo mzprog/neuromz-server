@@ -97,6 +97,13 @@ static const key k_keys[] = {
     {"compute", "max_keep_alive_minutes", T_INT, "240", 0, 100000, NULL, F(max_keep_alive_minutes),
      "The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may\n"
      "lower it (settings max_keep_alive_minutes)."},
+    {"compute", "model_cache_mb", T_INT, "2048", 0, 10000000, NULL, F(model_cache_mb),
+     "Models kept loaded for predict, test and generate, in MiB of host memory (S55): a request\n"
+     "then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.\n"
+     "A model is read again after any write (upload, overwrite, training). 0 = no cache."},
+    {"compute", "model_cache_idle_minutes", T_INT, "30", 0, 100000, NULL, F(model_cache_idle_minutes),
+     "A cached model unused this many minutes is freed (a request's keep_alive keeps it longer);\n"
+     "its GPU copy goes earlier, with the GPU's idle release. 0 = only the MiB bound frees them."},
     {"storage", "models_dir", T_STR, "@models", 0, 0, NULL, F(models_dir), "Where the stored models live."},
     {"storage", "datasets_dir", T_STR, "@datasets", 0, 0, NULL, F(datasets_dir), "Where uploaded datasets live."},
     {"storage", "cache_dir", T_STR, "", 0, 0, NULL, F(cache_dir),
