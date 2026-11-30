@@ -1558,6 +1558,49 @@ static void t_held(void) {
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
 }
 
+/* S50: held jobs move into the queue as soon as a restart has restored it, when the restart left room
+ * (here the server's queue_size, 2 before and 16 after), not at the next scheduling pass or sweep */
+static void t_held_restart(void) {
+    char id[6][24], bid[24], st[24], name[32];
+    nmzp_error e;
+    double t0, waited = -1;
+    int i, k;
+    proc_stop(&g_proc);
+    CHECK(start_server("jobs.queue_size", "2") == 0, "the server starts with queue_size 2");
+    batch_of("it-held-restart", bid, sizeof bid);
+    for (i = 0; i < 6; i++) { /* two run, two wait in the queue, two are held */
+        snprintf(name, sizeof name, "it-hr%d", i);
+        held_job(name, bid, id[i], sizeof id[i], &e);
+        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : e.message);
+        if (i == 1) running_wait(id[0], id[1]);
+    }
+    CHECK(!strcmp(job_state(id[4], st, sizeof st), "held") && !strcmp(job_state(id[5], st, sizeof st), "held"),
+          "the 5th and 6th are held with queue_size 2 (%s)", st);
+    proc_stop(&g_proc);
+    t0 = nmzp_clock();
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with queue_size 16");
+    for (k = 0; k < 400; k++) {
+        if (!strcmp(job_state(id[4], st, sizeof st), "queued") || !strcmp(st, "preparing") || !strcmp(st, "running")) {
+            waited = nmzp_clock() - t0;
+            break;
+        }
+        nmzp_sleep_ms(5);
+    }
+    CHECK(waited >= 0, "the oldest held job left the held state after the restart (%s)", st);
+    printf("  held -> queued %.3f s after the restart began (server start included)\n", waited);
+    CHECK(log_has("promoted=2", "the queue after the restart"), "the restart's log line says both held jobs were promoted");
+    CHECK(strcmp(job_state(id[5], st, sizeof st), "held"), "the 6th is not held either (%s)", st);
+    {
+        req r;
+        begin(&r, "batches.cancel");
+        nmzp_mw_kstr(&r.w, "id", bid);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel the batch");
+    }
+    for (i = 0; i < 6; i++) nmzp_val_free(job_end(id[i]));
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+}
+
 /* the cpu backend's thread count in server.capabilities; -1 if absent */
 static long long cpu_threads_now(void) {
     nmzp_val *caps = get("server.capabilities", NULL, NULL);
@@ -1935,6 +1978,7 @@ int main(int argc, char **argv) {
     t_cancel_queued();
     t_restart();
     t_held();
+    t_held_restart();
     t_cpu_threads();
     t_log();
     t_fuzz();

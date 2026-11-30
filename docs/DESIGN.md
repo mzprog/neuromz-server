@@ -640,7 +640,7 @@ S46. **A batch is accepted whole; its jobs past the queue's limits are
     `next_job`), right after a job leaves the queue for `preparing`, after
     `jobs.cancel` and `batches.cancel` (every worker may be busy, so
     nothing else would look), once a minute in the sweep (a raised
-    `max_queued_jobs`), and before a new job is placed (`place()`), so a
+    `max_queued_jobs`), at the end of a restart's restore (S50), and before a new job is placed (`place()`), so a
     later job never passes a held one of the same user and project. An owner and
     project whose oldest held job does not fit is skipped for the rest of
     a pass (its later jobs cannot fit either). The limits still bound the
@@ -709,6 +709,25 @@ S49. **`cpu_threads` is the library's thread count** (the library's
     (`OMP_NUM_THREADS` if the server was started with it, else every
     core). Tested by `t_cpu_threads` (a restart with `cpu_threads = 3`
     reports 3, 1 in a build without OpenMP, and the default again after).
+
+S50. **Held jobs are promoted as soon as a restart restores the queue.**
+    A restart can leave room that was not there before it stopped: a
+    raised `queue_size` or `max_queued_jobs`, or queued jobs that fail at
+    start because their model is gone. `restore()` now ends with
+    `promote()` when it kept held jobs, so they join the queue, oldest
+    first, before any worker or request looks; the start-up log line
+    `the queue after the restart` counts them (`promoted=`). Measured
+    first: with `queue_size` 2 raised to 16 over a restart, the held jobs
+    were already queued 0.24 s after the restart began (server start
+    included) without the change, because each worker's first scheduling
+    pass (`next_job`) calls `promote()` too; the once-a-minute wait the
+    field report feared needs every worker busy, which a fresh start never
+    has. The change makes the promotion part of the restore itself rather
+    than a side effect of the workers' timing, and logs it. Tested by
+    `t_held_restart` (2 running, 2 queued, 2 held with `queue_size` 2; after
+    a restart with 16 both held jobs leave `held`, and the log says
+    `promoted=2`); `t_held`'s restart, with no room, logs `promoted=0` and
+    keeps them held.
 
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could

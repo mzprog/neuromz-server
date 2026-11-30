@@ -13,6 +13,15 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### 2.0.0 items — 2026-11-30
+
+- **Held jobs join the queue as soon as a restart restores it** (S50): the
+  restore ends by promoting held jobs into any room the restart left (a
+  raised `queue_size` or `max_queued_jobs`), oldest first, and the start-up
+  line `the queue after the restart` says how many (`promoted=`). Before,
+  the workers' first scheduling pass did it (0.24 s after a restart,
+  measured), not the restore itself.
+
 ### The Linux check of the Windows commits — 2026-11-30
 
 - **GCC builds again** (S46): the held-job reason (`held_text`) failed

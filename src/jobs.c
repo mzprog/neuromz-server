@@ -1582,7 +1582,7 @@ static const char *resume_unsafe(const job *j) {
 
 static void restore(void) { /* lock held: the state of each job after a restart */
     job *j;
-    int queued = 0, held = 0, resumed = 0, interrupted = 0;
+    int queued = 0, held = 0, promoted = 0, resumed = 0, interrupted = 0;
     for (j = g_jobs; j; j = j->next) {
         api_error e;
         memset(&e, 0, sizeof e);
@@ -1614,9 +1614,15 @@ static void restore(void) { /* lock held: the state of each job after a restart 
             else queued++;
         }
     }
+    if (held) { /* room the restart left (a raised queue_size, jobs that will not run again) goes to the held jobs
+                 * now, oldest first, before any worker or request looks (S50) */
+        promote();
+        for (j = g_jobs; j; j = j->next) promoted += j->state == J_HELD;
+        promoted = held - promoted;
+    }
     if (queued || held || resumed || interrupted)
-        log_line(LOG_INFO, "jobs", "queued=%d held=%d resumed=%d interrupted=%d message=%s", queued, held, resumed,
-                 interrupted, log_quote("the queue after the restart"));
+        log_line(LOG_INFO, "jobs", "queued=%d held=%d promoted=%d resumed=%d interrupted=%d message=%s", queued, held,
+                 promoted, resumed, interrupted, log_quote("the queue after the restart"));
 }
 
 int jobs_start(char *err, size_t errn) {
