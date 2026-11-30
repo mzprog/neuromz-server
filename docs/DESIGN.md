@@ -670,7 +670,9 @@ S47. **The build in every version line** (PROTOCOL P73). A field report's
     custom target writing a header only when the id changed): the git
     short SHA of the source, `-dirty` for a modified tree, and the build
     date in UTC (`SOURCE_DATE_EPOCH` gives a reproducible one; outside a
-    checkout the SHA is `unknown`). `--version` prints the server's,
+    checkout the SHA is `unknown`, and so it is for a tree that is not the
+    top of its own checkout, such as an archive unpacked inside another
+    repository, rather than that repository's commit). `--version` prints the server's,
     the library's (`nmz_build_id`) and the protocol library's
     (`nmzp_build_id`); the start-up log line has `build=` and
     `library_build=`; `server.info` has `build`, `library_build`,

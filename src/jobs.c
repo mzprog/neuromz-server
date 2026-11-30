@@ -1212,11 +1212,15 @@ static int queue_room(const char *project, const char *owner, api_error *e);
 
 /* a held job's reason, from the limit queue_room named (S46) */
 static void held_text(job *j, const api_error *e) {
-    char m[160];
+    /* the limit's text, cut to what fits in waiting[] around the fixed words (66 characters); bounded with
+     * %.*s so that GCC's -Wformat-truncation can see it fits */
+    enum { ROOM = (int)sizeof j->waiting - 67 };
+    char m[ROOM + 1];
     char *cut;
-    snprintf(m, sizeof m, "%s", e->message);
+    snprintf(m, sizeof m, "%.*s", ROOM, e->message);
     if ((cut = strstr(m, "; try again later")) != NULL) *cut = '\0';
-    snprintf(j->waiting, sizeof j->waiting, "for room in the queue (%s); held jobs join it in the order they came", m);
+    snprintf(j->waiting, sizeof j->waiting, "for room in the queue (%.*s); held jobs join it in the order they came", ROOM,
+             m);
 }
 
 /* a batch's jobs held beyond the queue's limits join the queue, oldest first, while the limits leave

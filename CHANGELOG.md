@@ -13,6 +13,15 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The Linux check of the Windows commits — 2026-11-30
+
+- **GCC builds again** (S46): the held-job reason (`held_text`) failed
+  GCC's `-Wformat-truncation` under `-Werror`; the limit's text is now cut
+  to what fits in `waiting` around the fixed words, with a bound GCC can
+  see. The reason reads the same.
+- **The build id of a tree inside another repository** (S47): stamped with
+  the enclosing repository's commit; now `unknown`.
+
 ### A field report's fixes; the Windows check — 2026-11-30
 
 - **`[compute] cpu_threads` takes effect** (S49; the library's decision

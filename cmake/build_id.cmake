@@ -4,11 +4,22 @@
 # every build (a custom target), it rewrites the header only when the id
 # changed, so an unchanged tree recompiles nothing.
 #   cmake -DSRC=<source dir> -DOUT=<header> -DPREFIX=<macro prefix> [-DGIT=<git>] -P build_id.cmake
-# Without git or outside a checkout (a source archive) the SHA is "unknown".
+# Without git or outside a checkout (a source archive) the SHA is "unknown". So is a tree that is not
+# the top of its own checkout: an archive unpacked inside another repository would otherwise be named
+# by that repository's commit.
 set(sha "unknown")
 if(GIT)
-  execute_process(COMMAND "${GIT}" -C "${SRC}" rev-parse --short=7 HEAD
-                  OUTPUT_VARIABLE out RESULT_VARIABLE rc ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND "${GIT}" -C "${SRC}" rev-parse --show-toplevel
+                  OUTPUT_VARIABLE top RESULT_VARIABLE rc ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(out "")
+  if(rc EQUAL 0)
+    get_filename_component(top "${top}" REALPATH)
+    get_filename_component(src_real "${SRC}" REALPATH)
+    if(top STREQUAL src_real)
+      execute_process(COMMAND "${GIT}" -C "${SRC}" rev-parse --short=7 HEAD
+                      OUTPUT_VARIABLE out RESULT_VARIABLE rc ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+  endif()
   if(rc EQUAL 0 AND out MATCHES "^[0-9a-f]+$")
     set(sha "${out}")
     execute_process(COMMAND "${GIT}" -C "${SRC}" status --porcelain --untracked-files=no
