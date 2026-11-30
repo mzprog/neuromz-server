@@ -128,6 +128,11 @@ static void compute_setup(void) {
         nmz_cpu_kernels k = NMZ_CPU_FAST;
         if (nmz_cpu_kernels_parse(g_srv.cfg.cpu_kernels, &k) == NMZ_OK) nmz_cpu_kernels_set(k);
     }
+    { /* the GPU driver of jobs and requests that do not ask for one, and where cuDNN is (S48; decision 210) */
+        nmz_gpu_driver d = NMZ_GPU_NATIVE;
+        if (nmz_gpu_driver_parse(g_srv.cfg.gpu_driver, &d) == NMZ_OK) nmz_gpu_driver_set(d);
+        if (g_srv.cfg.cudnn_path[0]) nmz_cudnn_path_set(g_srv.cfg.cudnn_path);
+    }
 }
 
 int server_run(int service_mode) {

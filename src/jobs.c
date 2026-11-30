@@ -928,7 +928,7 @@ static void run_job(job *j) {
     plat_lock(&g_mu);
     if (!strcmp(want, "auto") && g_srv.cuda_usable && gpu_exhausted(j)) snprintf(want, sizeof want, "cpu"); /* the budget */
     plat_unlock(&g_mu);
-    if (work_device(want, used, sizeof used, &e)) goto failed;
+    if (work_gpu_driver(req, &e) || work_device(want, used, sizeof used, &e)) goto failed;
     {
         long keep = -1; /* keep_alive: checked at submit; the GPU stays this long after the job (S38) */
         api_error ke;
@@ -1832,6 +1832,12 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     if (!device) device = g_srv.cfg.backend;
     if (strcmp(device, "auto") && strcmp(device, "cpu") && strcmp(device, "cuda"))
         return api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
+    { /* checked now, applied by the worker (S48) */
+        const nmzp_val *gd = nmzp_get(req, "gpu_driver");
+        nmz_gpu_driver d;
+        if (gd && !nmzp_is_nil(gd) && (!nmzp_get_str(req, "gpu_driver") || nmz_gpu_driver_parse(nmzp_get_str(req, "gpu_driver"), &d) != NMZ_OK))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn");
+    }
     if (!strcmp(device, "cuda") && !g_srv.cuda_usable)
         return api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
     if (!save) save = g_srv.cfg.default_save;

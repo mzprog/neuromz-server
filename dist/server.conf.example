@@ -101,6 +101,16 @@ backend = auto
 # one of: fast|reference
 cpu_kernels = fast
 
+# The GPU code of jobs and inference that do not ask for one (a request's gpu_driver): native (the
+# library's kernels and cuBLAS) or cudnn (NVIDIA's cuDNN 9 for the convolutions, where it is installed;
+# elsewhere the native code runs). See the library's decision 210 for when each is faster.
+# one of: native|cudnn
+gpu_driver = native
+
+# The directory of cuDNN's libraries (cudnn64_9.dll / libcudnn.so.9); empty = NMZ_CUDNN_PATH, else the
+# system's search path.
+cudnn_path = ""
+
 # Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set).
 # 0..63
 cuda_device = 0

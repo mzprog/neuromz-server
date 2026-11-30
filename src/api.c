@@ -209,6 +209,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "model-queue");        /* jobs on one model run in order (S44) */
     /* P73, P74 */
     nmzp_mw_str(w, "build-id");           /* server.info and server.capabilities say the build */
+    nmzp_mw_str(w, "gpu-driver");         /* gpu_driver in requests and jobs; the cuda backend's driver and cuDNN (S48) */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
@@ -267,6 +268,11 @@ static void backend_mp(nmzp_mw *w, const char *name) {
             nmzp_mw_kint(w, "thread_states", di.thread_states);
             nmzp_mw_kint(w, "thread_states_busy", di.thread_states_busy);
             nmzp_mw_kfloat(w, "thread_states_mb", (double)di.mem_thread_states / 1048576.0);
+            /* the GPU driver of requests that name none, and cuDNN (S48; the library's decision 210) */
+            nmzp_mw_kstr(w, "gpu_driver", di.gpu_driver[0] ? di.gpu_driver : "native");
+            nmzp_mw_kstr(w, "cudnn", di.cudnn[0] ? di.cudnn : NULL);
+            if (!di.cudnn[0]) nmzp_mw_kstr(w, "cudnn_reason", di.cudnn_reason);
+            nmzp_mw_kint(w, "cudnn_convs", (long long)di.cudnn_convs);
         } else {
             nmzp_mw_kint(w, "threads", di.threads);
             /* which CPU code runs (S45): fast or reference, and the fast kernels' instruction set */
@@ -617,7 +623,9 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
         work_keep_alive(rq->args, proj, rq->u.name, &keep, e))
         return -1;
     if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str");
-    if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_device(device, used, sizeof used, e)) return -1;
+    if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e) ||
+        work_device(device, used, sizeof used, e))
+        return -1;
     work_device_keep(keep); /* the GPU stays this long after the request (S38) */
     if (!work_load(path, &net, e)) {
         nmzp_mw_map(w);
@@ -647,7 +655,8 @@ static int op_trace(request *rq, api_error *e) {
     if (!g_srv.cfg.trace_enabled)
         return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)"), 1;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
-        store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_device(device, used, sizeof used, e))
+        store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e) ||
+        work_device(device, used, sizeof used, e))
         return 1;
     nmzp_buf_init(&lines);
     nmzp_buf_init(&head);

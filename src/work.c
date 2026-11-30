@@ -373,6 +373,19 @@ int work_keep_alive(const nmzp_val *req, const char *project, const char *who, l
 
 void work_device_keep(long seconds) { t_keep_s = seconds; }
 
+/* a request's or job's "gpu_driver" (native, cudnn; S48), for this thread until work_device_done;
+ * without one the server's [compute] gpu_driver */
+int work_gpu_driver(const nmzp_val *req, api_error *e) {
+    const nmzp_val *v = nmzp_get(req, "gpu_driver");
+    const char *s = nmzp_get_str(req, "gpu_driver");
+    nmz_gpu_driver d;
+    if (!v || nmzp_is_nil(v)) return nmz_gpu_driver_set_thread(-1) == NMZ_OK ? 0 : 0;
+    if (!s || nmz_gpu_driver_parse(s, &d) != NMZ_OK)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn, not '%s'", s ? s : "(not a str)");
+    nmz_gpu_driver_set_thread(d);
+    return 0;
+}
+
 int work_device(const char *requested, char *used, size_t n, api_error *e) {
     const char *dev = requested && *requested ? requested : g_srv.cfg.backend;
     nmz_status s;
@@ -426,6 +439,7 @@ void work_gpu_note(const char *after, int always) {
 void work_device_done(void) {
     int was_on_gpu = t_on_gpu;
     nmz_backend_select_thread(NULL);
+    nmz_gpu_driver_set_thread(-1); /* the server's GPU driver again (S48) */
     if (t_on_gpu) {
         double now = nmzp_clock();
         plat_lock(&g_gmu);

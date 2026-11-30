@@ -275,6 +275,7 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
 void work_describe(nmz_net *net, int full, nmzp_mw *w);
 /* select the device for this thread: "auto", "cpu", "cuda" -> the one used */
 int work_device(const char *requested, char *used, size_t n, api_error *e);
+int work_gpu_driver(const nmzp_val *req, api_error *e); /* the request's gpu_driver for this thread (S48) */
 void work_device_done(void);
 void work_gpu_note(const char *after, int always); /* the per-thread GPU states in the log (S39) */
 /* GPU idle release (S38): keep_alive of a request (seconds, -1 none given),
