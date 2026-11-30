@@ -59,6 +59,7 @@ void plat_cond_broadcast(plat_cond *c);
 /* -------------------------------------------------------------- files */
 
 FILE *plat_fopen(const char *path, const char *mode);
+FILE *plat_fopen_shared(const char *path, const char *mode); /* another thread may delete it meanwhile ("wb", "r+b", "rb") */
 int plat_mkdirs(const char *path);                /* every missing level; 0 = ok */
 int plat_remove(const char *path);                /* a file; 0 = ok or absent */
 int plat_rename_replace(const char *from, const char *to); /* atomic replace; 0 = ok */

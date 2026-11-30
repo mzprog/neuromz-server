@@ -1314,7 +1314,7 @@ FILE *partial_open(const char *project, const char *who, const char *name, const
         g_claims = c;
     }
     if (c) c->owner = owner; /* the new upload writes it from now on */
-    f = offset > 0 ? plat_fopen(path, "r+b") : plat_fopen(path, "wb");
+    f = offset > 0 ? plat_fopen_shared(path, "r+b") : plat_fopen_shared(path, "wb");
     if (f && offset > 0 && (plat_file_size(path) < offset || plat_ftruncate(f, offset) || fseek(f, 0, SEEK_END))) {
         fclose(f);
         f = NULL;
@@ -1354,7 +1354,7 @@ int partial_read_all(const char *path, long long size, nmzp_buf *out) {
     char buf[1 << 16];
     FILE *f;
     size_t got;
-    if (!(f = plat_fopen(path, "rb"))) return -1;
+    if (!(f = plat_fopen_shared(path, "rb"))) return -1;
     while ((got = fread(buf, 1, sizeof buf, f)) > 0)
         if ((long long)(out->len + got) > size || nmzp_buf_add(out, buf, got)) {
             fclose(f);

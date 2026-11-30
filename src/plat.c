@@ -16,8 +16,10 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#include <fcntl.h>
 #include <io.h>
 #include <shellapi.h>
+#include <stdint.h>
 #include <wchar.h>
 #else
 #include <dirent.h>
@@ -185,6 +187,36 @@ FILE *plat_fopen(const char *path, const char *mode) {
     FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
     free(wp);
     free(wm);
+    return f;
+#else
+    return fopen(path, mode);
+#endif
+}
+
+/* plat_fopen for a file that another thread may delete or replace while this one holds it open
+ * ("wb", "r+b" or "rb"). POSIX allows that anyway; Windows refuses to delete a file that any
+ * handle opened without FILE_SHARE_DELETE (as _wfopen opens every file), so a resumed upload
+ * that took a partial file over from a connection still open could not remove it at its end
+ * (S43). Opened here, a file can be deleted while held: its name goes (at once on NTFS since
+ * Windows 10 1809, else when the last handle closes) and its bytes when the last handle closes. */
+FILE *plat_fopen_shared(const char *path, const char *mode) {
+#if defined(_WIN32)
+    wchar_t *wp = wide(path);
+    int wr = mode[0] == 'w' || strchr(mode, '+') != NULL, fd;
+    HANDLE h;
+    FILE *f;
+    if (!wp) return NULL;
+    h = CreateFileW(wp, wr ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                    mode[0] == 'w' ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    fd = _open_osfhandle((intptr_t)h, wr ? _O_BINARY : _O_BINARY | _O_RDONLY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return NULL;
+    }
+    if (!(f = _fdopen(fd, mode))) _close(fd); /* closes the handle too */
     return f;
 #else
     return fopen(path, mode);

@@ -928,6 +928,12 @@ static void t_resume(void) {
     CHECK(held_bytes("it-resume", n + 1, sha) == 0, "another size: nothing held");
     /* a resume from more than it holds is refused; from what it holds, it completes */
     CHECK(!strcmp(resume_rest("it-resume", csv, n, (size_t)held + 10, sha), "conflict"), "resume past the held bytes");
+    /* a resume from below what is held cuts the file there (plat_ftruncate), then appends to it */
+    CHECK(partial_upload(&a, "it-resume", csv, n, cut / 2, 100, sha, 1) == 0, "resume from below the held bytes");
+    for (k = 0; k < 100 && (held = held_bytes("it-resume", n, sha)) != (long long)(cut / 2 + 100); k++) nmzp_sleep_ms(50);
+    CHECK(held == (long long)(cut / 2 + 100), "a resume from %lu cut the file there and appended 100: %lld held",
+          (unsigned long)(cut / 2), held);
+    cut = cut / 2 + 100;
     /* a second connection takes the upload over while the first is still open (not known to be gone) */
     CHECK(partial_upload(&a, "it-resume", csv, n, (size_t)held, 1000, sha, 0) == 0, "continue on a connection");
     for (k = 0; k < 100 && held_bytes("it-resume", n, sha) < (long long)cut + 1000; k++) nmzp_sleep_ms(50);
