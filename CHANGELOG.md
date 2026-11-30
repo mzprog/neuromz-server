@@ -13,6 +13,14 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The Windows check of the 2.0.0 items — 2026-11-30
+
+- **A released GPU still says its driver and cuDNN** (S54): after an idle
+  release `server.capabilities` left out the cuda backend's `gpu_driver`,
+  `cudnn`, `cudnn_reason` and `cudnn_convs`, so `show device` had no
+  driver line while the GPU was released. They are now the configured
+  driver and cuDNN as last seen, without starting the GPU.
+
 ### 2.0.0 items — 2026-11-30
 
 - **Generation streamed** (S53, P78): `models.generate_stream` sends the

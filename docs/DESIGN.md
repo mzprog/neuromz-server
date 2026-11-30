@@ -785,6 +785,24 @@ S53. **Generation streamed** (PROTOCOL P78; the library's decision 216).
     same seed and without the stop text; `count` 2 (`bad_request`) and a
     model of items (`invalid_argument`) refused.
 
+S54. **A released GPU still says its driver and cuDNN.** After an idle
+    release (S38) `server.capabilities` answered the cuda backend from the
+    last look before the release, and that branch wrote no `gpu_driver`,
+    `cudnn`, `cudnn_reason` or `cudnn_convs` (S48): `show device` lost its
+    driver line whenever the GPU was idle, which on a server with
+    `gpu_idle_release_minutes` is most of the time. The released answer now
+    has them, still without asking the device anything: the driver is the
+    one in force on the answering thread (the server's `[compute]
+    gpu_driver`; a request's own lasts only while it computes), and cuDNN's
+    version or reason and its call count come from the last look, which
+    stays true while released (cuDNN is loaded once per process, and any
+    GPU work ends the release). Without a last look (the query before the
+    release failed) the reason says so. Tested by `t_gpu_released` (the GPU
+    test): after `server.release` the cuda item is the released one
+    (`memory_free_mb` nil), its driver, cuDNN and `cudnn_convs` equal the
+    live answer's before the release, and a second answer is still the
+    released one.
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file
