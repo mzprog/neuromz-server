@@ -31,8 +31,12 @@ typedef struct inflight {
     int resume;
     char file_sha[65], project[65], name[65], u_name[65], ppath[CFG_PATH];
     long long total, offset;
-    uint64_t got; /* this stream's bytes so far */
+    uint64_t got; /* this stream's bytes so far (compressed: the bytes on the wire) */
     FILE *pf;     /* a resumable upload's bytes go to its file as they come (S43) */
+    /* a compressed upload (S52, P77): size counts the decoded bytes; got and sha the wire's, at most wire_max */
+    nmzp_zdec *zd;
+    uint64_t wire_max;
+    int zd_fail; /* why the decoded bytes could not be kept: 1 another connection resumed it, 2 a write failed */
     struct inflight *next;
 } inflight;
 
@@ -581,6 +585,32 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             }
         }
     }
+    if (stream && !strcmp(op, "datasets.upload")) { /* "encoding": "zstd" (S52, P77) */
+        const char *enc = nmzp_get_str(v, "encoding");
+        if (enc && strcmp(enc, "zstd")) {
+            snprintf(msg, sizeof msg, "\"encoding\" is \"zstd\" or absent, not '%.40s'", enc);
+        } else if (enc && g_srv.cfg.upload_zstd_window_mb <= 0) {
+            snprintf(msg, sizeof msg, "this server takes uncompressed uploads only (upload_zstd_window_mb 0)");
+        } else if (enc) {
+            int wl = 20;
+            while (wl < 31 && (1L << (wl - 19)) <= g_srv.cfg.upload_zstd_window_mb) wl++; /* 2^wl <= the MiB */
+            f->wire_max = f->size + (f->size >> 7) + (1u << 17); /* zstd's worst case is below this */
+            if (!(f->zd = nmzp_zdec_new(wl, f->size))) snprintf(msg, sizeof msg, "out of memory");
+            else msg[0] = '\0';
+        } else {
+            msg[0] = '\0';
+        }
+        if (enc && msg[0]) {
+            if (f->pf) {
+                fclose(f->pf);
+                partial_release(f->ppath, f);
+            }
+            nmzp_val_free(v);
+            free(f);
+            send_code(c, h->id, NMZP_E_BAD_REQUEST, msg, NULL, 0);
+            return 0;
+        }
+    }
     nmzp_sha256_init(&f->sha);
     plat_lock(&c->mu);
     f->next = c->reqs;
@@ -603,9 +633,25 @@ static void drop_upload(conn *c, inflight *f, int code, const char *msg) {
         partial_release(f->ppath, f);
     }
     send_code(c, f->rq.id, code, msg, NULL, 0);
+    nmzp_zdec_free(f->zd);
     nmzp_val_free(f->rq.args);
     nmzp_buf_free(&f->rq.data);
     free(f);
+}
+
+/* a compressed upload's decoded bytes: to its file (a resume, S43) or to the request's data (S52) */
+static int keep_decoded(void *arg, const void *p, size_t n) {
+    inflight *f = (inflight *)arg;
+    if (f->pf) {
+        int w = partial_write(f->ppath, f, f->pf, p, n);
+        if (w) f->zd_fail = w == -1 ? 1 : 2;
+        return w;
+    }
+    if (nmzp_buf_add(&f->rq.data, p, n)) {
+        f->zd_fail = 2;
+        return -1;
+    }
+    return 0;
 }
 
 static inflight *lookup(conn *c, uint32_t id) {
@@ -622,6 +668,22 @@ static int on_data(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "DATA for a request that takes no file");
     if (!(h->flags & NMZP_MORE) || pl->len == 0)
         return fatal(c, NMZP_E_PROTOCOL, "a DATA frame without MORE, or empty: a stream ends with END");
+    if (f->zd) { /* compressed (S52): decoded as it comes, within the announced size and the window limit */
+        char err[200];
+        if (f->got + pl->len > f->wire_max) {
+            drop_upload(c, f, NMZP_E_INTEGRITY, "more compressed bytes than a zstd stream of the announced size can take");
+            return 0;
+        }
+        if (nmzp_zdec_feed(f->zd, pl->data, pl->len, keep_decoded, f, err, sizeof err)) {
+            if (f->zd_fail == 1) drop_upload(c, f, NMZP_E_CONFLICT, "another connection resumed this upload");
+            else if (f->zd_fail == 2) drop_upload(c, f, NMZP_E_INTERNAL, "cannot keep the upload's bytes");
+            else drop_upload(c, f, strstr(err, "window") ? NMZP_E_PAYLOAD_TOO_LARGE : NMZP_E_INTEGRITY, err);
+            return 0;
+        }
+        f->got += pl->len;
+        nmzp_sha256_update(&f->sha, pl->data, pl->len);
+        return 0;
+    }
     if (f->got + pl->len > f->size) {
         drop_upload(c, f, NMZP_E_INTEGRITY, "more bytes than the upload's size announced");
         return 0;
@@ -661,7 +723,7 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         drop_upload(c, f, NMZP_E_BAD_REQUEST, "END needs {\"size\": int, \"sha256\": bin (32)}");
         return 0;
     }
-    if ((uint64_t)size != f->got || (uint64_t)size != f->size || !nmzp_ct_equal(hash, digest, 32)) {
+    if ((uint64_t)size != f->got || (!f->zd && (uint64_t)size != f->size) || !nmzp_ct_equal(hash, digest, 32)) {
         char msg[200];
         snprintf(msg, sizeof msg, "the upload does not match its END (%lu bytes received, %lld in END, %llu announced, or "
                                   "another SHA-256)",
@@ -671,6 +733,34 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         return 0;
     }
     nmzp_val_free(v);
+    if (f->zd) { /* the stream was whole: its frame ended, decoded to the announced size (S52) */
+        int whole = nmzp_zdec_done(f->zd) && nmzp_zdec_out(f->zd) == f->size;
+        nmzp_zdec_free(f->zd);
+        f->zd = NULL;
+        if (!whole) {
+            char msg[200];
+            snprintf(msg, sizeof msg, "the zstd stream ended early or decoded to another size (the upload announced %llu bytes)",
+                     (unsigned long long)f->size);
+            drop_upload(c, f, NMZP_E_INTEGRITY, msg);
+            return 0;
+        }
+        if (!f->resume) { /* a whole file: its SHA-256, when the request names it, is the decoded bytes' */
+            const char *want = nmzp_get_str(f->rq.args, "sha256");
+            if (want) {
+                nmzp_sha256 sh;
+                unsigned char d2[32];
+                char hex[65];
+                nmzp_sha256_init(&sh);
+                nmzp_sha256_update(&sh, f->rq.data.data ? f->rq.data.data : "", f->rq.data.len);
+                nmzp_sha256_final(&sh, d2);
+                nmzp_hex(d2, 32, hex);
+                if (strcmp(hex, want)) {
+                    drop_upload(c, f, NMZP_E_INTEGRITY, "the decoded file is not the one the upload named (its SHA-256 differs)");
+                    return 0;
+                }
+            }
+        }
+    }
     if (f->resume) { /* the whole file from its bytes on disk, and its SHA-256 (S43) */
         nmzp_sha256 sh;
         unsigned char d2[32];
@@ -760,10 +850,11 @@ static void serve(void *arg) {
                 f->pf = NULL;
                 partial_release(f->ppath, f);
                 log_line(LOG_INFO, "upload", "session=%s dataset=%s held=%lld size=%lld message=%s", c->session, f->name,
-                         f->offset + (long long)f->got, f->total,
+                         f->offset + (long long)(f->zd ? nmzp_zdec_out(f->zd) : f->got), f->total,
                          log_quote("the connection went during the upload: its bytes are kept for a resume"));
             }
             if (!f->has_thread) { /* an upload that never ran */
+                nmzp_zdec_free(f->zd);
                 nmzp_val_free(f->rq.args);
                 nmzp_buf_free(&f->rq.data);
                 free(f);

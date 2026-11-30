@@ -242,6 +242,13 @@ max_inflight_per_connection = 8
 # 1..100000
 max_upload_mb = 64
 
+# Compressed dataset uploads (zstd, S52): the largest window a stream may ask for, in MiB (a power
+# of 2 is used, rounded down); each compressed upload being received holds at most this much (or
+# its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take
+# uncompressed uploads only (the capability upload-zstd is not announced).
+# 0..2048
+upload_zstd_window_mb = 128
+
 # The largest dataset one job may build in memory (windows cut from a series, every file
 # of a multi-file run), in MiB.
 # 1..10000000

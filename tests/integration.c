@@ -1605,6 +1605,209 @@ static void t_nmzd_f64(void) {
     CHECK(f64_cache_v2 >= 1, "the CSV's parsed copy is SHA.f64.nmzd, version 2 (%d)", f64_cache_v2);
 }
 
+/* S52 (P77): compressed uploads. The same dataset sent compressed and plain is one content (the SHA-256 of
+ * the original bytes); a compressed resumable upload cut midway holds decoded bytes and resumes with a new
+ * frame from that offset; a stream that decodes past its size, garbage, a window past the server's limit,
+ * an unknown encoding: refused, with nothing stored */
+typedef struct memsrc {
+    const char *p;
+    size_t left;
+} memsrc;
+static long mem_read(void *user, void *buf, size_t max) {
+    memsrc *m = (memsrc *)user;
+    size_t k = m->left < max ? m->left : max;
+    memcpy(buf, m->p, k);
+    m->p += k;
+    m->left -= k;
+    return (long)k;
+}
+
+static const char *zupload(const char *name, const char *data, size_t total, size_t offset, int resume, const char *sha,
+                           int level, uint64_t *wire, char *sha_out) {
+    req r;
+    nmzp_client c;
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    memsrc m;
+    static char out[40];
+    int rc;
+    begin(&r, "datasets.upload");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "format", "csv");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)total);
+    nmzp_mw_kstr(&r.w, "encoding", "zstd");
+    if (sha) nmzp_mw_kstr(&r.w, "sha256", sha);
+    if (resume) {
+        nmzp_mw_kbool(&r.w, "resume", 1);
+        nmzp_mw_kint(&r.w, "offset", (long long)offset);
+    }
+    nmzp_mw_end_map(&r.w);
+    m.p = data + offset;
+    m.left = total - offset;
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    rc = nmzp_call_upload_zstd(&c, &r.b, total - offset, level, mem_read, &m, &v, &e, wire);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    if (sha_out) {
+        const char *h = nmzp_get_str(nmzp_get(v, "dataset"), "sha256");
+        snprintf(sha_out, 65, "%s", h ? h : "");
+    }
+    nmzp_val_free(v);
+    snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    if (rc) printf("  %s: %s\n", name, e.message);
+    return out;
+}
+
+/* a raw upload with "encoding": "zstd" and the given stream bytes: the error name or "ok" */
+static const char *zraw(const char *name, size_t size, const void *stream, size_t n) {
+    req r;
+    nmzp_client c;
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    static char out[40];
+    int rc;
+    begin(&r, "datasets.upload");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "format", "csv");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)size);
+    nmzp_mw_kstr(&r.w, "encoding", "zstd");
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    rc = nmzp_call_upload_mem(&c, &r.b, stream, n, &v, &e);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    nmzp_val_free(v);
+    snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    return out;
+}
+
+static int dataset_exists(const char *name) {
+    nmzp_val *v = get("datasets.describe", "name", name);
+    int ok = v && nmzp_get_str(v, "sha256");
+    nmzp_val_free(v);
+    return ok;
+}
+
+static void t_zstd_upload(void) {
+    size_t n = 0, i, cut;
+    char *csv = malloc(4u << 20), sha[65], got[65], st_sha[65];
+    uint64_t wire = 0;
+    long long held = 0;
+    int k, has = 0;
+    nmzp_val *caps = get("server.capabilities", NULL, NULL);
+    const nmzp_val *cl = nmzp_get(caps, "capabilities");
+    nmzp_client a;
+    for (i = 0; cl && i < cl->n; i++) has |= nmzp_str(cl->items[i]) && !strcmp(nmzp_str(cl->items[i]), "upload-zstd");
+    nmzp_val_free(caps);
+    CHECK(has, "server.capabilities has upload-zstd");
+    for (i = 0; n < (3u << 20); i++) /* 3 MiB of price rows: compressible */
+        n += (size_t)snprintf(csv + n, (4u << 20) - n, "%.3f,%.3f,%.3f,%d\n", 2650.0 + (double)(i % 997) * 0.013,
+                              2649.0 + (double)(i * 7 % 389) * 0.011, 1.0 + (double)(i % 13) * 0.25, (int)(i % 3));
+    nmzp_sha256_hex(csv, n, sha);
+    /* compressed, whole: the dataset is the original bytes */
+    CHECK(!strcmp(zupload("it-z1", csv, n, 0, 0, sha, 3, &wire, got), "ok"), "a compressed upload");
+    CHECK(!strcmp(got, sha), "its SHA-256 is the original bytes' (%s)", got);
+    CHECK(wire > 0 && wire < n / 2, "%lu bytes went as %llu", (unsigned long)n, (unsigned long long)wire);
+    printf("  zstd upload: %lu bytes as %llu (%.1f%%)\n", (unsigned long)n, (unsigned long long)wire, 100.0 * (double)wire / (double)n);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-z1p", "csv", csv, n, NULL), "ok"), "the same file plain");
+    {
+        nmzp_val *v = get("datasets.describe", "name", "it-z1p");
+        snprintf(st_sha, sizeof st_sha, "%s", v && nmzp_get_str(v, "sha256") ? nmzp_get_str(v, "sha256") : "");
+        nmzp_val_free(v);
+    }
+    CHECK(!strcmp(st_sha, sha), "plain and compressed: the same content");
+    /* a named SHA-256 that is not the file's */
+    {
+        char bad[65];
+        snprintf(bad, sizeof bad, "%s", sha);
+        bad[0] = bad[0] == 'a' ? 'b' : 'a';
+        CHECK(!strcmp(zupload("it-z-badsha", csv, n, 0, 0, bad, 3, NULL, NULL), "integrity_error"), "a wrong sha256: refused");
+        CHECK(!dataset_exists("it-z-badsha"), "and not stored");
+    }
+    /* resumable and compressed: cut after part of the stream; the server holds decoded bytes */
+    {
+        nmzp_buf z;
+        nmzp_zenc *enc = nmzp_zenc_new(3, NMZP_ZSTD_WINDOW_LOG, n, NULL, 0);
+        req r;
+        nmzp_buf_init(&z);
+        CHECK(enc && nmzp_zenc_feed(enc, csv, n, 1, &z, NULL, 0) == 0, "compress the file");
+        nmzp_zenc_free(enc);
+        cut = z.len / 2;
+        nmzp_client_init(&a, "127.0.0.1", g_port, g_admin);
+        if (nmzp_client_connect(&a, NULL) == 0) {
+            begin(&r, "datasets.upload");
+            nmzp_mw_kstr(&r.w, "name", "it-z2");
+            nmzp_mw_kstr(&r.w, "format", "csv");
+            nmzp_mw_kbool(&r.w, "overwrite", 1);
+            nmzp_mw_kint(&r.w, "size", (long long)n);
+            nmzp_mw_kbool(&r.w, "resume", 1);
+            nmzp_mw_kint(&r.w, "offset", 0);
+            nmzp_mw_kstr(&r.w, "sha256", sha);
+            nmzp_mw_kstr(&r.w, "encoding", "zstd");
+            nmzp_mw_end_map(&r.w);
+            nmzp_client_send(&a, NMZP_REQUEST, NMZP_MORE, 7, r.b.data, r.b.len);
+            nmzp_buf_free(&r.b);
+            for (i = 0; i < cut; i += 65536) nmzp_client_send(&a, NMZP_DATA, NMZP_MORE, 7, z.data + i, cut - i < 65536 ? cut - i : 65536);
+            nmzp_sleep_ms(200);
+            nmzp_client_close(&a);
+        }
+        nmzp_buf_free(&z);
+        for (k = 0; k < 100 && (held = held_bytes("it-z2", n, sha)) <= 0; k++) nmzp_sleep_ms(50);
+        nmzp_sleep_ms(300);
+        held = held_bytes("it-z2", n, sha);
+        CHECK(held > 0 && held < (long long)n, "a cut compressed upload holds %lld decoded bytes of %lu", held, (unsigned long)n);
+        CHECK(!strcmp(zupload("it-z2", csv, n, (size_t)held, 1, sha, 3, NULL, got), "ok"),
+              "resumed compressed from the decoded offset %lld", held);
+        CHECK(!strcmp(got, sha), "the resumed file is the original");
+        CHECK(held_bytes("it-z2", n, sha) == 0, "nothing held any more");
+    }
+    { /* a stream that decodes past its announced size (a bomb), garbage, an unknown encoding */
+        nmzp_buf z;
+        nmzp_zenc *enc = nmzp_zenc_new(3, NMZP_ZSTD_WINDOW_LOG, n, NULL, 0);
+        req r;
+        nmzp_val *v = NULL;
+        nmzp_error e;
+        nmzp_buf_init(&z);
+        if (enc) nmzp_zenc_feed(enc, csv, n, 1, &z, NULL, 0);
+        nmzp_zenc_free(enc);
+        CHECK(!strcmp(zraw("it-z-bomb", 1000, z.data, z.len), "integrity_error"), "a stream past its size: integrity_error");
+        CHECK(!dataset_exists("it-z-bomb"), "and nothing stored");
+        CHECK(!strcmp(zraw("it-z-short", n + 10, z.data, z.len), "integrity_error"), "a stream short of its size");
+        CHECK(!strcmp(zraw("it-z-junk", 100, "not zstd at all, not zstd at all", 32), "integrity_error"), "garbage");
+        nmzp_buf_free(&z);
+        begin(&r, "datasets.upload");
+        nmzp_mw_kstr(&r.w, "name", "it-z-enc");
+        nmzp_mw_kstr(&r.w, "format", "csv");
+        nmzp_mw_kint(&r.w, "size", 6);
+        nmzp_mw_kstr(&r.w, "encoding", "gzip");
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_init(&a, "127.0.0.1", g_port, g_admin);
+        CHECK(nmzp_call_upload_mem(&a, &r.b, "1,2,3\n", 6, &v, &e) == 1 && !strcmp(e.name, "bad_request"),
+              "encoding gzip: bad_request (%s)", e.name);
+        nmzp_client_close(&a);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(v);
+    }
+    /* a window past the server's limit (1 MiB here): refused before anything is decoded */
+    proc_stop(&g_proc);
+    CHECK(start_server("limits.upload_zstd_window_mb", "1") == 0, "the server starts with upload_zstd_window_mb 1");
+    CHECK(!strcmp(zupload("it-z3", csv, n, 0, 0, sha, 3, NULL, NULL), "payload_too_large"), "a 3 MiB window: payload_too_large");
+    CHECK(!dataset_exists("it-z3"), "and nothing stored");
+    proc_stop(&g_proc);
+    CHECK(start_server("limits.upload_zstd_window_mb", "0") == 0, "the server starts with compressed uploads off");
+    caps = get("server.capabilities", NULL, NULL);
+    cl = nmzp_get(caps, "capabilities");
+    for (i = 0, has = 0; cl && i < cl->n; i++) has |= nmzp_str(cl->items[i]) && !strcmp(nmzp_str(cl->items[i]), "upload-zstd");
+    nmzp_val_free(caps);
+    CHECK(!has, "upload-zstd is not announced with 0");
+    CHECK(!strcmp(zupload("it-z4", csv, n, 0, 0, sha, 3, NULL, NULL), "bad_request"), "a compressed upload: bad_request");
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    free(csv);
+}
+
 static void t_held(void) {
     char id[6][24], bid[24], st[24], name[32];
     nmzp_val *v;
@@ -2104,6 +2307,7 @@ int main(int argc, char **argv) {
     t_fifo();
     t_dataset_cache();
     t_nmzd_f64();
+    t_zstd_upload();
     t_cancel_queued();
     t_restart();
     t_held();

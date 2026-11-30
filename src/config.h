@@ -32,6 +32,7 @@ typedef struct server_config {
     char jobs_dir[CFG_PATH];
     /* [limits] */
     int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
+    int upload_zstd_window_mb; /* S52: the largest window a compressed upload may ask for; 0 = no compressed uploads */
     /* [trace] */
     int trace_enabled, trace_max_events;
     /* [logging] */

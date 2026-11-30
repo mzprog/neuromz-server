@@ -153,6 +153,11 @@ static const key k_keys[] = {
     {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
     {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
+    {"limits", "upload_zstd_window_mb", T_INT, "128", 0, 2048, NULL, F(upload_zstd_window_mb),
+     "Compressed dataset uploads (zstd, S52): the largest window a stream may ask for, in MiB (a power\n"
+     "of 2 is used, rounded down); each compressed upload being received holds at most this much (or\n"
+     "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
+     "uncompressed uploads only (the capability upload-zstd is not announced)."},
     {"limits", "max_dataset_memory_mb", T_INT, "4096", 1, 10000000, NULL, F(max_dataset_memory_mb),
      "The largest dataset one job may build in memory (windows cut from a series, every file\n"
      "of a multi-file run), in MiB."},

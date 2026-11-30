@@ -271,6 +271,7 @@ show` prints each value and the level it comes from:
 | `max_queued_jobs` | `[jobs] queue_size` | jobs waiting (per user, per project; the system: the whole queue) |
 | `max_epochs` | `[limits] max_epochs` | epochs of one job |
 | `max_upload_mb` | `[limits] max_upload_mb` | the largest upload |
+| — | `[limits] upload_zstd_window_mb` | compressed dataset uploads (S52): the largest zstd window, MiB (128; 0 = plain only) |
 | `gpu_minutes_per_day` | `[jobs] gpu_minutes_per_day` | GPU time per user and per project per day (UTC); over it `auto` runs on the CPU and `cuda` waits; 0 = no budget |
 | `dataset_retention` | `[storage] dataset_retention` | when datasets go |
 | `model_retention` | `[storage] model_retention` | when stored models go |

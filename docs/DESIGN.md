@@ -746,6 +746,28 @@ S51. **Float64 columns: the parsed copy keeps them, windows are scaled
     bit, 0.00093123098632074276, the float32 file another, 0.00093170193;
     the CSV again from its copy the same; the copy is version 2).
 
+S52. **Compressed uploads** (PROTOCOL P77, capability `upload-zstd`). A
+    `datasets.upload` with `"encoding": "zstd"` gets a decoder
+    (`nmzp_zdec`) with the request: DATA frames are decoded as they come,
+    the decoded bytes go where a plain upload's go (the request's data, or
+    the partial file of a resumable upload, S43), and the SHA-256 that END
+    checks is the wire's. Bounds: at most `size - offset` decoded bytes
+    (the output stops there: `integrity_error`), at most a window of
+    `[limits] upload_zstd_window_mb` (128; rounded down to a power of 2;
+    `payload_too_large`, naming the limit), at most zstd's worst case of
+    compressed bytes, and one frame. At END the frame must have ended and
+    decoded to the size; a whole (not resumed) upload that names its
+    `sha256` is checked against the decoded bytes. Memory: a decoder holds
+    the window or the file, whichever is smaller (the frame records its
+    content size), per upload being received. `upload_zstd_window_mb = 0`
+    takes plain uploads only and does not announce the capability.
+    Tested by `t_zstd_upload`: a 3 MiB CSV sent compressed (4.3% on the
+    wire) and plain give the same dataset SHA-256; a wrong `sha256`; a
+    compressed resumable upload cut halfway holds a prefix of decoded bytes
+    and resumes compressed from it; a stream past its size (decoding to 3
+    MiB against 1,000 bytes), short of it, garbage, `encoding` gzip; a
+    window past a 1 MiB limit; the capability gone with 0.
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file

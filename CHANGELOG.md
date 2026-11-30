@@ -15,6 +15,11 @@ server (protocol 1), 0.2 the first server of protocol 2.
 
 ### 2.0.0 items — 2026-11-30
 
+- **Compressed uploads** (S52, P77, capability `upload-zstd`): a dataset
+  upload may be one zstd frame (`"encoding": "zstd"`), decoded as it
+  arrives into what a plain upload keeps (resumable too, by original
+  bytes). Bounded by the announced size and `[limits]
+  upload_zstd_window_mb` (128; 0 = plain uploads only).
 - **Float64 columns** (S51, P76, capability `nmzd-f64`): uploads of `.nmzd`
   version 2 (float64 columns) are read; a CSV's prices are kept in double
   precision in the parsed copy (now `SHA.f64.nmzd`; a float32 copy from
