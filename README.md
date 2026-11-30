@@ -135,6 +135,7 @@ quota_per_user_mb = 2048
 [jobs]
 max_concurrent = 2
 queue_size = 16
+max_held = 1000             ; a batch's jobs past the queue's limits wait, held (0 = queue_full)
 keep_finished_hours = 24
 
 [limits]
@@ -168,7 +169,7 @@ handshake_timeout_s · `[auth]` enabled, tokens_file · `[compute]` backend,
 cuda_device, cpu_threads, max_vram_mb · `[storage]` models_dir,
 datasets_dir, dataset_roots, default_save, allowed_save, max_model_mb,
 quota_per_user_mb, client_model_hours · `[jobs]` max_concurrent,
-queue_size, keep_finished_hours · `[limits]` max_frame_mb,
+queue_size, max_held, keep_finished_hours · `[limits]` max_frame_mb,
 max_inflight_per_connection, max_upload_mb, max_layer_size, max_epochs ·
 `[trace]` enabled, max_events · `[logging]` level, file.
 
@@ -370,7 +371,9 @@ CSV that `jobs.output` downloads — on the GPU when it has one — and
 never write it.
 
 Jobs wait in a queue (`queue_size`, and each user's and project's
-`max_queued_jobs`; more get `queue_full`) and run up to `max_concurrent`
+`max_queued_jobs`; more get `queue_full`, but a **batch is accepted
+whole**: its jobs past the limits are `held` and join the queue in order
+as places free, up to `max_held` server-wide) and run up to `max_concurrent`
 at once, taken **round robin between users** within each user's and
 project's `max_concurrent_jobs`. A cancel stops a running job after its
 current batch. Clients follow a job with `jobs.subscribe` (numbered events

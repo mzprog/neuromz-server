@@ -13,6 +13,22 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### A field report's fixes; the Windows check — 2026-11-30
+
+- **A batch is accepted whole** (S46, P74): a batch's job past the queue's
+  limits (`queue_size`, `max_queued_jobs`) is `held`, its `waiting` naming
+  the limit, and joins the queue in order as places free; `[jobs]
+  max_held` (1000; 0 = refuse as before) bounds what is held. A held job
+  cancels at once; a batch's cancel takes its held jobs too; a restart
+  keeps them held. Capability `queue-hold`.
+- **Build ids** (S47, P73): `--version`, the start-up log line,
+  `server.info` and `server.capabilities` name the server's build ("SHA
+  DATE": git short SHA, `-dirty` for a modified tree, the build date) and
+  the library's. Capability `build-id`.
+- Windows: a taken-over upload removes its partial file even while the old
+  connection still holds it (`FILE_SHARE_DELETE`); the GPU test waits
+  through `preparing`; `plat_file_mtime` builds under MSVC `/W4 /WX`.
+
 ### The remaining gaps of a study — 2026-11-29
 
 - **The fast CPU kernels** (S45): `[compute] cpu_kernels = fast` (default)

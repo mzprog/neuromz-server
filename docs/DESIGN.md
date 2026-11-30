@@ -625,6 +625,65 @@ S45. **The fast CPU kernels by default** (`[compute] cpu_kernels = fast |
     example configuration is generated again (`--example-config`): it had
     missed keys added since it was last written.
 
+### A field report's fixes; the Windows check (2026-11-30)
+
+S46. **A batch is accepted whole; its jobs past the queue's limits are
+    held** (PROTOCOL P74, capability `queue-hold`). A 20-job sweep met a
+    per-user `max_queued_jobs` of 16: the 17th submission was `queue_full`,
+    and the rest had to be fed by hand as jobs finished. A job submitted
+    into a batch past the limits (`queue_room`: the system's `queue_size`,
+    the project's and the user's `max_queued_jobs`) is placed `held` (a new
+    state, written like the others, so a restart keeps it), its `waiting`
+    naming the limit. `promote()` moves held jobs into the queue, oldest
+    first, while the limits leave room; it runs wherever a place may free
+    or a job is placed: before every scheduling pass (the workers'
+    `next_job`), right after a job leaves the queue for `preparing`, after
+    `jobs.cancel` and `batches.cancel` (every worker may be busy, so
+    nothing else would look), once a minute in the sweep (a raised
+    `max_queued_jobs`), and before a new job is placed (`place()`), so a
+    later job never passes a held one of the same user and project. An owner and
+    project whose oldest held job does not fit is skipped for the rest of
+    a pass (its later jobs cannot fit either). The limits still bound the
+    queue itself: held jobs do not count in `queue_room`. `[jobs] max_held`
+    (1000) bounds what is held server-wide; past it, and for a job without a
+    batch, `queue_full` as before; `max_held = 0` turns holding off (and
+    the capability with it). What happens on cancel: a held job is a
+    waiting job everywhere — `jobs.cancel` ends it `cancelled` at once,
+    never started (and the later jobs on its model with it, S44);
+    `batches.cancel` ends every queued and held job of the batch in one
+    step under the lock, so none is promoted meanwhile, and wakes the
+    workers so the places go to other users' held jobs; `jobs.delete` and
+    `batches.delete` are `conflict`; `jobs.retry` places a retried job the
+    same way. A held job keeps its place in its model's queue
+    (`model_ahead`, `model_next` count it), and a model's claim may be
+    handed to it. A server rolled back to before S46 reads a `held` job
+    file as `failed` (an unknown state); cancel the held jobs first.
+    Tested by `t_held` (6 jobs with `max_queued_jobs` 2: 2 run, 2 queued, 2
+    held with their reason; the batch's counts; `queue_full` outside a
+    batch; held over a restart; a cancelled queued job's place to the
+    oldest held one; a held job cancelled; the batch cancelled; `max_held`
+    0 refuses).
+
+S47. **The build in every version line** (PROTOCOL P73). A field report's
+    warning that a server was older did not say which build it was. Each
+    repository stamps a build id at every build (`cmake/build_id.cmake`, a
+    custom target writing a header only when the id changed): the git
+    short SHA of the source, `-dirty` for a modified tree, and the build
+    date in UTC (`SOURCE_DATE_EPOCH` gives a reproducible one; outside a
+    checkout the SHA is `unknown`). `--version` prints the server's,
+    the library's (`nmz_build_id`) and the protocol library's
+    (`nmzp_build_id`); the start-up log line has `build=` and
+    `library_build=`; `server.info` has `build`, `library_build`,
+    `protocol_build`, and `server.capabilities` `version`, `build`,
+    `library_build`. Only `src/build.c` includes the generated header, so
+    a new id recompiles one file. The greeting does not carry it (an
+    unauthenticated peer learns no more than the version).
+
+Also on Windows: the partial files of resumable uploads (S43) are opened
+with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
+not remove its file while the old connection held it open, so the file
+stayed (and `datasets.upload_offset` still counted it) until the sweep.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); a model cache for

@@ -192,6 +192,12 @@ max_concurrent = 2
 # 0..100000
 queue_size = 16
 
+# Jobs of batches held beyond the queue's limits (queue_size, max_queued_jobs), server-wide:
+# a batch is accepted whole, and its jobs past the limit join the queue in order as room
+# frees. 0 = none held: a job past the limit gets queue_full, batch or not.
+# 0..1000000
+max_held = 1000
+
 # How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir).
 # 0..100000
 keep_finished_hours = 24
