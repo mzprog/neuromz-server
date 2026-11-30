@@ -98,10 +98,20 @@ else()
 endif()
 
 set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/log.c src/plat.c src/store.c src/accounts.c src/settings.c
-                 src/work.c src/dcache.c)
+                 src/work.c src/dcache.c src/build.c)
 add_library(nmzs_core STATIC ${NMZS_SOURCES})
 set_target_properties(nmzs_core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_include_directories(nmzs_core PUBLIC src)
+# The build id (SERVER_BUILD_ID): the source's git short SHA and the build date, written at every build
+# into a generated header (rewritten only when it changes); "unknown" without git.
+find_package(Git QUIET)
+set(NMZS_BUILD_ID_H ${CMAKE_CURRENT_BINARY_DIR}/generated/nmzs_build_id.h)
+add_custom_target(nmzs_build_id
+  COMMAND ${CMAKE_COMMAND} -DSRC=${PROJECT_SOURCE_DIR} -DOUT=${NMZS_BUILD_ID_H} -DPREFIX=SERVER "-DGIT=${GIT_EXECUTABLE}"
+          -P ${PROJECT_SOURCE_DIR}/cmake/build_id.cmake
+  BYPRODUCTS ${NMZS_BUILD_ID_H} VERBATIM)
+add_dependencies(nmzs_core nmzs_build_id)
+target_include_directories(nmzs_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(nmzs_core PUBLIC neuromz::neuromz nmzp::nmzp PRIVATE nmzs_flags)
 if(WIN32)
   target_link_libraries(nmzs_core PUBLIC advapi32 shell32) # shell32: CommandLineToArgvW (plat_utf8_args)

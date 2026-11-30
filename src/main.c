@@ -98,7 +98,8 @@ static int parse_args(int argc, char **argv, options *o) {
             o->new_token_name = argv[++i];
             o->new_token_perms = argv[++i];
         } else if (!strcmp(a, "--version")) {
-            printf("neuromz-server %s (library %s, protocol %s)\n", SERVER_VERSION, NMZ_VERSION_STRING, NMZP_VERSION);
+            printf("neuromz-server %s (build %s; library %s, build %s; protocol %s, build %s)\n", SERVER_VERSION,
+                   server_build_id(), NMZ_VERSION_STRING, nmz_build_id(), NMZP_VERSION, nmzp_build_id());
             exit(0);
         } else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             usage(stdout);
@@ -194,8 +195,10 @@ int server_run(int service_mode) {
     }
     if (!service_mode) plat_on_stop(&g_srv.stop);
     log_line(LOG_INFO, "start",
-             "version=%s protocol=%s library=%s device=%s cuda=%s auth=%s tokens=%d max_concurrent=%d config=%s",
-             SERVER_VERSION, NMZP_PROTOCOL, NMZ_VERSION_STRING, g_srv.default_device,
+             "version=%s build=%s protocol=%s library=%s library_build=%s device=%s cuda=%s auth=%s tokens=%d "
+             "max_concurrent=%d config=%s",
+             SERVER_VERSION, log_quote(server_build_id()), NMZP_PROTOCOL, NMZ_VERSION_STRING, log_quote(nmz_build_id()),
+             g_srv.default_device,
              g_srv.cuda_usable ? log_quote(di.device) : log_quote(g_srv.cuda_reason),
              g_srv.cfg.auth_enabled ? g_srv.cfg.mode : "off",
              auth_count(), g_srv.cfg.max_concurrent,

@@ -24,6 +24,9 @@
 /* "2.0.0-dev" until the first release (DESIGN S23); the protocol has its
  * own version (NMZP_VERSION) and number (NMZP_PROTOCOL_MAJOR) */
 #define SERVER_VERSION "2.0.0-dev"
+/* this build: "SHA DATE", the git short SHA of the source ("-dirty": a modified tree) and the build
+ * date, UTC (S47); in --version, the start-up log, server.info and server.capabilities */
+const char *server_build_id(void);
 
 /* ---------------------------------------------------------- the server */
 

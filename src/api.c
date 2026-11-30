@@ -154,8 +154,11 @@ static int op_info(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "name", SERVER_NAME);
     nmzp_mw_kstr(w, "version", SERVER_VERSION);
+    nmzp_mw_kstr(w, "build", server_build_id()); /* "SHA DATE" (S47, P73) */
     nmzp_mw_kstr(w, "protocol", NMZP_PROTOCOL);
     nmzp_mw_kstr(w, "library", NMZ_VERSION_STRING);
+    nmzp_mw_kstr(w, "library_build", nmz_build_id());
+    nmzp_mw_kstr(w, "protocol_build", nmzp_build_id());
     nmzp_mw_kint(w, "started", g_srv.started);
     nmzp_mw_kint(w, "uptime_s", nmzp_now() - g_srv.started);
     nmzp_mw_kstr(w, "session", rq->session);
@@ -204,7 +207,8 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "data-windows-2");     /* window: scale_range, scale_only, a mode per target, rows */
     nmzp_mw_str(w, "train-curriculum");   /* jobs.train shuffle_files_from */
     nmzp_mw_str(w, "model-queue");        /* jobs on one model run in order (S44) */
-    /* P74 */
+    /* P73, P74 */
+    nmzp_mw_str(w, "build-id");           /* server.info and server.capabilities say the build */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
@@ -278,6 +282,9 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     (void)e;
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "protocol", NMZP_PROTOCOL);
+    nmzp_mw_kstr(w, "version", SERVER_VERSION);
+    nmzp_mw_kstr(w, "build", server_build_id()); /* the server's build (S47, P73): older ones send none */
+    nmzp_mw_kstr(w, "library_build", nmz_build_id());
     nmzp_mw_kbool(w, "auth", g_srv.cfg.auth_enabled);
     nmzp_mw_key(w, "authentication");
     nmzp_mw_map(w);
