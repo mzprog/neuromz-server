@@ -694,6 +694,20 @@ S48. **The GPU driver: the server's default, a request's choice**
     which have no convolution (cuDNN changes nothing for them), and cuDNN is
     a 1 GB dependency the server does not need otherwise.
 
+S49. **`cpu_threads` is the library's thread count** (the library's
+    decision 214). The server set `OMP_NUM_THREADS` from `[compute]
+    cpu_threads` in its own `main`. The OpenMP runtime had already read it
+    by then, when it loaded with the program, so the key changed nothing:
+    a server configured for 5 threads computed with 6. Found on the
+    production machine, whose `show device` said 6. The server now calls
+    the library's `nmz_threads_set(cpu_threads)` before any job or
+    request runs. Every parallel region of the library uses that count,
+    and `server.capabilities` reports it as the cpu backend's `threads`.
+    The key wins over `OMP_NUM_THREADS`; with 0, OpenMP's default applies
+    (`OMP_NUM_THREADS` if the server was started with it, else every
+    core). Tested by `t_cpu_threads` (a restart with `cpu_threads = 3`
+    reports 3, 1 in a build without OpenMP, and the default again after).
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file

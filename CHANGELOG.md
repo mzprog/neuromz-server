@@ -15,6 +15,12 @@ server (protocol 1), 0.2 the first server of protocol 2.
 
 ### A field report's fixes; the Windows check — 2026-11-30
 
+- **`[compute] cpu_threads` takes effect** (S49; the library's decision
+  214). It set `OMP_NUM_THREADS` after the OpenMP runtime had read it, so
+  a server configured for 5 threads computed with 6. The server now sets
+  the library's count (`nmz_threads_set`), and `server.capabilities`
+  reports it as the cpu backend's `threads`. With 0, OpenMP's default
+  applies, as before.
 - **A batch is accepted whole** (S46, P74): a batch's job past the queue's
   limits (`queue_size`, `max_queued_jobs`) is `held`, its `waiting` naming
   the limit, and joins the queue in order as places free; `[jobs]
