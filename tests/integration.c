@@ -1423,6 +1423,141 @@ static void t_restart(void) {
     }
 }
 
+/* a long CPU job on its own model (it-big: minutes at batch 1), in batch bid or none */
+static void held_job(const char *model, const char *bid, char *id, size_t n, nmzp_error *e) {
+    req r;
+    nmzp_val *v = NULL;
+    make_xor(model, NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", "it-big");
+    nmzp_mw_kstr(&r.w, "device", "cpu");
+    if (bid) nmzp_mw_kstr(&r.w, "batch", bid);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 10000);
+    nmzp_mw_kint(&r.w, "batch", 1);
+    nmzp_mw_kint(&r.w, "target_loss", 0);
+    nmzp_mw_end_map(&r.w);
+    id[0] = '\0';
+    if (call(g_admin, &r, &v, e) == 0 && nmzp_get_str(v, "id")) snprintf(id, n, "%.23s", nmzp_get_str(v, "id"));
+    nmzp_val_free(v);
+}
+
+static void set_user_queue(const char *value) { /* the admin's own max_queued_jobs (nil: inherit) */
+    req r;
+    begin(&r, "settings.set");
+    nmzp_mw_kstr(&r.w, "user", "admin");
+    nmzp_mw_kstr(&r.w, "key", "max_queued_jobs");
+    if (value) nmzp_mw_kint(&r.w, "value", atol(value));
+    else nmzp_mw_knil(&r.w, "value");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "max_queued_jobs of admin: %s", value ? value : "inherit");
+}
+
+static void running_wait(const char *a, const char *b) { /* both have started */
+    char sa[24], sb[24];
+    int k;
+    for (k = 0; k < 200; k++) {
+        job_state(a, sa, sizeof sa);
+        job_state(b, sb, sizeof sb);
+        if (!strcmp(sa, "running") && !strcmp(sb, "running")) break;
+        nmzp_sleep_ms(50);
+    }
+}
+
+static char *batch_of(const char *label, char *bid, size_t n) {
+    nmzp_val *v = get("batches.create", "label", label);
+    bid[0] = '\0';
+    if (v && nmzp_get_str(nmzp_get(v, "batch"), "id")) snprintf(bid, n, "%s", nmzp_get_str(nmzp_get(v, "batch"), "id"));
+    nmzp_val_free(v);
+    return bid;
+}
+
+/* a batch larger than the queue (S46): accepted whole, the jobs past the limit held and queued in
+ * order as room frees; a held job cancels at once, the batch's cancel takes them all; held jobs stay
+ * held over a restart; a job outside a batch still gets queue_full, and so does every job with
+ * max_held 0 */
+static void t_held(void) {
+    char id[6][24], bid[24], st[24], name[32];
+    nmzp_val *v;
+    nmzp_error e;
+    int i, k;
+    req r;
+    set_user_queue("2");
+    batch_of("it-held", bid, sizeof bid);
+    for (i = 0; i < 6; i++) { /* two run (two workers), two wait in the queue, two are held */
+        snprintf(name, sizeof name, "it-held%d", i);
+        held_job(name, bid, id[i], sizeof id[i], &e);
+        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : e.message);
+        if (i == 1) running_wait(id[0], id[1]); /* the first two have left the queue */
+    }
+    CHECK(!strcmp(job_state(id[2], st, sizeof st), "queued") && !strcmp(job_state(id[3], st, sizeof st), "queued"),
+          "the 3rd and 4th wait in the queue (%s)", st);
+    v = get("jobs.status", "id", id[4]);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "held") && nmzp_get_str(v, "waiting") &&
+              strstr(nmzp_get_str(v, "waiting"), "room in the queue") && strstr(nmzp_get_str(v, "waiting"), "max_queued_jobs 2"),
+          "the 5th is held, saying why: %s", v && nmzp_get_str(v, "waiting") ? nmzp_get_str(v, "waiting") : "?");
+    nmzp_val_free(v);
+    CHECK(count_state("held") == 2, "jobs.list with state held: %d", count_state("held"));
+    v = get("batches.status", "id", bid);
+    {
+        long long h = -1, n = -1;
+        nmzp_get_int(nmzp_get(v, "counts"), "held", &h);
+        nmzp_get_int(v, "jobs", &n);
+        CHECK(h == 2 && n == 6, "the batch counts its held jobs (%lld of %lld)", h, n);
+    }
+    nmzp_val_free(v);
+    held_job("it-held-alone", NULL, name, sizeof name, &e); /* outside a batch the queue's limit holds as before */
+    CHECK(!name[0] && !strcmp(e.name, "queue_full"), "a job outside a batch: %s", name[0] ? "accepted" : e.name);
+    /* a restart keeps them held (the two that ran are interrupted and queued again by themselves) */
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    CHECK(!strcmp(job_state(id[4], st, sizeof st), "held") && !strcmp(job_state(id[5], st, sizeof st), "held"),
+          "both still held after the restart (%s)", st);
+    CHECK(log_has("held=2", "the queue after the restart"), "the restart's log line counts them");
+    /* a queued job cancelled: the oldest held one takes its place, the next stays held */
+    for (k = 0; k < 200 && (count_state("queued") > 2 || count_state("running") < 2); k++) nmzp_sleep_ms(50);
+    begin(&r, "jobs.cancel");
+    nmzp_mw_kstr(&r.w, "id", !strcmp(job_state(id[2], st, sizeof st), "queued") ? id[2] : id[3]);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel a queued job");
+    for (k = 0; k < 60 && strcmp(job_state(id[4], st, sizeof st), "queued"); k++) nmzp_sleep_ms(50);
+    CHECK(!strcmp(st, "queued"), "the oldest held job is queued in its place (%s)", st);
+    CHECK(!strcmp(job_state(id[5], st, sizeof st), "held"), "the next one stays held (%s)", st);
+    /* a held job cancelled ends at once, never having run */
+    begin(&r, "jobs.cancel");
+    nmzp_mw_kstr(&r.w, "id", id[5]);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel a held job");
+    v = get("jobs.status", "id", id[5]);
+    CHECK(v && !strcmp(nmzp_get_str(v, "state"), "cancelled") && nmzp_is_nil(nmzp_get(v, "started")),
+          "the held job is cancelled and never started");
+    nmzp_val_free(v);
+    /* the batch's cancel takes every job of it that has not ended */
+    begin(&r, "batches.cancel");
+    nmzp_mw_kstr(&r.w, "id", bid);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel the batch");
+    for (i = 0; i < 6; i++) nmzp_val_free(job_end(id[i]));
+    for (i = 0, k = 0; i < 6; i++) k += !strcmp(job_state(id[i], st, sizeof st), "cancelled");
+    CHECK(k == 6, "all 6 jobs of the batch are cancelled (%d)", k);
+    /* max_held 0: past the limit a batch's job gets queue_full too */
+    proc_stop(&g_proc);
+    CHECK(start_server("jobs.max_held", "0") == 0, "the server starts with max_held 0");
+    batch_of("it-held0", bid, sizeof bid);
+    for (i = 0; i < 4; i++) {
+        snprintf(name, sizeof name, "it-held%d", i);
+        held_job(name, bid, id[i], sizeof id[i], &e);
+        if (i == 1) running_wait(id[0], id[1]);
+    }
+    held_job("it-held4", bid, id[4], sizeof id[4], &e);
+    CHECK(id[3][0] && !id[4][0] && !strcmp(e.name, "queue_full"), "with max_held 0 the 5th is refused: %s", e.name);
+    begin(&r, "batches.cancel");
+    nmzp_mw_kstr(&r.w, "id", bid);
+    result(g_admin, &r);
+    for (i = 0; i < 4; i++) nmzp_val_free(job_end(id[i]));
+    set_user_queue(NULL);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+}
+
 static void t_log(void) {
     size_t n;
     char *text = plat_read_file(g_log, (size_t)64 << 20, &n);
@@ -1771,6 +1906,7 @@ int main(int argc, char **argv) {
     t_dataset_cache();
     t_cancel_queued();
     t_restart();
+    t_held();
     t_log();
     t_fuzz();
     CHECK(server_alive(), "the server is still up");

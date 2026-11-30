@@ -204,6 +204,8 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "data-windows-2");     /* window: scale_range, scale_only, a mode per target, rows */
     nmzp_mw_str(w, "train-curriculum");   /* jobs.train shuffle_files_from */
     nmzp_mw_str(w, "model-queue");        /* jobs on one model run in order (S44) */
+    /* P74 */
+    if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
         nmzp_mw_str(w, "projects");

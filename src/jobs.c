@@ -30,11 +30,14 @@
 #include "nmzp_json.h"
 #include "server.h"
 
-enum { J_QUEUED, J_RUNNING, J_SUCCEEDED, J_FAILED, J_CANCELLED, J_INTERRUPTED, J_PREPARING };
-static const char *const k_state[] = {"queued", "running", "succeeded", "failed", "cancelled", "interrupted", "preparing"};
-#define N_STATES 7
+enum { J_QUEUED, J_RUNNING, J_SUCCEEDED, J_FAILED, J_CANCELLED, J_INTERRUPTED, J_PREPARING, J_HELD };
+static const char *const k_state[] = {"queued",      "running",   "succeeded", "failed",
+                                      "cancelled",   "interrupted", "preparing", "held"};
+#define N_STATES 8
 /* started and not finished: reading the model and the data (preparing, S41), or computing */
 #define WORKING(j) ((j)->state == J_RUNNING || (j)->state == J_PREPARING)
+/* not started, not finished: in the queue, or a batch's job held until the queue has room (S46) */
+#define WAITING(j) ((j)->state == J_QUEUED || (j)->state == J_HELD)
 
 typedef struct jevent {
     long id;
@@ -437,7 +440,7 @@ static void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kint(w, "total", steps_total(j) > j->batches_done ? steps_total(j) : j->state == J_SUCCEEDED ? j->batches_done : steps_total(j));
         nmzp_mw_kstr(w, "unit", "batches");
     }
-    if (j->waiting[0] && j->state == J_QUEUED) nmzp_mw_kstr(w, "waiting", j->waiting);
+    if (j->waiting[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
     if (j->state == J_PREPARING) nmzp_mw_kfloat(w, "setup_s", nmzp_clock() - j->t0); /* so far */
     else if (j->setup_s > 0) nmzp_mw_kfloat(w, "setup_s", j->setup_s);
     else nmzp_mw_knil(w, "setup_s");
@@ -563,17 +566,17 @@ static void free_job(job *j) {
 static job *model_ahead(const job *j) {
     job *k, *best = NULL;
     for (k = g_jobs; k; k = k->next)
-        if (k != j && k->seq < j->seq && (k->state == J_QUEUED || WORKING(k)) && !strcmp(k->project, j->project) &&
+        if (k != j && k->seq < j->seq && (WAITING(k) || WORKING(k)) && !strcmp(k->project, j->project) &&
             !strcmp(k->model, j->model) && (!best || k->seq > best->seq))
             best = k;
     return best;
 }
 
-/* the next job in j's model's queue: the earliest queued one after j (lock held) */
+/* the next job in j's model's queue: the earliest waiting one after j, queued or held (lock held) */
 static job *model_next(const job *j) {
     job *k, *best = NULL;
     for (k = g_jobs; k; k = k->next)
-        if (k != j && k->seq > j->seq && k->state == J_QUEUED && !strcmp(k->project, j->project) &&
+        if (k != j && k->seq > j->seq && WAITING(k) && !strcmp(k->project, j->project) &&
             !strcmp(k->model, j->model) && (!best || k->seq < best->seq))
             best = k;
     return best;
@@ -1205,12 +1208,56 @@ static int running_of(char kind, const char *name) { /* lock held */
     return n;
 }
 
+static int queue_room(const char *project, const char *owner, api_error *e);
+
+/* a held job's reason, from the limit queue_room named (S46) */
+static void held_text(job *j, const api_error *e) {
+    char m[160];
+    char *cut;
+    snprintf(m, sizeof m, "%s", e->message);
+    if ((cut = strstr(m, "; try again later")) != NULL) *cut = '\0';
+    snprintf(j->waiting, sizeof j->waiting, "for room in the queue (%s); held jobs join it in the order they came", m);
+}
+
+/* a batch's jobs held beyond the queue's limits join the queue, oldest first, while the limits leave
+ * room (S46): after a job leaves the queue (it starts, is cancelled or fails), and before a new job
+ * is placed, so a later job never passes a held one (lock held) */
+static void promote(void) {
+    job *j;
+    long last = 0;
+    int n = 0, nb = 0, k;
+    const job *blocked[32]; /* an owner and project whose next held job did not fit: neither do its later ones */
+    for (j = g_jobs; j; j = j->next) n += j->state == J_HELD;
+    while (n-- > 0) {
+        job *first = NULL;
+        api_error e;
+        int skip = 0;
+        for (j = g_jobs; j; j = j->next) /* the oldest held job after the last one looked at */
+            if (j->state == J_HELD && j->seq > last && (!first || j->seq < first->seq)) first = j;
+        if (!first) break;
+        last = first->seq;
+        for (k = 0; k < nb && !skip; k++)
+            skip = !strcmp(blocked[k]->owner, first->owner) && !strcmp(blocked[k]->project, first->project);
+        if (skip) continue;
+        memset(&e, 0, sizeof e);
+        if (queue_room(first->project, first->owner, &e)) {
+            held_text(first, &e); /* the reason as it is now */
+            if (nb < 32) blocked[nb++] = first;
+            continue;
+        }
+        first->state = J_QUEUED;
+        first->waiting[0] = '\0';
+        push_state(first, "state");
+    }
+}
+
 /* the next job to run: round robin between users, each user's oldest first (lock held) */
 static job *next_job(void) {
     job *j, *pick = NULL;
     long pick_tick = 0;
     lim *cache = NULL;
     int nc = 0;
+    promote();
     for (j = g_jobs; j; j = j->next) { /* newest first: on a tie the later (older) one wins */
         long *t;
         if (j->state != J_QUEUED) continue;
@@ -1275,6 +1322,7 @@ static void worker(void *arg) {
         j->setup_s = 0;
         j->waiting[0] = '\0';
         push_state(j, "state");
+        promote(); /* its place in the queue goes to the oldest held job (S46) */
         plat_unlock(&g_mu);
         run_job(j);
         plat_lock(&g_mu);
@@ -1530,7 +1578,7 @@ static const char *resume_unsafe(const job *j) {
 
 static void restore(void) { /* lock held: the state of each job after a restart */
     job *j;
-    int queued = 0, resumed = 0, interrupted = 0;
+    int queued = 0, held = 0, resumed = 0, interrupted = 0;
     for (j = g_jobs; j; j = j->next) {
         api_error e;
         memset(&e, 0, sizeof e);
@@ -1556,14 +1604,15 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                 push_state(j, "state");
                 interrupted++;
             }
-        } else if (j->state == J_QUEUED) {
+        } else if (WAITING(j)) { /* queued, or held for room in the queue (S46): each stays as it was */
             if (hold(j, &e)) fail_job(j, &e);
+            else if (j->state == J_HELD) held++;
             else queued++;
         }
     }
-    if (queued || resumed || interrupted)
-        log_line(LOG_INFO, "jobs", "queued=%d resumed=%d interrupted=%d message=%s", queued, resumed, interrupted,
-                 log_quote("the queue after the restart"));
+    if (queued || held || resumed || interrupted)
+        log_line(LOG_INFO, "jobs", "queued=%d held=%d resumed=%d interrupted=%d message=%s", queued, held, resumed,
+                 interrupted, log_quote("the queue after the restart"));
 }
 
 int jobs_start(char *err, size_t errn) {
@@ -1669,7 +1718,7 @@ int jobs_active_in(const char *project) {
     int n = 0;
     plat_lock(&g_mu);
     for (j = g_jobs; j; j = j->next)
-        n += !strcmp(j->project, project) && (j->state == J_QUEUED || WORKING(j));
+        n += !strcmp(j->project, project) && (WAITING(j) || WORKING(j));
     plat_unlock(&g_mu);
     return n;
 }
@@ -1680,7 +1729,7 @@ void jobs_forget_project(const char *project) {
     plat_lock(&g_mu);
     for (pp = &g_jobs; *pp;) {
         job *j = *pp;
-        if (strcmp(j->project, project) || j->watchers || j->state == J_QUEUED || WORKING(j)) {
+        if (strcmp(j->project, project) || j->watchers || WAITING(j) || WORKING(j)) {
             pp = &j->next;
             continue;
         }
@@ -1725,6 +1774,29 @@ static int queue_room(const char *project, const char *owner, api_error *e) {
     if (mine >= atol(uv.value))
         return api_fail(e, NMZP_E_QUEUE_FULL, "%s has %d jobs waiting (max_queued_jobs %s, from %s); try again later", owner, mine,
                         uv.value, uv.source);
+    return 0;
+}
+
+/* where a new or retried job goes (lock held, S46): the queue when its limits leave room; past them a
+ * batch's job is held (its reason in j->waiting) while fewer than max_held are, and joins the queue
+ * in order as room frees; any other job gets queue_full, as before. Held jobs that fit now are queued
+ * first, so the job never passes one. 0 = *state is J_QUEUED or J_HELD */
+static int place(job *j, int *state, api_error *e) {
+    job *it;
+    int held = 0;
+    promote();
+    if (!queue_room(j->project, j->owner, e)) {
+        *state = J_QUEUED;
+        return 0;
+    }
+    for (it = g_jobs; it; it = it->next) held += it->state == J_HELD;
+    if (!j->batch_id[0] || g_srv.cfg.max_held <= 0) return -1; /* e: queue_full, from queue_room */
+    if (held >= g_srv.cfg.max_held)
+        return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %d jobs of batches are held for it already (the "
+                        "server's max_held); try again later", held);
+    held_text(j, e);
+    memset(e, 0, sizeof *e);
+    *state = J_HELD;
     return 0;
 }
 
@@ -1856,10 +1928,14 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         }
         snprintf(j->batch_id, sizeof j->batch_id, "%s", bid);
     }
-    if (queue_room(project, u->name, e)) {
-        plat_unlock(&g_mu);
-        free_job(j);
-        return -1;
+    {
+        int state;
+        if (place(j, &state, e)) { /* the queue, or held for it (a batch's job past its limits, S46) */
+            plat_unlock(&g_mu);
+            free_job(j);
+            return -1;
+        }
+        j->state = state;
     }
     j->seq = ++g_seq;
     snprintf(j->id, sizeof j->id, "j%ld", j->seq);
@@ -1936,13 +2012,15 @@ int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     j = find(id);
     if (!j || !visible(j, u)) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
     else if (!may_manage(j, u)) r = api_fail(e, NMZP_E_FORBIDDEN, "the job %s belongs to %s", id, j->owner);
-    else if (j->state != J_QUEUED && !WORKING(j))
+    else if (!WAITING(j) && !WORKING(j))
         r = api_fail(e, NMZP_E_CONFLICT, "the job %s has already %s", id, j->state == J_INTERRUPTED ? "been interrupted" : k_state[j->state]);
     else {
         j->cancel = 1;
-        if (j->state == J_QUEUED) finish(j, J_CANCELLED);
+        if (WAITING(j)) finish(j, J_CANCELLED); /* queued or held: it ends now, never having run (S46) */
         log_line(LOG_INFO, "job", "id=%s message=%s user=%s", id, log_quote("cancel requested"), log_quote(u->name));
         job_object(j, w);
+        promote();                    /* a place in the queue may be free: the oldest held job takes it (S46) */
+        plat_cond_broadcast(&g_work); /* (the workers may all be busy: promote here, not only when one is idle) */
     }
     plat_unlock(&g_mu);
     if (!r) e->job[0] = '\0';
@@ -1951,17 +2029,17 @@ int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
 
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
-    int r = 0;
+    int r = 0, placed = J_QUEUED;
     snprintf(e->job, sizeof e->job, "%.23s", id);
     plat_lock(&g_mu);
     j = find(id);
     if (!j || !visible(j, u)) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
     else if (!may_manage(j, u)) r = api_fail(e, NMZP_E_FORBIDDEN, "the job %s belongs to %s", id, j->owner);
-    else if (j->state == J_QUEUED || WORKING(j) || j->state == J_SUCCEEDED)
+    else if (WAITING(j) || WORKING(j) || j->state == J_SUCCEEDED)
         r = api_fail(e, NMZP_E_CONFLICT, "the job %s is %s: only a failed, cancelled or interrupted job is retried", id, k_state[j->state]);
-    else if (!(r = queue_room(j->project, j->owner, e)) && !(r = hold(j, e))) {
+    else if (!(r = place(j, &placed, e)) && !(r = hold(j, e))) { /* queued, or held when its batch is past the limits */
         long version;
-        j->state = J_QUEUED;
+        j->state = placed;
         j->attempt++;
         j->cancel = j->interrupt = 0;
         j->started = j->finished = 0;
@@ -2039,9 +2117,10 @@ int jobs_output_file(const char *id, const user *u, char *path, size_t n, api_er
 void jobs_sweep(long long now) {
     job **pp = &g_jobs;
     plat_lock(&g_mu);
+    promote(); /* once a minute too: a setting raised meanwhile (max_queued_jobs) lets held jobs in (S46) */
     while (*pp) {
         job *j = *pp;
-        if (j->finished && !j->watchers && j->state != J_QUEUED && !WORKING(j) &&
+        if (j->finished && !j->watchers && !WAITING(j) && !WORKING(j) &&
             now > j->finished + (long long)g_srv.cfg.keep_finished_hours * 3600) {
             *pp = j->next;
             remove_job_files(j->id);
@@ -2089,7 +2168,7 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
         total += t;
     }
     if (counts[J_RUNNING] || counts[J_PREPARING]) state = "running";
-    else if (counts[J_QUEUED]) state = counts[J_SUCCEEDED] + counts[J_FAILED] + counts[J_CANCELLED] + counts[J_INTERRUPTED] ? "running" : "queued";
+    else if (counts[J_QUEUED] || counts[J_HELD]) state = counts[J_SUCCEEDED] + counts[J_FAILED] + counts[J_CANCELLED] + counts[J_INTERRUPTED] ? "running" : "queued";
     else if (!njobs) state = "empty";
     else if (counts[J_INTERRUPTED]) state = "interrupted";
     else if (counts[J_FAILED]) state = "failed";
@@ -2185,12 +2264,14 @@ int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         return api_fail(e, NMZP_E_NOT_FOUND, "no batch %s", id);
     }
     for (j = g_jobs; j; j = j->next) {
-        if (strcmp(j->batch_id, id) || (j->state != J_QUEUED && !WORKING(j)) || !may_manage(j, u)) continue;
+        if (strcmp(j->batch_id, id) || (!WAITING(j) && !WORKING(j)) || !may_manage(j, u)) continue;
         j->cancel = 1;
-        if (j->state == J_QUEUED) finish(j, J_CANCELLED);
+        if (WAITING(j)) finish(j, J_CANCELLED); /* held ones too, in this one step: none joins the queue meanwhile */
         n++;
     }
     batch_object(b, w);
+    promote(); /* the places it had in the queue go to other held jobs (S46), even while every worker is busy */
+    plat_cond_broadcast(&g_work);
     plat_unlock(&g_mu);
     log_line(LOG_INFO, "batch", "id=%s cancelled=%d user=%s", id, n, log_quote(u->name));
     return 0;
@@ -2224,7 +2305,7 @@ int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     else if (!may_delete(j, u))
         r = api_fail(e, NMZP_E_FORBIDDEN, "%s may not delete job %s (it belongs to %s; a project's trainers delete their own "
                      "jobs, its owners every job)", u->name, id, j->owner);
-    else if (j->state == J_QUEUED || WORKING(j))
+    else if (WAITING(j) || WORKING(j))
         r = api_fail(e, NMZP_E_CONFLICT, "job %s is %s: only a finished job is deleted (`jobs cancel %s` first)", id,
                      k_state[j->state], id);
     else if (j->watchers)
@@ -2259,7 +2340,7 @@ int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     }
     for (j = g_jobs; j; j = j->next) {
         if (strcmp(j->batch_id, id)) continue;
-        if (j->state == J_QUEUED || WORKING(j) || j->watchers) active++;
+        if (WAITING(j) || WORKING(j) || j->watchers) active++;
         else if (!may_delete(j, u) && !denied++) snprintf(who, sizeof who, "%s", j->owner);
     }
     if (active || denied) {

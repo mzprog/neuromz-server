@@ -124,6 +124,10 @@ static const key k_keys[] = {
     {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
     {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
      "Jobs that may wait; more get queue_full."},
+    {"jobs", "max_held", T_INT, "1000", 0, 1000000, NULL, F(max_held),
+     "Jobs of batches held beyond the queue's limits (queue_size, max_queued_jobs), server-wide:\n"
+     "a batch is accepted whole, and its jobs past the limit join the queue in order as room\n"
+     "frees. 0 = none held: a job past the limit gets queue_full, batch or not."},
     {"jobs", "keep_finished_hours", T_INT, "24", 0, 100000, NULL, F(keep_finished_hours),
      "How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir)."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
