@@ -211,6 +211,8 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "build-id");           /* server.info and server.capabilities say the build */
     nmzp_mw_str(w, "gpu-driver");         /* gpu_driver in requests and jobs; the cuda backend's driver and cuDNN (S48) */
     nmzp_mw_str(w, "nmzd-f64");           /* .nmzd version 2: float64 columns read, kept in the cache, windows in double (S51) */
+    nmzp_mw_str(w, "generate-2");         /* models.generate: BPE models, top_p, stop (a list), repetition_penalty, end (S53) */
+    nmzp_mw_str(w, "generate-stream");    /* models.generate_stream: the text as it is produced (S53) */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream (S52) */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
@@ -647,6 +649,98 @@ static int op_predict(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, 
 static int op_test(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, work_test, w, e); }
 static int op_generate(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, work_generate, w, e); }
 
+/* models.generate_stream (P78): RESPONSE MORE {"kind": "text", "device"}, the text as DATA frames as it is produced,
+ * END {size, sha256} of all of it, as a download (§8.2) */
+typedef struct gen_stream {
+    request *rq;
+    nmzp_sha256 sha;
+    uint64_t size;
+    int started, gone;
+    char used[8];
+} gen_stream;
+
+static int gen_head(gen_stream *gs) {
+    nmzp_buf head;
+    nmzp_mw w;
+    int r;
+    nmzp_buf_init(&head);
+    nmzp_mw_init(&w, &head);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "kind", "text");
+    nmzp_mw_kstr(&w, "device", gs->used);
+    nmzp_mw_end_map(&w);
+    r = conn_send(gs->rq->conn, NMZP_RESPONSE, NMZP_MORE, gs->rq->id, head.data, head.len);
+    nmzp_buf_free(&head);
+    gs->started = 1;
+    return r;
+}
+
+static int gen_piece(void *arg, const char *p, size_t n) {
+    gen_stream *gs = (gen_stream *)arg;
+    if (gs->rq->abort) return 1; /* the client stopped listening: the generation ends */
+    if (!gs->started && gen_head(gs)) {
+        gs->gone = 1;
+        return 1;
+    }
+    if (n && conn_send(gs->rq->conn, NMZP_DATA, NMZP_MORE, gs->rq->id, p, n)) {
+        gs->gone = 1;
+        return 1;
+    }
+    nmzp_sha256_update(&gs->sha, p, n);
+    gs->size += n;
+    return 0;
+}
+
+static int op_generate_stream(request *rq, api_error *e) {
+    char path[CFG_PATH], proj[65];
+    nmz_net *net = NULL;
+    const char *name, *device = nmzp_get_str(rq->args, "device");
+    long keep = -1;
+    gen_stream gs;
+    int r = 1;
+    memset(&gs, 0, sizeof gs);
+    gs.rq = rq;
+    nmzp_sha256_init(&gs.sha);
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        work_keep_alive(rq->args, proj, rq->u.name, &keep, e))
+        return 1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str"), 1;
+    if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e) ||
+        work_device(device, gs.used, sizeof gs.used, e))
+        return 1;
+    work_device_keep(keep);
+    if (!work_load(path, &net, e)) {
+        if (!work_generate_stream(net, rq->args, gen_piece, &gs, e)) {
+            if (gs.gone) {
+                r = -1;
+            } else if (rq->abort) {
+                api_fail(e, NMZP_E_CANCELLED, "the generation was aborted");
+                r = gs.started ? -1 : 1; /* after the head, an ERROR cannot follow its stream: the client aborted anyway */
+            } else if (!gs.started && gen_head(&gs)) {
+                r = -1;
+            } else {
+                unsigned char digest[32];
+                nmzp_buf end;
+                nmzp_mw w;
+                nmzp_sha256_final(&gs.sha, digest);
+                nmzp_buf_init(&end);
+                nmzp_mw_init(&w, &end);
+                nmzp_mw_map(&w);
+                nmzp_mw_kint(&w, "size", (long long)gs.size);
+                nmzp_mw_kbin(&w, "sha256", digest, 32);
+                nmzp_mw_end_map(&w);
+                r = conn_send(rq->conn, NMZP_END, 0, rq->id, end.data, end.len) ? -1 : 0;
+                nmzp_buf_free(&end);
+            }
+        } else if (gs.started) { /* failed after the head: END cannot be sent truthfully; the stream stops here */
+            r = -1;
+        }
+    }
+    work_device_done();
+    nmz_net_free(net);
+    return r;
+}
+
 static int op_trace(request *rq, api_error *e) {
     char path[CFG_PATH], used[8];
     nmz_net *net = NULL;
@@ -956,6 +1050,7 @@ static const struct op {
              {"models.predict", PERM_READ, 0, op_predict, NULL},
              {"models.test", PERM_READ, 0, op_test, NULL},
              {"models.generate", PERM_READ, 0, op_generate, NULL},
+             {"models.generate_stream", PERM_READ, 0, NULL, op_generate_stream},
              {"models.trace", PERM_READ, 0, NULL, op_trace},
              {"datasets.upload", PERM_TRAIN, 1, op_upload_dataset, NULL},
              {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},

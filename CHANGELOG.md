@@ -15,6 +15,10 @@ server (protocol 1), 0.2 the first server of protocol 2.
 
 ### 2.0.0 items — 2026-11-30
 
+- **Generation streamed** (S53, P78): `models.generate_stream` sends the
+  text as it is produced; `models.generate` takes BPE models (GPT-2) and
+  `top_p`, `stop` (a list), `repetition_penalty`, `end`. Capabilities
+  `generate-2`, `generate-stream`.
 - **Compressed uploads** (S52, P77, capability `upload-zstd`): a dataset
   upload may be one zstd frame (`"encoding": "zstd"`), decoded as it
   arrives into what a plain upload keeps (resumable too, by original

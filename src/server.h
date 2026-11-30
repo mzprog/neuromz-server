@@ -289,6 +289,8 @@ int work_gpu_state(nmzp_mw *w, nmz_device_info *snap);
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
+int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
+                         api_error *e); /* P78 */
 /* the trace as JSON lines into out; *events, *truncated */
 int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, api_error *e);
 /* training options (`options` or `args`) applied onto o; also validates */

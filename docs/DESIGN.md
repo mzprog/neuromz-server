@@ -768,6 +768,23 @@ S52. **Compressed uploads** (PROTOCOL P77, capability `upload-zstd`). A
     MiB against 1,000 bytes), short of it, garbage, `encoding` gzip; a
     window past a 1 MiB limit; the capability gone with 0.
 
+S53. **Generation streamed** (PROTOCOL P78; the library's decision 216).
+    `work_generate`'s options are parsed once (`gen_options`) for both
+    ops; models with a BPE tokenizer are accepted (they were refused for
+    want of a character vocabulary), with `top_p`, `stop` (a str or a
+    list), `repetition_penalty` and `end`. `models.generate_stream` is a
+    stream op: the head (`kind`, `device`) goes with the first piece, each
+    piece of the library's `on_text` is a DATA frame from the request's
+    thread, and END carries the size and SHA-256 of them all; an ABORT, or
+    the connection going, makes `on_text` return non-zero, which ends the
+    generation at once. An error before the first piece is an ERROR; after
+    it, the stream stops without END (the client sees the request end
+    without a valid stream). Tested by `t_generate_stream`: the
+    capabilities; a character Transformer on prose streamed with top-p, a
+    penalty and two stop texts, equal to `models.generate`'s text for the
+    same seed and without the stop text; `count` 2 (`bad_request`) and a
+    model of items (`invalid_argument`) refused.
+
 Also on Windows: the partial files of resumable uploads (S43) are opened
 with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file

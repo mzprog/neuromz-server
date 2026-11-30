@@ -1808,6 +1808,119 @@ static void t_zstd_upload(void) {
     free(csv);
 }
 
+/* S53 (P78): generation streamed as it is produced, with top-p, stop texts and the penalty; the same text as
+ * models.generate's for the same seed; streaming refused for several texts and for a model of items */
+static void t_generate_stream(void) {
+    char *text = malloc(20000), *nm = malloc(4000);
+    size_t w = 0;
+    int i, has_s = 0, has_2 = 0;
+    req r;
+    nmzp_val *v = NULL, *head = NULL, *caps = get("server.capabilities", NULL, NULL);
+    const nmzp_val *cl = nmzp_get(caps, "capabilities");
+    nmzp_client c;
+    nmzp_error e;
+    nmzp_buf got;
+    for (i = 0; cl && i < (int)cl->n; i++) {
+        has_s |= nmzp_str(cl->items[i]) && !strcmp(nmzp_str(cl->items[i]), "generate-stream");
+        has_2 |= nmzp_str(cl->items[i]) && !strcmp(nmzp_str(cl->items[i]), "generate-2");
+    }
+    nmzp_val_free(caps);
+    CHECK(has_s && has_2, "server.capabilities has generate-stream and generate-2");
+    for (i = 0; w < 18000; i++) /* running text: long lines */
+        w += (size_t)snprintf(text + w, 20000 - w, "the cat sat on the mat and the dog ate the bone while the bird sang. ");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-prose", "text", text, w, NULL), "ok"), "upload prose");
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-prose");
+    nmzp_mw_kstr(&r.w, "preset", "char-gpt");
+    nmzp_mw_kstr(&r.w, "dataset", "it-prose");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "a character Transformer on prose");
+    /* streamed */
+    begin(&r, "models.generate_stream");
+    nmzp_mw_kstr(&r.w, "name", "it-prose");
+    nmzp_mw_kstr(&r.w, "prime", "the ");
+    nmzp_mw_kint(&r.w, "length", 60);
+    nmzp_mw_kint(&r.w, "seed", 7);
+    nmzp_mw_kfloat(&r.w, "top_p", 0.9);
+    nmzp_mw_kfloat(&r.w, "repetition_penalty", 1.2);
+    nmzp_mw_key(&r.w, "stop");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "zz");
+    nmzp_mw_str(&r.w, "dog");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_end_map(&r.w);
+    nmzp_buf_init(&got);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 0, "models.generate_stream: %s", e.message);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    CHECK(head && nmzp_get_str(head, "kind") && !strcmp(nmzp_get_str(head, "kind"), "text"), "its head says text");
+    nmzp_val_free(head);
+    {
+        size_t q;
+        int found = 0;
+        for (q = 0; q + 3 <= got.len; q++) found |= !memcmp(got.data + q, "dog", 3);
+        CHECK(got.len > 0 && !found, "a streamed text without its stop text (%lu bytes)", (unsigned long)got.len);
+    }
+    /* the same request whole: the same text after the prime */
+    begin(&r, "models.generate");
+    nmzp_mw_kstr(&r.w, "name", "it-prose");
+    nmzp_mw_kstr(&r.w, "prime", "the ");
+    nmzp_mw_kint(&r.w, "length", 60);
+    nmzp_mw_kint(&r.w, "seed", 7);
+    nmzp_mw_kfloat(&r.w, "top_p", 0.9);
+    nmzp_mw_kfloat(&r.w, "repetition_penalty", 1.2);
+    nmzp_mw_key(&r.w, "stop");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "zz");
+    nmzp_mw_str(&r.w, "dog");
+    nmzp_mw_end_arr(&r.w);
+    CHECK(call(g_admin, &r, &v, NULL) == 0, "models.generate");
+    {
+        const nmzp_val *tx = nmzp_get(v, "texts");
+        const char *t = tx && tx->n == 1 ? nmzp_str(tx->items[0]) : NULL;
+        CHECK(t && strlen(t) == 4 + got.len && !memcmp(t + 4, got.data, got.len), "the streamed text is the whole one's");
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_buf_free(&got);
+    /* refused: several texts; a model of items */
+    {
+        static const char *const names[] = {"Anna", "Ben", "Clara", "David", "Emma", "Felix", "Greta", "Hugo", NULL};
+        const char *errs[2];
+        size_t wn = 0;
+        int q, rep;
+        for (rep = 0; rep < 10; rep++)
+            for (q = 0; names[q]; q++) wn += (size_t)snprintf(nm + wn, 4000 - wn, "%s\n", names[q]);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-nm", "text", nm, wn, NULL), "ok"), "upload names");
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-names-gpt");
+        nmzp_mw_kstr(&r.w, "preset", "names-gpt");
+        nmzp_mw_kstr(&r.w, "dataset", "it-nm");
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "a model of names");
+        int k;
+        for (k = 0; k < 2; k++) {
+            nmzp_buf_init(&got);
+            begin(&r, "models.generate_stream");
+            nmzp_mw_kstr(&r.w, "name", k ? "it-names-gpt" : "it-prose");
+            if (!k) nmzp_mw_kint(&r.w, "count", 2);
+            nmzp_mw_end_map(&r.w);
+            nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+            CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 1, "refused (%d)", k);
+            errs[k] = e.name;
+            CHECK(!strcmp(errs[k], k ? "invalid_argument" : "bad_request"), "%s: %s", errs[k], e.message);
+            nmzp_client_close(&c);
+            nmzp_buf_free(&r.b);
+            nmzp_val_free(head);
+            head = NULL;
+            nmzp_buf_free(&got);
+        }
+    }
+    free(text);
+    free(nm);
+}
+
 static void t_held(void) {
     char id[6][24], bid[24], st[24], name[32];
     nmzp_val *v;
@@ -2308,6 +2421,7 @@ int main(int argc, char **argv) {
     t_dataset_cache();
     t_nmzd_f64();
     t_zstd_upload();
+    t_generate_stream();
     t_cancel_queued();
     t_restart();
     t_held();

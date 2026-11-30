@@ -865,41 +865,106 @@ static int line_in_file(const char *path, const char *full) {
     return found;
 }
 
-int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
-    nmz_gen_opts g = nmz_gen_defaults();
-    const nmz_vocab *v = nmz_net_vocab(net);
-    const char *dataset = nmzp_get_str(req, "dataset");
-    char data_file[CFG_PATH] = "";
-    long count = 0, n;
+/* the options of models.generate and models.generate_stream (P78: top_p, stop as a str or a list,
+ * repetition_penalty, end); stops[] points into req */
+static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const char **stops, long *count,
+                       uint64_t *seed, int *length_set, api_error *e) {
+    long n;
     double d;
-    int bad = 0, length_set = 0, new_only = 0, b, i;
-    uint64_t seed = 1;
-    if (!v || !nmz_net_is_sequence(net)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "generate needs a text model");
-    if (nmzp_get_str(req, "prime")) g.prime = nmzp_get_str(req, "prime");
-    if (get_int(req, "length", 1, 1000000, &n, e, &bad)) g.length = (int)n, length_set = 1;
-    if (get_int(req, "top_k", 0, 1000000, &n, e, &bad)) g.top_k = (int)n;
-    if (get_int(req, "count", 1, 10000, &n, e, &bad)) count = n;
-    if (get_int(req, "context", 1, 100000, &n, e, &bad)) g.context = (int)n;
+    int bad = 0, b;
+    const nmzp_val *sv = nmzp_get(req, "stop");
+    *g = nmz_gen_defaults();
+    *count = 0;
+    *seed = 1;
+    *length_set = 0;
+    if ((!nmz_net_vocab(net) && !nmz_net_tokenizer(net)) || !nmz_net_is_sequence(net))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "generate needs a text model (a vocabulary or a BPE tokenizer)");
+    if (nmzp_get_str(req, "prime")) g->prime = nmzp_get_str(req, "prime");
+    if (get_int(req, "length", 1, 1000000, &n, e, &bad)) g->length = (int)n, *length_set = 1;
+    if (get_int(req, "top_k", 0, 1000000, &n, e, &bad)) g->top_k = (int)n;
+    if (get_int(req, "count", 1, 10000, &n, e, &bad)) *count = n;
+    if (get_int(req, "context", 1, 100000, &n, e, &bad)) g->context = (int)n;
     if (!nmzp_is_nil(nmzp_get(req, "seed"))) {
-        long long sv;
-        if (!nmzp_get_int(req, "seed", &sv) || sv < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "seed must be a non-negative integer");
-        seed = (uint64_t)sv;
+        long long s;
+        if (!nmzp_get_int(req, "seed", &s) || s < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "seed must be a non-negative integer");
+        *seed = (uint64_t)s;
     }
     if (bad) return -1;
     if (nmzp_get_num(req, "temperature", &d)) {
         if (!(d > 0)) return api_fail(e, NMZP_E_BAD_REQUEST, "temperature must be > 0");
-        g.temperature = (float)d;
+        g->temperature = (float)d;
     }
-    if (nmzp_get_bool(req, "no_cache", &b)) g.no_cache = b;
+    if (nmzp_get_num(req, "top_p", &d)) {
+        if (!(d >= 0 && d <= 1)) return api_fail(e, NMZP_E_BAD_REQUEST, "top_p must be in 0..1 (0 or 1: off)");
+        g->top_p = (float)d;
+    }
+    if (nmzp_get_num(req, "repetition_penalty", &d)) {
+        if (!(d >= 1 && d <= 100)) return api_fail(e, NMZP_E_BAD_REQUEST, "repetition_penalty must be in 1..100 (1: off)");
+        g->repetition_penalty = (float)d;
+    }
+    if (nmzp_get_str(req, "stop")) { /* one text, or a list of them */
+        stops[0] = nmzp_get_str(req, "stop");
+        g->stops = stops;
+        g->n_stops = 1;
+    } else if (sv && !nmzp_is_nil(sv)) {
+        size_t k;
+        if (sv->type != NMZP_ARRAY || sv->n > NMZ_GEN_MAX_STOPS)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "stop is a str or a list of at most %d str", NMZ_GEN_MAX_STOPS);
+        for (k = 0; k < sv->n; k++) {
+            if (!nmzp_str(sv->items[k])) return api_fail(e, NMZP_E_BAD_REQUEST, "stop is a str or a list of str");
+            stops[k] = nmzp_str(sv->items[k]);
+        }
+        g->stops = stops;
+        g->n_stops = (int)sv->n;
+    }
+    if (nmzp_get_bool(req, "end", &b)) g->stop_at_end = b;
+    if (nmzp_get_bool(req, "no_cache", &b)) g->no_cache = b;
+    return 0;
+}
+
+/* models.generate_stream (P78): one running text, each piece to on_text as it is produced */
+int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
+                         api_error *e) {
+    nmz_gen_opts g;
+    const char *stops[NMZ_GEN_MAX_STOPS];
+    const nmz_vocab *v = nmz_net_vocab(net);
+    long count;
+    uint64_t seed;
+    int length_set;
+    char *out = NULL;
+    nmz_status s;
+    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
+    if (v && v->items) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "streaming is for running text, not a model of items");
+    if (count > 1) return api_fail(e, NMZP_E_BAD_REQUEST, "streaming is for one text (count 1)");
+    if (!length_set) g.length = 300;
+    g.seed = seed;
+    g.on_text = on_text;
+    g.user = arg;
+    if ((s = nmz_net_generate(net, &g, &out, NULL)) != NMZ_OK) return api_lib_fail(e, s, "generate");
+    free(out);
+    return 0;
+}
+
+int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
+    nmz_gen_opts g;
+    const char *stops[NMZ_GEN_MAX_STOPS];
+    const nmz_vocab *v = nmz_net_vocab(net);
+    const char *dataset = nmzp_get_str(req, "dataset");
+    char data_file[CFG_PATH] = "";
+    long count = 0;
+    int length_set = 0, new_only = 0, b, i;
+    uint64_t seed = 1;
+    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
     if (nmzp_get_bool(req, "new_only", &b)) new_only = b;
     if (dataset) {
         char format[16];
         if (store_dataset_files(t_project, dataset, data_file, sizeof data_file, format, sizeof format, NULL, 0, e)) return -1;
     }
+    if (new_only && (!v || !v->items)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "new_only is for models of items (names)");
     if (new_only && !data_file[0] && nmz_net_knows_item(net, "") < 0)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT,
                         "new_only: this model does not record its training items; give \"dataset\"");
-    if (!v->items) { /* running text: one passage per seed */
+    if (!v || !v->items) { /* running text (a BPE model too): one passage per seed */
         char **outs;
         if (!count) count = 1;
         if (!length_set) g.length = 300;
