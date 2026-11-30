@@ -949,8 +949,17 @@ static void t_jobs(void) {
         nmzp_mw_kstr(&r.w, "id", id);
         CHECK(!strcmp(call_as(&g_alice, &r, NULL), "ok"), "it is cancelled");
         CHECK(wait_state(&g_alice, id, "cancelled", 30), "and stops");
-        CHECK(wait_state(&g_alice, q1, "succeeded", 60) && wait_state(&g_alice, q2, "succeeded", 60),
-              "the jobs that waited run to the end");
+        /* the jobs behind it on the same model counted on it: they are cancelled, naming it (S44) */
+        CHECK(wait_state(&g_alice, q1, "cancelled", 30) && wait_state(&g_alice, q2, "cancelled", 30),
+              "the jobs that waited on the model are cancelled with it");
+        v = job_status(&g_alice, q1);
+        CHECK(v && strstr(nmzp_get_str(nmzp_get(v, "error"), "message") ? nmzp_get_str(nmzp_get(v, "error"), "message") : "", id),
+              "their error names the job ahead of them");
+        nmzp_val_free(v);
+        begin(&r, "jobs.retry"); /* retried, one runs to the end */
+        nmzp_mw_kstr(&r.w, "id", q1);
+        CHECK(!strcmp(call_as(&g_alice, &r, NULL), "ok"), "a job cancelled that way is retried");
+        CHECK(wait_state(&g_alice, q1, "succeeded", 60), "and runs to the end");
         begin(&r, "jobs.retry");
         nmzp_mw_kstr(&r.w, "id", q1);
         CHECK(!strcmp(call_as(&g_alice, &r, NULL), "conflict"), "a job that succeeded is not retried");
