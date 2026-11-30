@@ -1703,11 +1703,12 @@ int main(int argc, char **argv) {
         path_in(models, sizeof models, "models");
         path_in(sets, sizeof sets, "datasets");
         {
-            static char dirs[2][1100];
+            static char dirs[3][1100];
             int d;
             snprintf(dirs[0], sizeof dirs[0], "%s", models);
             snprintf(dirs[1], sizeof dirs[1], "%s", sets);
-            for (d = 0; d < 2; d++) {
+            plat_join(dirs[2], sizeof dirs[2], sets, ".partial"); /* and no interrupted upload's bytes (S43) */
+            for (d = 0; d < 3; d++) {
                 plat_mkdirs(dirs[d]);
                 plat_list_dir(dirs[d], "", remove_in, dirs[d]); /* a failed run must not leave models behind */
             }
