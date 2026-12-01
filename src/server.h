@@ -7,7 +7,9 @@
  *   api.c      the operations of PROTOCOL.md §12: check, run, answer
  *   auth.c     the tokens file, the HMAC proofs, permissions
  *   store.c    models and datasets on disk, names, quotas, client models
- *   jobs.c     the queue, the workers, progress events, subscriptions
+ *   jobs.c     the queue, the workers, progress events (with jobs_files.c
+ *              on disk, jobs_run.c one run, jobs_batches.c batches and
+ *              subscriptions; jobs_internal.h)
  *   work.c     everything that calls the library: build, load, train,
  *              predict, test, generate, trace, describe
  *   config.c   the configuration;  log.c  the log;  plat.c  the system */

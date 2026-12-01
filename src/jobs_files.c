@@ -1,0 +1,229 @@
+/* jobs_files.c — the queue on disk (jobs.c): a job's ID.json and ID.events,
+ * a batch's ID.batch.json, and reading a job's request back. */
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nmzp_json.h"
+#include "server.h"
+#include "jobs_internal.h"
+
+/* --------------------------------------------------------------- files */
+
+int job_file(const char *id, const char *ext, char *out, size_t n) {
+    char f[48];
+    snprintf(f, sizeof f, "%s%s", id, ext);
+    return plat_join(out, n, g_srv.cfg.jobs_dir, f);
+}
+
+static void hexs(nmzp_jw *w, const char *k, const unsigned char *p, size_t n) {
+    char *h = malloc(n * 2 + 1);
+    if (!h) return;
+    nmzp_hex(p, n, h);
+    nmzp_jw_kstr(w, k, h);
+    free(h);
+}
+
+unsigned char *unhex(const char *h, size_t *n) {
+    size_t len = h ? strlen(h) : 0, i;
+    unsigned char *out;
+    *n = 0;
+    if (!len || len % 2 || !(out = malloc(len / 2))) return NULL;
+    for (i = 0; i < len / 2; i++) {
+        int k, v = 0;
+        for (k = 0; k < 2; k++) {
+            char c = h[2 * i + k];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= c - '0';
+            else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+            else {
+                free(out);
+                return NULL;
+            }
+        }
+        out[i] = (unsigned char)v;
+    }
+    *n = len / 2;
+    return out;
+}
+
+/* the datasets a request names: "datasets" (an array of names) or "dataset"; 0 = ok */
+int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
+    const nmzp_val *a = nmzp_get(req, "datasets");
+    const char *one = nmzp_get_str(req, "dataset");
+    size_t k;
+    *out = NULL;
+    *n = 0;
+    if (!nmzp_is_nil(a)) {
+        if (one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" or \"datasets\", not both");
+        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > 10000)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"datasets\" is an array of 1 to 10000 dataset names");
+        if (!(*out = calloc(a->n, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        for (k = 0; k < a->n; k++) {
+            const char *nm = nmzp_str(nmzp_at(a, k));
+            if (!nm || !nmzp_name_valid(nm)) {
+                free(*out);
+                *out = NULL;
+                return api_fail(e, NMZP_E_INVALID_NAME, "datasets[%lu] is not a valid dataset name", (unsigned long)k);
+            }
+            snprintf((*out)[k], sizeof (*out)[k], "%s", nm);
+        }
+        *n = (int)a->n;
+        return 0;
+    }
+    if (!one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" (or \"datasets\") is required");
+    if (!nmzp_name_valid(one)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", one);
+    if (!(*out = calloc(1, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    snprintf((*out)[0], sizeof (*out)[0], "%s", one);
+    *n = 1;
+    return 0;
+}
+
+/* the content of the training datasets in order: one dataset's SHA-256, or a
+ * SHA-256 of theirs; 0 = every one exists */
+int sets_sha(const char *project, char (*sets)[65], int n, char out[65]) {
+    char *buf;
+    int k;
+    out[0] = '\0';
+    if (n == 1) return store_dataset_sha(project, sets[0], out);
+    if (!(buf = malloc((size_t)n * 64 + 1))) return -1;
+    for (k = 0; k < n; k++) {
+        char one[65];
+        if (store_dataset_sha(project, sets[k], one)) {
+            free(buf);
+            return -1;
+        }
+        memcpy(buf + (size_t)k * 64, one, 64);
+    }
+    nmzp_sha256_hex(buf, (size_t)n * 64, out);
+    free(buf);
+    return 0;
+}
+
+/* the datasets and normalize_from of a job from its request (submit, load) */
+void fill_from_body(job *j) {
+    nmzp_val *req = nmzp_decode(j->body, j->body_n, NULL, 0);
+    api_error e;
+    const char *nf;
+    free(j->sets);
+    j->sets = NULL;
+    j->n_sets = 0;
+    if (req && request_sets(req, &j->sets, &j->n_sets, &e) != 0) j->n_sets = 0;
+    nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
+    snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && nmzp_name_valid(nf) ? nf : "");
+    nmzp_val_free(req);
+}
+
+static void num_j(nmzp_jw *w, const char *k, double v) {
+    if (isfinite(v)) nmzp_jw_knum(w, k, v);
+}
+
+void write_job(const job *j) { /* lock held */
+    nmzp_buf b;
+    nmzp_jw w;
+    char path[CFG_PATH];
+    if (job_file(j->id, ".json", path, sizeof path)) return;
+    nmzp_buf_init(&b);
+    nmzp_jw_init(&w, &b);
+    nmzp_jw_obj(&w);
+    nmzp_jw_kstr(&w, "id", j->id);
+    nmzp_jw_kstr(&w, "type", j->type);
+    nmzp_jw_kint(&w, "seq", j->seq);
+    nmzp_jw_kstr(&w, "project", j->project);
+    nmzp_jw_kstr(&w, "batch", j->batch_id);
+    nmzp_jw_kstr(&w, "owner", j->owner);
+    nmzp_jw_kint(&w, "owner_perms", j->owner_perms);
+    nmzp_jw_kbool(&w, "owner_legacy", j->owner_legacy);
+    nmzp_jw_kstr(&w, "state", k_state[j->state]);
+    nmzp_jw_kstr(&w, "model", j->model);
+    nmzp_jw_kstr(&w, "dataset", j->dataset);
+    nmzp_jw_kstr(&w, "validation", j->validation);
+    nmzp_jw_kstr(&w, "dataset_sha", j->dataset_sha);
+    nmzp_jw_kstr(&w, "validation_sha", j->validation_sha);
+    nmzp_jw_kint(&w, "model_version", j->model_version);
+    nmzp_jw_kint(&w, "attempt", j->attempt);
+    nmzp_jw_kbool(&w, "pending_resume", j->pending_resume);
+    nmzp_jw_kstr(&w, "device_requested", j->device_req);
+    nmzp_jw_kstr(&w, "device", j->device);
+    nmzp_jw_kstr(&w, "save", j->save);
+    nmzp_jw_kstr(&w, "output_model", j->output_model);
+    nmzp_jw_kint(&w, "created", j->created);
+    nmzp_jw_kint(&w, "started", j->started);
+    nmzp_jw_kint(&w, "finished", j->finished);
+    nmzp_jw_kstr(&w, "config", j->config);
+    nmzp_jw_kint(&w, "epoch", j->epoch);
+    nmzp_jw_kint(&w, "epochs", j->epochs);
+    nmzp_jw_kint(&w, "batches", j->batches);
+    nmzp_jw_kint(&w, "batches_done", j->batches_done);
+    nmzp_jw_kint(&w, "progress_done", j->prog_done);
+    nmzp_jw_kint(&w, "progress_total", j->prog_total);
+    nmzp_jw_knum(&w, "setup_s", j->setup_s);
+    num_j(&w, "loss", j->loss);
+    num_j(&w, "accuracy", j->acc);
+    num_j(&w, "val_loss", j->vloss);
+    num_j(&w, "val_accuracy", j->vacc);
+    num_j(&w, "learning_rate", j->lr);
+    nmzp_jw_knum(&w, "elapsed_s", j->elapsed);
+    if (j->has_result) {
+        nmzp_jw_key(&w, "result");
+        nmzp_jw_obj(&w);
+        nmzp_jw_kint(&w, "epochs", j->res.epochs);
+        num_j(&w, "loss", j->res.loss);
+        num_j(&w, "accuracy", j->res.accuracy);
+        num_j(&w, "val_loss", j->res.val_loss);
+        num_j(&w, "val_accuracy", j->res.val_accuracy);
+        nmzp_jw_kbool(&w, "converged", j->res.converged);
+        nmzp_jw_kbool(&w, "stopped", j->res.stopped);
+        nmzp_jw_kint(&w, "best_epoch", j->res.best_epoch);
+        nmzp_jw_kbool(&w, "early_stopped", j->res.early_stopped);
+        nmzp_jw_knum(&w, "target_loss", j->target_loss);
+        nmzp_jw_end_obj(&w);
+    }
+    nmzp_jw_kstr(&w, "error", j->err_code);
+    nmzp_jw_kstr(&w, "message", j->err_msg);
+    nmzp_jw_knum(&w, "gpu_memory_peak_mb", j->gpu_peak_mb);
+    if (j->body) hexs(&w, "request_mp", j->body, j->body_n);
+    if (j->result_mp) hexs(&w, "result_mp", j->result_mp, j->result_n);
+    nmzp_jw_end_obj(&w);
+    if (!b.oom && plat_write_file(path, b.data, b.len))
+        log_line(LOG_ERROR, "job", "id=%s message=%s", j->id, log_quote("cannot write the job's file"));
+    nmzp_buf_free(&b);
+}
+
+void append_event(const job *j, const jevent *ev) { /* lock held */
+    char path[CFG_PATH], *h;
+    FILE *f;
+    if (job_file(j->id, ".events", path, sizeof path) || !(h = malloc(ev->n * 2 + 1))) return;
+    nmzp_hex(ev->data, ev->n, h);
+    if ((f = plat_fopen(path, "ab")) != NULL) {
+        fprintf(f, "%ld %s %s\n", ev->id, ev->type, h);
+        fclose(f);
+    }
+    free(h);
+}
+
+void remove_job_files(const char *id) {
+    char p[CFG_PATH];
+    if (!job_file(id, ".json", p, sizeof p)) plat_remove(p);
+    if (!job_file(id, ".events", p, sizeof p)) plat_remove(p);
+    if (!job_file(id, ".out.csv", p, sizeof p)) plat_remove(p); /* a predict job's rows */
+}
+
+void write_batch(const batch *b) { /* lock held */
+    nmzp_buf buf;
+    nmzp_jw w;
+    char path[CFG_PATH];
+    if (job_file(b->id, ".batch.json", path, sizeof path)) return;
+    nmzp_buf_init(&buf);
+    nmzp_jw_init(&w, &buf);
+    nmzp_jw_obj(&w);
+    nmzp_jw_kstr(&w, "id", b->id);
+    nmzp_jw_kint(&w, "seq", b->seq);
+    nmzp_jw_kstr(&w, "project", b->project);
+    nmzp_jw_kstr(&w, "owner", b->owner);
+    nmzp_jw_kstr(&w, "label", b->label);
+    nmzp_jw_kint(&w, "created", b->created);
+    nmzp_jw_end_obj(&w);
+    if (!buf.oom) plat_write_file(path, buf.data, buf.len);
+    nmzp_buf_free(&buf);
+}

@@ -878,6 +878,21 @@ with `FILE_SHARE_DELETE` (`plat_fopen_shared`): a taken-over upload could
 not remove its file while the old connection held it open, so the file
 stayed (and `datasets.upload_offset` still counted it) until the sweep.
 
+### The source layout (2026-12-01)
+
+S56. **The queue in four files.** `jobs.c` had grown to 2,525 lines. It
+    keeps the queue's state, the job objects, scheduling, start-up and the
+    API (1,367 lines); its sections moved unchanged into `jobs_files.c`
+    (the job and batch files on disk), `jobs_run.c` (one job run by a
+    worker: training, predict, importance, the progress callbacks) and
+    `jobs_batches.c` (batches and the subscriptions to a job's events).
+    `jobs_internal.h` holds what they share: the job and batch records,
+    the state names, the queue's globals (declared `extern` there, defined
+    in `jobs.c`) and the 27 functions another of the four files calls,
+    which lost their `static` and nothing else. No logic changed; the
+    other files keep the flat `src/` (the library's layout is its
+    decision 219). Tested: GCC and Clang, every server suite.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered
