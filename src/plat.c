@@ -374,7 +374,11 @@ int plat_private_tree(const char *dir, int *opened) {
 FILE *plat_fopen(const char *path, const char *mode) {
 #if defined(_WIN32)
     wchar_t *wp = wpath(path), *wm = wide(mode);
+    int made = (mode[0] == 'w' || mode[0] == 'a') && wp && GetFileAttributesW(wp) == INVALID_FILE_ATTRIBUTES;
     FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
+    /* a file this open creates is the server's own (S60), as 0600 is on POSIX; one that existed keeps what it
+     * has (the start-up's fix made it private) */
+    if (f && made) (void)win_private(wp, 0, NULL);
     free(wp);
     free(wm);
     return f;
@@ -401,6 +405,9 @@ FILE *plat_fopen_shared(const char *path, const char *mode) {
     h = CreateFileW(wp, wr ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                     mode[0] == 'w' ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    /* created now (not an existing file overwritten): the server's own (S60) */
+    if (h != INVALID_HANDLE_VALUE && mode[0] == 'w' && GetLastError() != ERROR_ALREADY_EXISTS)
+        (void)win_private(wp, 0, NULL);
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     fd = _open_osfhandle((intptr_t)h, wr ? _O_BINARY : _O_BINARY | _O_RDONLY);
@@ -476,6 +483,8 @@ static int mkdir1(const char *path) {
     wchar_t *wp = wpath(path);
     BOOL ok = wp ? CreateDirectoryW(wp, NULL) : FALSE;
     DWORD e = GetLastError();
+    /* the server's own (S60), as 0700 is on POSIX: what is made in it inherits the three entries */
+    if (ok) (void)win_private(wp, 1, NULL);
     free(wp);
     return ok || e == ERROR_ALREADY_EXISTS ? 0 : -1;
 #else

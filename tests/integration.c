@@ -30,6 +30,10 @@
 #if !defined(_WIN32)
 #include <dirent.h>
 #include <sys/stat.h>
+#else
+#include <windows.h>
+#include <aclapi.h>
+#undef small /* rpcndr.h's macro (char): a name the tests use */
 #endif
 
 static int g_fails, g_checks;
@@ -2515,8 +2519,108 @@ static void walk_private(const char *dir) {
 }
 #endif
 
+#if defined(_WIN32)
+/* Windows (S60): who the DACL lets in, read here independently of the server's win_private. 0 = only this
+ * process's user, SYSTEM and the Administrators (and *protected = no entries inherited from above), 1 = someone
+ * else too (or no DACL: everyone), -1 = not readable */
+static int g_open_files, g_dacls;
+static int dacl_open(const wchar_t *wp, int *protected_dacl) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+    DWORD rev = 0, i, len = 0;
+    ACL_SIZE_INFORMATION info;
+    SID_IDENTIFIER_AUTHORITY nt = {SECURITY_NT_AUTHORITY};
+    BYTE tokbuf[256];
+    PSID user, sys = NULL, adm = NULL;
+    HANDLE tok;
+    int open = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return -1;
+    if (!GetTokenInformation(tok, TokenUser, tokbuf, sizeof tokbuf, &len)) {
+        CloseHandle(tok);
+        return -1;
+    }
+    CloseHandle(tok);
+    user = ((TOKEN_USER *)tokbuf)->User.Sid;
+    AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sys);
+    AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adm);
+    memset(&info, 0, sizeof info);
+    if (!sys || !adm || GetNamedSecurityInfoW(wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL,
+                                              &sd) != ERROR_SUCCESS) {
+        open = -1;
+    } else if (!dacl || !GetAclInformation(dacl, &info, sizeof info, AclSizeInformation)) {
+        open = 1;
+    } else {
+        GetSecurityDescriptorControl(sd, &ctl, &rev);
+        *protected_dacl = (ctl & SE_DACL_PROTECTED) != 0;
+        for (i = 0; i < info.AceCount; i++) {
+            ACE_HEADER *h;
+            if (!GetAce(dacl, i, (LPVOID *)&h)) open = 1;
+            else if (h->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                PSID sid = (PSID)&((ACCESS_ALLOWED_ACE *)h)->SidStart;
+                if (!EqualSid(sid, user) && !EqualSid(sid, sys) && !EqualSid(sid, adm)) open = 1;
+            }
+        }
+    }
+    if (sd) LocalFree(sd);
+    if (sys) FreeSid(sys);
+    if (adm) FreeSid(adm);
+    return open;
+}
+
+static void check_private(const wchar_t *wp, int want_protected) {
+    int prot = 0, o = dacl_open(wp, &prot);
+    g_dacls++;
+    if (o != 0 || (want_protected && !prot)) {
+        g_open_files++;
+        printf("  open: %ls (%s)\n", wp, o < 0 ? "DACL not readable" : o ? "someone else may read it" : "not protected");
+    }
+}
+
+static void walk_private(const wchar_t *dir) {
+    wchar_t pattern[1200];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    check_private(dir, 0);
+    _snwprintf(pattern, 1200, L"%ls\\*", dir);
+    if ((h = FindFirstFileW(pattern, &fd)) == INVALID_HANDLE_VALUE) return;
+    do {
+        wchar_t full[1200];
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        _snwprintf(full, 1200, L"%ls\\%ls", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) walk_private(full);
+        else check_private(full, 0);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+#endif
+
 static void t_private_files(void) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    /* the same on Windows: the loose tokens file and audit log were fixed with a warning; everything the server
+     * wrote since lets in only the server's account, SYSTEM and the Administrators; the fixed files and the
+     * directories the server made private have protected DACLs (nothing inherited from the test's directory) */
+    const char *names[] = {"models", "datasets", "jobs", "accounts.json", "audit.log", "server.log", "tokens.conf"};
+    char p[1100];
+    size_t k;
+    CHECK(log_has("readable by others", "file=tokens") && log_has("readable by others", "file=audit"),
+          "the tokens file and the audit log left open were made private, with a warning");
+    g_open_files = g_dacls = 0;
+    for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        wchar_t wp[1100];
+        path_in(p, sizeof p, names[k]);
+        if (!plat_is_dir(p) && !plat_exists(p)) continue;
+        MultiByteToWideChar(CP_UTF8, 0, p, -1, wp, 1100);
+        if (plat_is_dir(p)) {
+            check_private(wp, 1);
+            walk_private(wp);
+        } else {
+            check_private(wp, 1);
+        }
+    }
+    CHECK(g_dacls > 7 && g_open_files == 0, "every file and directory the server wrote is its own: %d DACLs read, %d open",
+          g_dacls, g_open_files);
+#else
     const char *names[] = {"models", "datasets", "jobs", "accounts.json", "audit.log", "server.log", "tokens.conf"};
     char p[1100];
     size_t k;
@@ -2982,6 +3086,23 @@ int main(int argc, char **argv) {
         if ((af = fopen(audit, "ab")) != NULL) fclose(af);
         chmod(audit, 0644);
         chmod(tokens, 0644);
+    }
+#else
+    { /* Windows: the same two files as a copy leaves them, with the test directory's inherited entries (the
+       * build tree's: Users and Authenticated Users), not the DACL plat_write_file gave the tokens file */
+        char audit[1100];
+        size_t tn = 0;
+        char *tt = plat_read_file(tokens, 1 << 20, &tn);
+        FILE *af;
+        path_in(audit, sizeof audit, "audit.log");
+        plat_remove(audit);
+        if ((af = fopen(audit, "ab")) != NULL) fclose(af);
+        plat_remove(tokens);
+        if (tt && (af = fopen(tokens, "wb")) != NULL) {
+            fwrite(tt, 1, tn, af);
+            fclose(af);
+        }
+        free(tt);
     }
 #endif
     if (start_server(NULL, NULL)) {
