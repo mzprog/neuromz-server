@@ -643,7 +643,7 @@ specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then
 requests — `health`, `server.info`, `server.capabilities`, `server.release`;
-`models.create`, `list`, `describe`, `delete`, `upload`, `download`,
+`models.create`, `list`, `describe`, `delete`, `upload`, `download` (whole, or the structure: P80), `parameters`,
 `predict`, `test`, `generate`, `generate_stream`, `trace`;
 `datasets.upload`, `upload_offset`, `register`, `list`, `describe`,
 `delete`; `jobs.train`, `predict`, `importance`, `list`, `status`,
