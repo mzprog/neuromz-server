@@ -1,5 +1,7 @@
 # neuromz-server
 
+[![CI](https://github.com/mzprog/neuromz-server/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mzprog/neuromz-server/actions/workflows/ci.yml?query=branch%3Amain)
+
 A daemon that hosts [NeuroMZ](https://github.com/mzprog/neuromz) models
 and runs training and inference jobs for clients over the network — in the
 spirit of a database server: start it once, on a machine with a GPU or
