@@ -44,6 +44,11 @@ library, through which a web application will use this server).
   one log line per connection, request and job event; a systemd unit on
   Linux and a native service on Windows.
 
+A longer guide with real commands and outputs — configuration, accounts
+and tokens, the queue and batches, remote training, the caches, GPU
+settings, services and troubleshooting — is
+[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/SERVER.md) in neuromz-cli.
+
 ## Quick start
 
 Requirements: CMake ≥ 3.21, a C11 compiler (GCC, Clang, or MSVC — Windows
