@@ -1049,6 +1049,34 @@ S64. **A released GPU says why.** After an explicit `release`, the
     each case; an older server's is just "released". Tested in
     `t_gpu_released` (GPU test).
 
+S65. **Windows are cut per batch, not kept** (the library's decision 223;
+    PROTOCOL P82). Every window of a run was built in memory, so
+    `max_dataset_memory_mb` (4096 MiB) allowed about 74,000 windows of
+    200 bars × 72 features, and a real series (an M5 series has millions
+    of bars) failed. `work_data_ex` now asks the library for lazy windows:
+    one copy of the series' columns, the window starts, the targets; each
+    mini-batch's windows are cut when the batch is needed. Everything that
+    reads windows goes through it: training (one file or several),
+    validation, test, `test --out` and `predict --data` (predict jobs, in
+    chunks of whole library chunks), `show importance` (the permutation is
+    applied while cutting) and the single samples of `predict --sample` and
+    `trace`. The numbers are those of windows made at once, bit for bit
+    (the library's tests; the program's smoke test compares a run here and
+    on the server). `max_dataset_memory_mb` now bounds what a job holds:
+    for windows, the series and the targets. `server.capabilities` has
+    `limits.max_dataset_memory_mb` and `datasets` (`held`, `mb`,
+    `peak_mb`, `limit_mb`, `windows: "lazy"`): the datasets jobs and
+    requests hold now, which `show server` prints. On a GPU the windows are
+    cut on the host and uploaded per batch through the existing path (a
+    lazy dataset is never resident on the device): checked on the Windows
+    machine, with any faster gather on the device as later work.
+
+S66. **A validation file's own window ends** (PROTOCOL P82, the
+    program's C43). `window.val_rows` names the validation dataset's
+    column of window ends (default: `window.rows`), so one bar file with a
+    training mask and a validation mask is both the data and the
+    `--val-file`. Capability `val-window-rows`.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered

@@ -265,6 +265,11 @@ size_t mcache_release_device_begin(void);
 void mcache_release_device_end(void);
 /* private.c: the private files made private again at start-up (S60); returns how many were open */
 int private_files_fix(void);
+/* work.c: the datasets jobs and requests hold (S65): held from work_data_ex, freed with work_dataset_free */
+#define WORK_DATA_VALIDATION 2 /* work_data_ex's inputs_only: this is the validation dataset (val_rows, S66) */
+void work_dataset_hold(const nmz_dataset *ds);
+void work_dataset_free(nmz_dataset *ds);
+void work_datasets_json(nmzp_mw *w);
 size_t mcache_gpu_job_begin(double *freed_mb); /* a job starts on the GPU: the cached nets' device copies go (S57) */
 void mcache_gpu_job_end(void);
 void mcache_stats(nmzp_mw *w);

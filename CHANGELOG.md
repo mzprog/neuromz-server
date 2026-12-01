@@ -45,6 +45,18 @@ server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
   (the server does not change permissions, and `%ProgramData%` is
   readable by every local user).
 
+### Lazy windows, a validation mask — 2026-12-01
+
+- **Windows are cut per batch** (S65, library 223, PROTOCOL P82): one copy
+  of the series in memory, each mini-batch's windows cut when needed,
+  everywhere windows are used (training on one file or several,
+  validation, test, `test --out`, predict jobs, importance, samples), with
+  the numbers of windows made at once. `max_dataset_memory_mb` bounds the
+  series and targets; `server.capabilities` reports `datasets` (held now)
+  and the limit.
+- **`window.val_rows`** (S66): the validation dataset's own column of
+  window ends, so one bar file holds both splits.
+
 ### Private files and the last 2.0.0 fixes — 2026-12-01
 
 - **The server's files are its own** (S60): tokens, accounts, the audit log

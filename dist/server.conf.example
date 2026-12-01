@@ -261,8 +261,9 @@ max_upload_mb = 64
 # 0..2048
 upload_zstd_window_mb = 128
 
-# The largest dataset one job may build in memory (windows cut from a series, every file
-# of a multi-file run), in MiB.
+# The largest dataset one job may hold in memory, in MiB: every file of a multi-file run
+# together; for windows cut from a series, the series and the targets (each batch's windows
+# are cut when needed, not kept).
 # 1..10000000
 max_dataset_memory_mb = 4096
 

@@ -410,9 +410,12 @@ values, so a CSV and its float64 `.nmzd` give the same windows (S51). Jobs and `
 **columns** by name, index or range (`inputs`, `targets`) and cut
 **windows** from a series on the server (`window`: size, stride, horizon,
 a series column, per-window `minmax`, `zscore` or `last` scaling), so one
-uploaded series serves every experiment. `[limits]
-max_dataset_memory_mb` (default 4096) bounds what one job builds in
-memory (windows, every file of a run).
+uploaded series serves every experiment. Windows are cut from one copy of
+the series when each batch needs them (S65): memory is the series and one
+batch, not the windows. `[limits] max_dataset_memory_mb` (default 4096)
+bounds what one job holds (for windows: the series and their targets;
+every file of a run together), and `show server` reports it with the
+datasets the jobs hold now.
 
 ## Jobs, storage and the save policy
 

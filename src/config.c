@@ -166,8 +166,9 @@ static const key k_keys[] = {
      "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
      "uncompressed uploads only (the capability upload-zstd is not announced)."},
     {"limits", "max_dataset_memory_mb", T_INT, "4096", 1, 10000000, NULL, F(max_dataset_memory_mb),
-     "The largest dataset one job may build in memory (windows cut from a series, every file\n"
-     "of a multi-file run), in MiB."},
+     "The largest dataset one job may hold in memory, in MiB: every file of a multi-file run\n"
+     "together; for windows cut from a series, the series and the targets (each batch's windows\n"
+     "are cut when needed, not kept)."},
     {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
      "The largest number in a model description (units, filters, kernel, embedding and input\n"
      "sizes), checked before the model is built; a built model above max_model_mb is refused too."},

@@ -197,15 +197,75 @@ static int selection(const nmzp_val *req, nmz_select *sel, nmz_window_opts *w, i
     return any;
 }
 
+/* the datasets the server's jobs and requests hold now (S65): server.capabilities "datasets" */
+typedef struct held_ds {
+    const nmz_dataset *ds;
+    size_t bytes;
+    struct held_ds *next;
+} held_ds;
+static plat_mutex g_dsmu = PLAT_MUTEX_INIT;
+static held_ds *g_held;
+static size_t g_held_bytes, g_held_peak;
+static int g_held_n;
+
+void work_dataset_hold(const nmz_dataset *ds) {
+    held_ds *h;
+    if (!ds || !(h = calloc(1, sizeof *h))) return;
+    h->ds = ds;
+    h->bytes = nmz_dataset_bytes(ds);
+    plat_lock(&g_dsmu);
+    h->next = g_held;
+    g_held = h;
+    g_held_bytes += h->bytes;
+    g_held_n++;
+    if (g_held_bytes > g_held_peak) g_held_peak = g_held_bytes;
+    plat_unlock(&g_dsmu);
+}
+
+void work_dataset_free(nmz_dataset *ds) {
+    held_ds **pp, *h = NULL;
+    if (!ds) return;
+    plat_lock(&g_dsmu);
+    for (pp = &g_held; *pp; pp = &(*pp)->next)
+        if ((*pp)->ds == ds) {
+            h = *pp;
+            *pp = h->next;
+            g_held_bytes -= h->bytes;
+            g_held_n--;
+            break;
+        }
+    plat_unlock(&g_dsmu);
+    free(h);
+    nmz_dataset_free(ds);
+}
+
+void work_datasets_json(nmzp_mw *w) {
+    plat_lock(&g_dsmu);
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "held", g_held_n);
+    nmzp_mw_kfloat(w, "mb", (double)g_held_bytes / 1048576.0);
+    nmzp_mw_kfloat(w, "peak_mb", (double)g_held_peak / 1048576.0);
+    nmzp_mw_kint(w, "limit_mb", g_srv.cfg.max_dataset_memory_mb);
+    nmzp_mw_kstr(w, "windows", "lazy"); /* a windowed dataset is its series, cut per batch (S65) */
+    nmzp_mw_end_map(w);
+    plat_unlock(&g_dsmu);
+}
+
 int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *req,
                  int inputs_only, nmz_dataset **out, api_error *e) {
     char path[CFG_PATH], labels[CFG_PATH], format[16];
     nmz_status s;
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts win = nmz_window_defaults();
-    int windowed = 0, chosen;
+    int windowed = 0, chosen, validation = (inputs_only & WORK_DATA_VALIDATION) != 0;
     *out = NULL;
+    inputs_only &= 1;
     if ((chosen = selection(req, &sel, &win, &windowed, e)) < 0) return -1;
+    if (validation && windowed) { /* the validation file's own column of window ends (S66, P82) */
+        const nmzp_val *wv = nmzp_get(req, "window");
+        const char *vr = wv ? nmzp_get_str(wv, "val_rows") : NULL;
+        if (vr) win.rows = vr;
+    }
     if (!dataset || !*dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "a dataset is needed");
     if (store_dataset_files(t_project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
     if (nmz_net_is_sequence(net)) {
@@ -239,12 +299,14 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
         sel.name = dataset; /* messages name the dataset, not the server's file */
         sel.inputs_only = inputs_only;
         if (!chosen) sel.n_inputs = nmz_net_input_size(net);
-        win.max_bytes = (size_t)g_srv.cfg.max_dataset_memory_mb << 20;
+        win.max_bytes = (size_t)g_srv.cfg.max_dataset_memory_mb << 20; /* the series and the targets (S65) */
+        win.lazy = 1; /* one copy of the series; each batch's windows cut when needed (library 223, S65) */
         s = windowed ? nmz_table_windows(t, &sel, &win, out) : nmz_table_dataset(t, &sel, out);
         dcache_release(&ref);
         if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
         if (limit > 0 && limit < (*out)->n_samples) nmz_dataset_truncate(*out, limit);
     }
+    work_dataset_hold(*out);
     if ((*out)->n_inputs != nmz_net_input_size(net) ||
         (!(inputs_only && (*out)->n_outputs == 0) && (*out)->n_outputs != nmz_net_target_size(net))) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT,
@@ -252,7 +314,7 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
                  dataset, (*out)->n_inputs, (*out)->n_outputs, (*out)->n_classes ? " (one-hot classes)" : "",
                  nmz_net_input_size(net), nmz_net_output_size(net),
                  nmz_net_target_size(net) != nmz_net_output_size(net) ? " (its loss reads fewer targets: see the model)" : "");
-        nmz_dataset_free(*out);
+        work_dataset_free(*out);
         *out = NULL;
         return -1;
     }
@@ -750,24 +812,29 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         if (work_data(net, dataset, (int)sample + 1, -1, 0, &ds, e)) return -1;
         if (sample >= ds->n_samples) {
             int n = ds->n_samples;
-            nmz_dataset_free(ds);
+            work_dataset_free(ds);
             return api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %ld is out of range (0..%d)", sample, n - 1);
         }
         if (!(y = malloc((size_t)nout * sizeof *y))) {
-            nmz_dataset_free(ds);
+            work_dataset_free(ds);
             return api_fail(e, NMZP_E_INTERNAL, "out of memory");
         }
-        s = nmz_net_predict(net, ds->x + (size_t)sample * ds->n_inputs, y);
+        { /* the sample's inputs (cut now from a lazy series, S65) */
+            float *xs = malloc((size_t)ds->n_inputs * sizeof *xs + 1);
+            s = xs ? nmz_dataset_inputs(ds, NULL, (int)sample, 1, xs) : NMZ_ERR_NOMEM;
+            if (s == NMZ_OK) s = nmz_net_predict(net, xs, y);
+            free(xs);
+        }
         if (s != NMZ_OK) {
             free(y);
-            nmz_dataset_free(ds);
+            work_dataset_free(ds);
             return api_lib_fail(e, s, "predict");
         }
         outputs_mp(w, net, y, 1, nout);
         nmzp_mw_key(w, "targets");
         nmzp_mw_f32(w, ds->y + (size_t)sample * ds->n_outputs, (size_t)ds->n_outputs);
         free(y);
-        nmz_dataset_free(ds);
+        work_dataset_free(ds);
         return 0;
     }
     if (!in)
@@ -810,7 +877,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     if (!dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" is required");
     if (work_data_ex(net, dataset, (int)limit, header, 0, req, 0, &ds, e)) return -1; /* columns, windows */
     if ((s = nmz_net_evaluate(net, ds, &loss, &acc)) != NMZ_OK) {
-        nmz_dataset_free(ds);
+        work_dataset_free(ds);
         return api_lib_fail(e, s, "test");
     }
     nmzp_mw_kstr(w, "dataset", dataset);
@@ -831,8 +898,8 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
             shape[0] = rows;
             for (k = 0; k < l0->in_rank; k++) shape[rank++] = l0->in_shape[k];
             if (nmz_tensor_init(&x, rank, shape) != NMZ_OK) break;
-            memcpy(x.data, ds->x + (size_t)first * ds->n_inputs, (size_t)rows * ds->n_inputs * sizeof(float));
-            s = nmz_net_forward(net, &x, &y);
+            s = nmz_dataset_inputs(ds, NULL, first, rows, x.data); /* (cut now from a lazy series, S65) */
+            if (s == NMZ_OK) s = nmz_net_forward(net, &x, &y);
             if (s == NMZ_OK)
                 for (r = 0; r < rows; r++)
                     cm[argmax(ds->y + (size_t)(first + r) * nout, nout) * nout + argmax(y->data + (size_t)r * nout, nout)]++;
@@ -864,7 +931,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         nmzp_mw_knil(w, "classes");
         nmzp_mw_knil(w, "confusion");
     }
-    nmz_dataset_free(ds);
+    work_dataset_free(ds);
     return 0;
 }
 
@@ -1139,12 +1206,12 @@ int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, in
             if (bad || work_data(net, dataset, (int)sample + 1, -1, 0, &ds, e)) goto fail;
             if (sample >= ds->n_samples) {
                 api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %ld is out of range (0..%d)", sample, ds->n_samples - 1);
-                nmz_dataset_free(ds);
+                work_dataset_free(ds);
                 goto fail;
             }
-            memcpy(x.data, ds->x + (size_t)sample * nin, (size_t)nin * sizeof(float));
+            nmz_dataset_inputs(ds, NULL, (int)sample, 1, x.data); /* (cut now from a lazy series, S65) */
             memcpy(t.data, ds->y + (size_t)sample * nout, (size_t)nout * sizeof(float));
-            nmz_dataset_free(ds);
+            work_dataset_free(ds);
         } else {
             float *xv = NULL, *tv = NULL;
             int rx = 0, rt = 0;

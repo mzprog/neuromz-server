@@ -215,6 +215,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "generate-stream");    /* models.generate_stream: the text as it is produced (S53) */
     nmzp_mw_str(w, "model-cache"); /* models kept loaded for inference; server.capabilities "model_cache" (S55) */
     nmzp_mw_str(w, "model-structure"); /* models.download "parameters": false, models.parameters (S61, P80) */
+    nmzp_mw_str(w, "val-window-rows"); /* window.val_rows: the validation dataset's window ends (S66, P82) */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream (S52) */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
@@ -355,6 +356,7 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kint(w, "max_frame_mb", g_srv.cfg.max_frame_mb);
     nmzp_mw_kint(w, "max_upload_mb", g_srv.cfg.max_upload_mb);
     nmzp_mw_kint(w, "max_model_mb", g_srv.cfg.max_model_mb);
+    nmzp_mw_kint(w, "max_dataset_memory_mb", g_srv.cfg.max_dataset_memory_mb); /* a job's series and targets (S65) */
     nmzp_mw_kint(w, "max_layer_size", g_srv.cfg.max_layer_size);
     nmzp_mw_kint(w, "max_epochs", g_srv.cfg.max_epochs);
     nmzp_mw_kint(w, "max_concurrent_jobs", g_srv.cfg.max_concurrent);
@@ -384,6 +386,8 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kbool(w, "enabled", g_srv.cfg.trace_enabled);
     nmzp_mw_kint(w, "max_events", g_srv.cfg.trace_max_events);
     nmzp_mw_end_map(w);
+    nmzp_mw_key(w, "datasets"); /* in memory now, and the limit for one job's (S65, P82) */
+    work_datasets_json(w);
     nmzp_mw_key(w, "dataset_formats");
     nmzp_mw_arr(w);
     nmzp_mw_str(w, "csv");

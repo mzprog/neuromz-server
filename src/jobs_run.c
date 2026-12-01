@@ -100,7 +100,7 @@ static void set_progress(job *j, long long done, long long total) {
 static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, int on_gpu, double *gpu_t0,
                        nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
-    float *y = NULL;
+    float *y = NULL, *xb = NULL;
     int with_t = 0, n_out = nmz_net_output_size(net), r, k, rc = -1;
     char path[CFG_PATH], nm[96];
     FILE *f = NULL;
@@ -126,7 +126,13 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
                 api_fail(e, NMZP_E_CANCELLED, "cancelled after %d of %d row%s", at, ds->n_samples, ds->n_samples == 1 ? "" : "s");
                 goto out;
             }
-            if (nmz_net_predict_batch(net, ds->x + (size_t)at * ds->n_inputs, b, y + (size_t)at * n_out) != NMZ_OK) {
+            if (!xb && !(xb = malloc((size_t)chunk * (size_t)ds->n_inputs * sizeof *xb + 1))) {
+                api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for a chunk of %d rows", chunk);
+                goto out;
+            }
+            /* the chunk's inputs: copied, or cut now from a lazy series (S65) */
+            if (nmz_dataset_inputs(ds, NULL, at, b, xb) != NMZ_OK ||
+                nmz_net_predict_batch(net, xb, b, y + (size_t)at * n_out) != NMZ_OK) {
                 api_lib_fail(e, NMZ_ERR_ARG, "predicting");
                 goto out;
             }
@@ -174,7 +180,8 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
 out:
     if (f) fclose(f);
     free(y);
-    nmz_dataset_free(ds);
+    free(xb);
+    work_dataset_free(ds);
     return rc;
 }
 
@@ -256,7 +263,7 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit,
 out:
     nmz_importance_free(imp);
     nmz_importance_set_free(set);
-    nmz_dataset_free(ds);
+    work_dataset_free(ds);
     return rc;
 }
 
@@ -360,7 +367,7 @@ void run_job(job *j) {
         if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
     }
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
-    { /* every dataset of the run, from the parsed tables (S36), within max_dataset_memory_mb */
+    { /* every dataset of the run, from the parsed tables (S36), within max_dataset_memory_mb (series: S65) */
         double bytes = 0, max = (double)g_srv.cfg.max_dataset_memory_mb * 1048576.0;
         const char *groups = nmzp_get_str(req, "normalize_groups");
         n_parts = j->n_sets ? j->n_sets : 1;
@@ -372,15 +379,17 @@ void run_job(job *j) {
             if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, 0, &parts[k], &e))
                 goto failed;
             if (k == 0) snprintf(data_src, sizeof data_src, "%s", dcache_last_source());
-            bytes += (double)parts[k]->n_samples * (parts[k]->n_inputs + parts[k]->n_outputs) * 4.0;
+            bytes += (double)nmz_dataset_bytes(parts[k]); /* windows: their series and targets (S65) */
             if (bytes > max) {
                 api_fail(&e, NMZP_E_INVALID_ARGUMENT, "the run's datasets take more than max_dataset_memory_mb (%d MiB) in "
-                         "memory (at dataset %d of %d)", g_srv.cfg.max_dataset_memory_mb, k + 1, n_parts);
+                         "memory (at dataset %d of %d; for windows, their series)", g_srv.cfg.max_dataset_memory_mb, k + 1,
+                         n_parts);
                 goto failed;
             }
         }
         ds = parts[0];
-        if (j->validation[0] && work_data_ex(net, j->validation, 0, header, o.seq_len, req, 0, &vds, &e)) goto failed;
+        if (j->validation[0] && work_data_ex(net, j->validation, 0, header, o.seq_len, req, WORK_DATA_VALIDATION, &vds, &e))
+            goto failed;
         if (groups) {
             if (strcmp(groups, "feature") && strcmp(groups, "channel")) {
                 api_fail(&e, NMZP_E_BAD_REQUEST, "normalize_groups is feature or channel");
@@ -398,7 +407,7 @@ void run_job(job *j) {
             }
             if (work_data_ex(net, j->norm_from, 0, header, o.seq_len, req, 0, &nd, &e)) goto failed;
             ns = nmz_net_fit_normalization(net, nd);
-            nmz_dataset_free(nd);
+            work_dataset_free(nd);
             if (ns != NMZ_OK) {
                 api_lib_fail(&e, ns, "normalize_from");
                 goto failed;
@@ -522,9 +531,9 @@ done:
         mcache_gpu_job_end();
     }
     work_device_done();
-    for (k = 0; parts && k < n_parts; k++) nmz_dataset_free(parts[k]);
+    for (k = 0; parts && k < n_parts; k++) work_dataset_free(parts[k]);
     free(parts);
-    nmz_dataset_free(vds);
+    work_dataset_free(vds);
     nmz_net_free(net);
     nmzp_val_free(req);
     if (on_gpu) work_gpu_note(j->id, 1); /* what the GPU holds after the job: flat from job to job (S39) */
