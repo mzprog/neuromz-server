@@ -1003,6 +1003,23 @@ S60. **The server's files are its own.** The tokens file and
     code was not compiled here (no Windows headers on the laptop): the
     Windows machine builds and checks it.
 
+S61. **A model is described without its weights** (PROTOCOL P80,
+    capability `model-structure`). `models.download` takes `"parameters":
+    false`: the server loads the model and sends its structure
+    (`NMZ_SAVE_STRUCTURE`, the library's decision 221) from a temporary
+    file, like the slim download; it is not a whole download for
+    retention. `models.parameters` loads the model and sends the values of
+    the chosen layers (whole, or the first `max_columns` of every row) as
+    one stream. A remote `show` of GPT-2 small (the program's C42) receives
+    1.1 MiB instead of 476; on the laptop its 5.1 s are the server reading
+    the model file (4.6 s), which a cached structure could save later.
+    `server.capabilities` now lists `nmzd` in `dataset_formats` (an
+    oversight: `datasets.upload` has taken it since S44). Tested:
+    `t_structure` (the structure is smaller and loads as a structure-only
+    net with the file's layers; layer 0's values and every layer's first
+    column equal the file's, with read permission; a layer that does not
+    exist is `bad_request`).
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered

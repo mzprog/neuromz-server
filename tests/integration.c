@@ -2316,6 +2316,145 @@ static void t_cpu_threads(void) {
     CHECK(cpu_threads_now() == t0, "the default thread count again");
 }
 
+/* a model described without its weights (S61, P80): models.download "parameters": false gives the structure
+ * (library 221: a structure-only net with the same layers and shapes, far smaller than the file), and
+ * models.parameters the values of chosen layers, whole or their first columns: equal to the file's */
+static int download_to(const char *name, int params, nmzp_buf *file, nmzp_val **head) {
+    req r;
+    nmzp_client c;
+    nmzp_error e;
+    int rc;
+    begin(&r, "models.download");
+    nmzp_mw_kstr(&r.w, "name", name);
+    if (!params) nmzp_mw_kbool(&r.w, "parameters", 0);
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    rc = nmzp_call_download(&c, &r.b, head, nmzp_write_to_buf, file, &e);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    return rc;
+}
+
+static void t_structure(void) {
+    nmzp_buf full, st, vals;
+    nmzp_val *head = NULL;
+    char pf[1100], ps[1100];
+    nmz_net *nf = NULL, *ns = NULL;
+    FILE *f;
+    int i, j, ok = 1, b = 0;
+    nmzp_buf_init(&full);
+    nmzp_buf_init(&st);
+    nmzp_buf_init(&vals);
+    CHECK(download_to("it-xor", 1, &full, &head) == 0, "download it-xor");
+    nmzp_val_free(head);
+    head = NULL;
+    CHECK(download_to("it-xor", 0, &st, &head) == 0, "download it-xor's structure");
+    CHECK(head && nmzp_get_bool(head, "parameters", &b) && !b, "the head says: no parameters");
+    nmzp_val_free(head);
+    head = NULL;
+    CHECK(st.len > 0 && st.len < full.len, "the structure (%zu bytes) is smaller than the file (%zu)", st.len, full.len);
+    path_in(pf, sizeof pf, "it-full.nmz");
+    path_in(ps, sizeof ps, "it-structure.nmz");
+    if ((f = fopen(pf, "wb")) != NULL) {
+        fwrite(full.data, 1, full.len, f);
+        fclose(f);
+    }
+    if ((f = fopen(ps, "wb")) != NULL) {
+        fwrite(st.data, 1, st.len, f);
+        fclose(f);
+    }
+    CHECK(nmz_net_load(&nf, pf) == NMZ_OK && nmz_net_load(&ns, ps) == NMZ_OK && nmz_net_is_structure_only(ns) &&
+              !nmz_net_is_structure_only(nf) && nmz_net_layer_count(nf) == nmz_net_layer_count(ns),
+          "the structure loads as a structure-only net with the file's layers");
+    { /* every value of layer 0, then the first column of every layer: equal to the file's */
+        req r;
+        nmzp_client c;
+        nmzp_error e;
+        int pass;
+        for (pass = 0; pass < 2 && nf; pass++) {
+            const unsigned char *p, *end;
+            size_t got = 0, want = 0;
+            nmzp_buf_free(&vals);
+            nmzp_buf_init(&vals);
+            begin(&r, "models.parameters");
+            nmzp_mw_kstr(&r.w, "name", "it-xor");
+            if (pass == 0) {
+                nmzp_mw_key(&r.w, "layers");
+                nmzp_mw_arr(&r.w);
+                nmzp_mw_int(&r.w, 0);
+                nmzp_mw_end_arr(&r.w);
+            } else {
+                nmzp_mw_kint(&r.w, "max_columns", 1);
+            }
+            nmzp_mw_end_map(&r.w);
+            nmzp_client_init(&c, "127.0.0.1", g_port, g_reader); /* read permission is enough */
+            CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &vals, &e) == 0, "models.parameters: %s", e.message);
+            nmzp_client_close(&c);
+            nmzp_buf_free(&r.b);
+            nmzp_val_free(head);
+            head = NULL;
+            p = (const unsigned char *)vals.data;
+            end = p + vals.len;
+            while (p + 16 <= end) { /* layer, parameter, rank, shape, columns kept, values */
+                uint32_t li = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24, pi = p[4] | p[5] << 8 | p[6] << 16 | (uint32_t)p[7] << 24;
+                uint32_t rank = p[8] | p[9] << 8 | p[10] << 16 | (uint32_t)p[11] << 24, keep;
+                const nmz_tensor *t;
+                size_t cols, rows, rr, c2;
+                p += 12 + 4 * rank;
+                keep = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+                p += 4;
+                if ((int)li >= nmz_net_layer_count(nf) || (int)pi >= nmz_layer_param_count(nmz_net_layer(nf, (int)li))) {
+                    ok = 0;
+                    break;
+                }
+                t = nmz_layer_param_value(nmz_net_layer(nf, (int)li), (int)pi);
+                cols = (size_t)t->shape[t->rank - 1];
+                rows = t->size / cols;
+                if (keep != (pass ? 1u : cols) || (size_t)(end - p) < rows * keep * 4) {
+                    ok = 0;
+                    break;
+                }
+                for (rr = 0; rr < rows; rr++)
+                    for (c2 = 0; c2 < keep; c2++, p += 4) ok &= !memcmp(p, &t->data[rr * cols + c2], 4);
+                got++;
+            }
+            for (i = pass ? 0 : 0; i < (pass ? nmz_net_layer_count(nf) : 1); i++)
+                for (j = 0; j < nmz_layer_param_count(nmz_net_layer(nf, i)); j++) want++;
+            CHECK(ok && p == end && got == want, "models.parameters (%s): %zu tensors, the file's values",
+                  pass ? "the first column of every layer" : "layer 0", got);
+        }
+    }
+    {
+        req r;
+        nmzp_client c;
+        nmzp_error e;
+        nmzp_buf none;
+        nmzp_buf_init(&none);
+        begin(&r, "models.parameters");
+        nmzp_mw_kstr(&r.w, "name", "it-xor");
+        nmzp_mw_key(&r.w, "layers");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_int(&r.w, 99);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &none, &e) == 1 && !strcmp(e.name, "bad_request"),
+              "a layer that does not exist: bad_request (%s)", e.message);
+        nmzp_client_close(&c);
+        nmzp_buf_free(&r.b);
+        nmzp_buf_free(&none);
+        nmzp_val_free(head);
+        head = NULL;
+    }
+    nmz_net_free(nf);
+    nmz_net_free(ns);
+    plat_remove(pf);
+    plat_remove(ps);
+    nmzp_buf_free(&full);
+    nmzp_buf_free(&st);
+    nmzp_buf_free(&vals);
+}
+
 /* the server's files are its own (S60): a tokens file and an audit log left readable by others were made
  * private at start-up with a warning; everything the server wrote since (models, datasets, the cache, job
  * files, accounts, the logs) has no group or other permission bits (POSIX) */
@@ -2881,6 +3020,7 @@ int main(int argc, char **argv) {
     t_cpu_threads();
     t_log();
     t_fuzz();
+    t_structure();
     t_private_files();
     CHECK(server_alive(), "the server is still up");
     proc_stop(&g_proc);

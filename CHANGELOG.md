@@ -54,6 +54,10 @@ server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
   atomic replace keeps that, and at start-up whatever was left readable by
   others is made private with a warning. Before, the tokens file and
   `accounts.json` were 0644.
+- **A model described without its weights** (S61, PROTOCOL P80):
+  `models.download` with `"parameters": false` sends the structure,
+  `models.parameters` chosen values; a remote `show` of GPT-2 small
+  receives 1.1 MiB instead of 476. `dataset_formats` lists `nmzd`.
 - Test `test_long_paths` no longer shadows `user` (GCC `-Wshadow`); the
   integration test's `log_has` now finds a line right after another match.
 

@@ -214,6 +214,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "generate-2");         /* models.generate: BPE models, top_p, stop (a list), repetition_penalty, end (S53) */
     nmzp_mw_str(w, "generate-stream");    /* models.generate_stream: the text as it is produced (S53) */
     nmzp_mw_str(w, "model-cache"); /* models kept loaded for inference; server.capabilities "model_cache" (S55) */
+    nmzp_mw_str(w, "model-structure"); /* models.download "parameters": false, models.parameters (S61, P80) */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream (S52) */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held (S46) */
@@ -386,6 +387,7 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_key(w, "dataset_formats");
     nmzp_mw_arr(w);
     nmzp_mw_str(w, "csv");
+    nmzp_mw_str(w, "nmzd"); /* datasets.upload takes it (capability datasets-nmzd); it was left out of this list */
     nmzp_mw_str(w, "text");
     nmzp_mw_str(w, "idx-images");
     nmzp_mw_str(w, "idx-labels");
@@ -571,28 +573,31 @@ static int optimizer_arg(const request *rq, int *with, api_error *e) {
 }
 
 /* a model file to the client: models.download, jobs.model (without the optimizer: re-saved to a temporary file) */
+/* the model file as it is (optimizer 1), without its optimizer state (0), or its structure alone (structure 1:
+ * no parameter values, library decision 221, S61) */
 static int stream_file(request *rq, const char *path, const char *name, long version, const char *storage,
-                       const char *job, int optimizer, api_error *e) {
+                       const char *job, int optimizer, int structure, api_error *e) {
     size_t n;
     char *data, tmp[CFG_PATH] = "";
     nmzp_buf head;
     nmzp_mw w;
     int r;
-    if (!optimizer) {
+    if (!optimizer || structure) {
         nmz_net *net = NULL;
         nmz_status s;
         if (work_load(path, &net, e)) return 1;
-        if (temp_path(tmp, sizeof tmp, "slim")) {
+        if (temp_path(tmp, sizeof tmp, structure ? "structure" : "slim")) {
             nmz_net_free(net);
             return api_fail(e, NMZP_E_INTERNAL, "the temporary path is too long"), 1;
         }
-        s = nmz_net_save_ex(net, tmp, NMZ_SAVE_NO_OPTIMIZER);
+        s = nmz_net_save_ex(net, tmp, structure ? NMZ_SAVE_STRUCTURE : NMZ_SAVE_NO_OPTIMIZER);
         nmz_net_free(net);
         if (s != NMZ_OK) {
             plat_remove(tmp);
-            return api_lib_fail(e, s, "saving the model without its optimizer"), 1;
+            return api_lib_fail(e, s, structure ? "saving the model's structure" : "saving the model without its optimizer"), 1;
         }
         path = tmp;
+        if (structure) optimizer = 0;
     }
     data = plat_read_file(path, ((size_t)g_srv.cfg.max_model_mb << 20) | 0xFFFFF, &n);
     if (tmp[0]) plat_remove(tmp);
@@ -606,6 +611,7 @@ static int stream_file(request *rq, const char *path, const char *name, long ver
     if (storage) nmzp_mw_kstr(&w, "storage", storage);
     nmzp_mw_kint(&w, "size", (long long)n);
     nmzp_mw_kbool(&w, "optimizer", optimizer); /* what the file holds */
+    if (structure) nmzp_mw_kbool(&w, "parameters", 0); /* names and shapes, no values (S61) */
     nmzp_mw_end_map(&w);
     r = send_stream(rq, &head, data, n, e);
     nmzp_buf_free(&head);
@@ -617,14 +623,121 @@ static int op_download(request *rq, api_error *e) {
     char path[CFG_PATH], storage[8] = "", proj[65];
     long version = 0;
     const char *name;
-    int r, optimizer;
-    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) || optimizer_arg(rq, &optimizer, e) ||
-        store_model_file(proj, name, path, sizeof path, &version, storage, e))
+    int r, optimizer, params = 1;
+    const nmzp_val *pv;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) || optimizer_arg(rq, &optimizer, e))
         return 1;
-    r = stream_file(rq, path, name, version, storage, NULL, optimizer, e);
+    pv = nmzp_get(rq->args, "parameters"); /* false: the structure alone, to describe the model (S61) */
+    if (!nmzp_is_nil(pv) && !nmzp_bool(pv, &params)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"parameters\" is a bool"), 1;
+    if (store_model_file(proj, name, path, sizeof path, &version, storage, e)) return 1;
+    r = stream_file(rq, path, name, version, storage, NULL, optimizer, !params, e);
     /* a whole download, with the training state: its retention may delete it now (a slim copy cannot replace it) */
-    if (r == 0 && optimizer) store_model_downloaded(proj, name, version);
+    if (r == 0 && optimizer && params) store_model_downloaded(proj, name, version);
     return r;
+}
+
+/* models.parameters (S61, P80): the values of chosen parameters, for a program that holds the model's structure
+ * (a remote `show weights`, `show filters`): "layers" (0-based indices; absent = every layer), "max_columns"
+ * (0 or absent = every column; else the first N of each row, a row being the last dimension). The stream: per
+ * tensor, u32 layer, u32 parameter, u32 rank, rank x u32 shape, u32 columns kept, then rows x columns float32,
+ * all little-endian; the head says "tensors" and "max_columns". */
+static int op_parameters(request *rq, api_error *e) {
+    char path[CFG_PATH], storage[8] = "", proj[65];
+    long version = 0;
+    const char *name;
+    const nmzp_val *lv, *mv;
+    long long maxc = 0;
+    nmz_net *net = NULL;
+    nmzp_buf out, head;
+    nmzp_mw w;
+    int i, j, d, nl, tensors = 0, r;
+    char *want = NULL;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e)) return 1;
+    mv = nmzp_get(rq->args, "max_columns");
+    if (!nmzp_is_nil(mv) && (!nmzp_int(mv, &maxc) || maxc < 0 || maxc > 1000000000))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"max_columns\" is an integer >= 0 (0 = every column)"), 1;
+    if (store_model_file(proj, name, path, sizeof path, &version, storage, e) || work_load(path, &net, e)) return 1;
+    nl = nmz_net_layer_count(net);
+    lv = nmzp_get(rq->args, "layers");
+    if (!(want = calloc((size_t)nl + 1, 1))) {
+        nmz_net_free(net);
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory"), 1;
+    }
+    if (nmzp_is_nil(lv)) {
+        memset(want, 1, (size_t)nl);
+    } else if (lv->type != NMZP_ARRAY) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"layers\" is an array of layer indices (0-based)");
+        goto done_err;
+    } else {
+        size_t k;
+        for (k = 0; k < lv->n; k++) {
+            long long li;
+            if (!nmzp_int(lv->items[k], &li) || li < 0 || li >= nl) {
+                api_fail(e, NMZP_E_BAD_REQUEST, "\"layers\": layer %lld does not exist (the model has %d)", li, nl);
+                goto done_err;
+            }
+            want[li] = 1;
+        }
+    }
+    nmzp_buf_init(&out);
+    for (i = 0; i < nl; i++) {
+        nmz_layer *l = nmz_net_layer(net, i);
+        if (!want[i]) continue;
+        for (j = 0; j < nmz_layer_param_count(l); j++) {
+            const nmz_tensor *t = nmz_layer_param_value(l, j);
+            size_t rows, cols, keep, rr, c;
+            const float *v = t->data;
+            unsigned char b[4];
+            cols = t->rank ? (size_t)t->shape[t->rank - 1] : 1;
+            rows = cols ? t->size / cols : 0;
+            keep = maxc > 0 && (size_t)maxc < cols ? (size_t)maxc : cols;
+#define PUT_U32(x)                                                                                                     \
+    do {                                                                                                               \
+        uint32_t u_ = (uint32_t)(x);                                                                                   \
+        b[0] = (unsigned char)u_;                                                                                      \
+        b[1] = (unsigned char)(u_ >> 8);                                                                               \
+        b[2] = (unsigned char)(u_ >> 16);                                                                              \
+        b[3] = (unsigned char)(u_ >> 24);                                                                              \
+        nmzp_buf_add(&out, b, 4);                                                                                      \
+    } while (0)
+            PUT_U32(i);
+            PUT_U32(j);
+            PUT_U32(t->rank);
+            for (d = 0; d < t->rank; d++) PUT_U32(t->shape[d]);
+            PUT_U32(keep);
+            for (rr = 0; rr < rows; rr++)
+                for (c = 0; c < keep; c++) {
+                    uint32_t u;
+                    memcpy(&u, &v[rr * cols + c], 4);
+                    PUT_U32(u);
+                }
+#undef PUT_U32
+            tensors++;
+        }
+    }
+    free(want);
+    nmz_net_free(net);
+    if (out.oom) {
+        nmzp_buf_free(&out);
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory"), 1;
+    }
+    nmzp_buf_init(&head);
+    nmzp_mw_init(&w, &head);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "name", name);
+    if (version > 0) nmzp_mw_kint(&w, "version", version);
+    nmzp_mw_kint(&w, "tensors", tensors);
+    nmzp_mw_kint(&w, "max_columns", maxc);
+    nmzp_mw_kint(&w, "size", (long long)out.len);
+    nmzp_mw_end_map(&w);
+    r = send_stream(rq, &head, out.data, out.len, e);
+    nmzp_buf_free(&head);
+    nmzp_buf_free(&out);
+    return r;
+done_err:
+    free(want);
+    nmz_net_free(net);
+    return 1;
 }
 
 /* where a request's net came from (S55): "model_cache" hit, miss or off, and the seconds it took */
@@ -1028,7 +1141,7 @@ static int op_job_model(request *rq, api_error *e) {
     if (job_id(rq, &id, e) || optimizer_arg(rq, &optimizer, e) ||
         jobs_model_file(id, &rq->u, proj, sizeof proj, name, sizeof name, path, sizeof path, &version, e))
         return 1;
-    r = stream_file(rq, path, id, 0, "client", id, optimizer, e);
+    r = stream_file(rq, path, id, 0, "client", id, optimizer, 0, e);
     if (r == 0 && optimizer) store_model_downloaded(proj, name, version);
     return r;
 }
@@ -1051,7 +1164,7 @@ static int op_job_output(request *rq, api_error *e) {
     char path[CFG_PATH];
     const char *id;
     if (job_id(rq, &id, e) || jobs_output_file(id, &rq->u, path, sizeof path, e)) return 1;
-    return stream_file(rq, path, id, 0, "job", id, 1, e);
+    return stream_file(rq, path, id, 0, "job", id, 1, 0, e);
 }
 
 /* ----------------------------------------------------- the operations */
@@ -1075,6 +1188,7 @@ static const struct op {
              {"models.delete", PERM_TRAIN, 0, op_delete_model, NULL},
              {"models.upload", PERM_TRAIN, 1, op_upload_model, NULL},
              {"models.download", PERM_READ, 0, NULL, op_download},
+             {"models.parameters", PERM_READ, 0, NULL, op_parameters},
              {"models.predict", PERM_READ, 0, op_predict, NULL},
              {"models.test", PERM_READ, 0, op_test, NULL},
              {"models.generate", PERM_READ, 0, op_generate, NULL},
