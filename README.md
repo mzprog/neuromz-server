@@ -55,12 +55,16 @@ settings, services and troubleshooting — is
 
 Requirements: CMake ≥ 3.21, a C11 compiler (GCC, Clang, or MSVC — Windows
 natively, no WSL) and git (the library and the protocol are fetched at
-pinned commits). For the GPU: the CUDA Toolkit to build, an NVIDIA driver to
-run (see the [library's README](https://github.com/mzprog/neuromz#on-an-nvidia-gpu-cuda)).
+pinned commits). For the GPU: the CUDA Toolkit to build the CUDA module, an
+NVIDIA driver to run (see the [library's README](https://github.com/mzprog/neuromz#on-an-nvidia-gpu-cuda)).
+The server links nothing of CUDA: it loads the module (`neuromz_cuda.dll`,
+`libneuromz_cuda.so`) at run time from next to itself or from `[compute]
+cuda_module`, and computes on the CPU where there is none (the library's
+decision 224, S67).
 
 ```sh
 git clone https://github.com/mzprog/neuromz-server && cd neuromz-server
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release          # add -DNMZ_CUDA=ON for GPU jobs
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release          # add -DNMZ_CUDA=ON to build the CUDA module too
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure   # unit + integration (the conformance suite)
 ./build/neuromz-server                                  # Windows: build\Release\neuromz-server.exe
@@ -88,7 +92,8 @@ neuromz --host 127.0.0.1 --token nmz_3f6c… -m digits train mnist --epochs 2   
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)) checks a
 running server against the protocol.
 
-Build options: `-DNMZ_CUDA=ON` (GPU jobs), `-DNMZ_LIBRARY_REF=…` and
+Build options: `-DNMZ_CUDA=ON` (the CUDA module for GPU jobs, written next to
+the server; the server itself is the same file), `-DNMZ_LIBRARY_REF=…` and
 `-DNMZP_REF=…` (the library and the protocol are pinned to full commit SHAs
 on their `2.0.0-dev` branches in `CMakeLists.txt`; another commit, branch or
 tag to try one), `-DNMZ_LOCAL_PATH=../neuromz` and

@@ -82,6 +82,10 @@ static const key k_keys[] = {
     {"compute", "cudnn_path", T_STR, "", 0, 0, NULL, F(cudnn_path),
      "The directory of cuDNN's libraries (cudnn64_9.dll / libcudnn.so.9); empty = NMZ_CUDNN_PATH, else the\n"
      "system's search path."},
+    {"compute", "cuda_module", T_STR, "", 0, 0, NULL, F(cuda_module),
+     "Where the CUDA module is when it is not next to neuromz-server: its file (neuromz_cuda.dll /\n"
+     "libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only. Without\n"
+     "the module (the CUDA package) the server computes on the CPU (the library's decision 224)."},
     {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
      "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),

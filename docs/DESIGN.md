@@ -1077,9 +1077,55 @@ S66. **A validation file's own window ends** (PROTOCOL P82, the
     training mask and a validation mask is both the data and the
     `--val-file`. Capability `val-window-rows`.
 
+### The Windows check of the last 2.0.0 items; one server for the CPU and the GPU (2026-12-01)
+
+S67. **The server links nothing of CUDA** (the library's decision 224).
+    The library's CUDA backend is a module loaded at run time
+    (`neuromz_cuda.dll`, `libneuromz_cuda.so`), so `neuromz-server` is the
+    same file with or without the GPU: `-DNMZ_CUDA=ON` builds the module
+    too, next to the server (the server's target depends on it). The
+    module is looked for next to the server, then in `[compute]
+    cuda_module` (its file or its folder; empty = `NMZ_CUDA_MODULE`), which
+    `compute_setup` hands to the library before the GPU is first probed.
+    Without it the server computes on the CPU, and `server.capabilities`'
+    cuda backend (so `show device`) says what is missing and how to add it.
+    Checked on Windows: a server alone in its folder starts on the CPU, its
+    log's start line has `cuda="no CUDA module: neuromz_cuda.dll is not next
+    to the program (FOLDER); unzip the CUDA package next to the program or
+    set cuda_module to its folder"`, and a client's `show device` shows the
+    same reason; the same file with the module beside it starts on the GPU.
+    `neuromz-server.exe` imports no CUDA library (`dumpbin /dependents`). A
+    GPU job's lazy windows (S65) are now cut on the GPU (the library's
+    decision 225): an epoch of 29,801 windows of 200 × 72 on the GTX 1660 Ti
+    takes 0.29 s instead of 4.29 s, the same weights.
+
+S68. **What the server creates on Windows is its own from the start**
+    (S60's Windows half). S60's `win_private` compiled under MSVC `/W4 /WX`
+    and protected what it was given: the tokens file, `accounts.json`, the
+    log and the audit log at start-up, and every atomic replace. But on
+    Windows nothing played the part of POSIX's umask 077: a directory the
+    server created (models, datasets, `.cache`, `.partial`, jobs,
+    `models\.client`) inherited its parent's entries, and so did everything
+    made in it (models, uploaded data, parsed tables, job events) and a
+    file `plat_fopen` created after the start-up fix (the audit log). In a
+    fresh state under `C:\dev`, `icacls` showed `BUILTIN\Users:(RX)` and
+    `NT AUTHORITY\Authenticated Users:(M)` on all of them until the next
+    restart's fix. Now `mkdir1` gives a directory it creates the protected
+    DACL at once (what is made in it inherits the three entries, the
+    library's own files included), and `plat_fopen` and
+    `plat_fopen_shared` give it to a file they create; a file that existed
+    keeps what it has. Tested: the integration test now checks Windows too
+    (it was POSIX only): the tokens file and the audit log start as plain
+    copies with the test folder's inherited entries, the start-up warns for
+    both, and every file and directory the server wrote is read with
+    `GetNamedSecurityInfoW` (only the three; the fixed files and the
+    directories protected). By hand with `icacls`: the 19 files and
+    directories of a training run in a fresh state, none with another entry
+    (before the fix, all but the tokens file, `accounts.json`, the log and
+    the files written by an atomic replace let every local user read them).
+
 ## Deferred
 
-TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered
-lazily instead of materialized (S36 bounds them with max_dataset_memory_mb); a precise memory budget while building a model (a library
-hook); per-model access lists; reloading the tokens file without a restart;
+TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; a precise memory
+budget while building a model (a library hook); per-model access lists; reloading the tokens file without a restart;
 several GPUs; macOS as a tested platform (it should build: POSIX).

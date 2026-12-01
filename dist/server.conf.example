@@ -112,6 +112,11 @@ gpu_driver = native
 # system's search path.
 cudnn_path = ""
 
+# Where the CUDA module is when it is not next to neuromz-server: its file (neuromz_cuda.dll /
+# libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only. Without
+# the module (the CUDA package) the server computes on the CPU (the library's decision 224).
+cuda_module = ""
+
 # Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set).
 # 0..63
 cuda_device = 0

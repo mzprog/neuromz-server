@@ -48,7 +48,7 @@ if(NMZS_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(NMZ_CUDA)
-  enable_language(CUDA) # the library compiles its backend; the program links the CUDA runtime through it
+  enable_language(CUDA) # the library builds its CUDA module (decision 224); the server links nothing of CUDA
 endif()
 
 # ------------------------------------------------------------ dependencies
@@ -122,6 +122,9 @@ else()
 endif()
 
 add_executable(neuromz-server src/main.c src/service.c)
+if(TARGET neuromz_cuda) # the CUDA module, next to the server (the library's decision 224)
+  add_dependencies(neuromz-server neuromz_cuda)
+endif()
 set_target_properties(neuromz-server PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_link_libraries(neuromz-server PRIVATE nmzs_core nmzs_flags)
 include(GNUInstallDirs)

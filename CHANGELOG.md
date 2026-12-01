@@ -14,6 +14,28 @@ repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (the HTTP stage, which counts as no protocol version), 0.2 the first
 server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
 
+### One server for the CPU and the GPU; the Windows check of the last items — 2026-12-01
+
+- **The server links nothing of CUDA** (S67, the library's decision 224):
+  `neuromz-server` is one file; `-DNMZ_CUDA=ON` also builds the library's
+  CUDA module next to it. The server loads the module when it first uses
+  the GPU, from next to itself or from the new `[compute] cuda_module`
+  (its file or its folder). Without it the server computes on the CPU and
+  `show device` (and the log's start line) says what is missing and how to
+  add it.
+- **What the server creates on Windows is its own from the start** (S68,
+  S60's Windows half): a directory the server creates gets the protected
+  DACL at once (its account, SYSTEM, Administrators), so everything made
+  in it inherits it, and so does a file `plat_fopen` creates. Before, they
+  inherited the parent folder's entries (in a fresh state under `C:\dev`,
+  every local user could read the models, data and job events) until the
+  next restart's fix. The integration test checks the DACLs on Windows.
+- **The GPU test checks a job's own GPU memory peak** (S63): two jobs in a
+  row, a large one and a small one, each report their own peak.
+- **A GPU job's lazy windows are cut on the GPU** (the library's decision
+  225): the same weights, an epoch of 29,801 windows of 200 × 72 in 0.29 s
+  instead of 4.29 s on a GTX 1660 Ti.
+
 ### The model cache on the GPU, the Windows check — 2026-12-01
 
 - **A job on the GPU has the card** (S57): when a job starts on the GPU,

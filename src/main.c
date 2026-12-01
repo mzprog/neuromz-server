@@ -132,6 +132,7 @@ static void compute_setup(void) {
         if (nmz_gpu_driver_parse(g_srv.cfg.gpu_driver, &d) == NMZ_OK) nmz_gpu_driver_set(d);
         if (g_srv.cfg.cudnn_path[0]) nmz_cudnn_path_set(g_srv.cfg.cudnn_path);
     }
+    if (g_srv.cfg.cuda_module[0]) nmz_cuda_module_set(g_srv.cfg.cuda_module); /* before "cuda" is first used */
 }
 
 int server_run(int service_mode) {
