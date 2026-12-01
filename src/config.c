@@ -551,8 +551,9 @@ void config_example(FILE *f) {
                "# --set network.port=9000). `neuromz-server --print-config` shows the\n"
                "# effective values and where each came from.\n"
                "#\n"
-               "# Syntax: [section], key = value, comments start with # or ; (also after a\n"
-               "# value, following a space); quote a value that contains # (\"a # b\").\n"
+               "# Syntax: [section], key = value. A line starting with # or ; is a comment,\n"
+               "# and so is the rest of a line after a space and #; quote a value that\n"
+               "# contains # (\"a # b\").\n"
                "# Paths marked (state) default to a directory per system: Linux\n"
                "# ~/.local/share/neuromz (root: /var/lib/neuromz; under systemd: its StateDirectory),\n"
                "# Windows %%ProgramData%%\\NeuroMZ.\n");

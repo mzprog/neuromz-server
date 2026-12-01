@@ -8,8 +8,9 @@
 # --set network.port=9000). `neuromz-server --print-config` shows the
 # effective values and where each came from.
 #
-# Syntax: [section], key = value, comments start with # or ; (also after a
-# value, following a space); quote a value that contains # ("a # b").
+# Syntax: [section], key = value. A line starting with # or ; is a comment,
+# and so is the rest of a line after a space and #; quote a value that
+# contains # ("a # b").
 # Paths marked (state) default to a directory per system: Linux
 # ~/.local/share/neuromz (root: /var/lib/neuromz; under systemd: its StateDirectory),
 # Windows %ProgramData%\NeuroMZ.

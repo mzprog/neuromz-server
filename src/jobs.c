@@ -1191,7 +1191,7 @@ int jobs_list_json(const char *project, const char *state, const char *batch_id,
     char last[24] = "";
     int more = 0;
     if (state && *state && state_of(state) == J_FAILED && strcmp(state, "failed"))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "state is queued, running, succeeded, failed, cancelled or interrupted");
+        return api_fail(e, NMZP_E_BAD_REQUEST, "state is held, queued, preparing, running, succeeded, failed, cancelled or interrupted");
     if (cursor && (cursor[0] != 'j' || (after = atol(cursor + 1)) <= 0))
         return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is an answer's \"next\"");
     nmzp_mw_map(w);
