@@ -236,9 +236,10 @@ static int win_is_open(const wchar_t *wp, PSID user, PSID sys, PSID adm) {
     PACL dacl = NULL;
     PSECURITY_DESCRIPTOR sd = NULL;
     SECURITY_DESCRIPTOR_CONTROL ctl = 0;
-    DWORD rev, i;
+    DWORD rev = 0, i;
     ACL_SIZE_INFORMATION info;
     int open = 0;
+    memset(&info, 0, sizeof info);
     if (GetNamedSecurityInfoW((LPWSTR)wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) !=
         ERROR_SUCCESS)
         return -1;
@@ -261,7 +262,7 @@ static int win_is_open(const wchar_t *wp, PSID user, PSID sys, PSID adm) {
 /* make wp private; *was_open: whether it let others in before (when it could be read) */
 static int win_private(const wchar_t *wp, int is_dir, int *was_open) {
     BYTE tokbuf[256];
-    PSID user, sys, adm;
+    PSID user = NULL, sys = NULL, adm = NULL;
     EXPLICIT_ACCESS_W ea[3];
     PACL acl = NULL;
     DWORD r, k;
