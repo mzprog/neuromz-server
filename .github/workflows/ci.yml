@@ -54,6 +54,22 @@ jobs:
       - name: The server's output and log, if a test failed
         if: failure()
         run: tail -n 60 build/it/server.out build/it/server.log build/it/conformance.log || true
+      - name: Failure details (as an annotation, which the public REST API returns without a token)
+        if: failure()
+        shell: bash
+        run: |
+          out=""
+          for d in build server-build build-pkg; do
+            [ -f "$d/CMakeCache.txt" ] || continue
+            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
+            t=""
+            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
+              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
+            fi
+            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
+          done
+          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
+          echo "::error title=failure details::${out:0:60000}"
 
   sanitize:
     name: Linux ${{ matrix.cc }} ASan + UBSan (and fuzzing)
@@ -85,6 +101,22 @@ jobs:
       - name: The server's output and log, if a test failed
         if: failure()
         run: tail -n 80 build/it/server.out build/it/server.log build/it/conformance.log || true
+      - name: Failure details (as an annotation, which the public REST API returns without a token)
+        if: failure()
+        shell: bash
+        run: |
+          out=""
+          for d in build server-build build-pkg; do
+            [ -f "$d/CMakeCache.txt" ] || continue
+            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
+            t=""
+            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
+              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
+            fi
+            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
+          done
+          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
+          echo "::error title=failure details::${out:0:60000}"
 
   windows:
     name: Windows MSVC
@@ -108,6 +140,22 @@ jobs:
         if: failure()
         shell: bash
         run: tail -n 60 build/it/server.out build/it/server.log build/it/conformance.log || true
+      - name: Failure details (as an annotation, which the public REST API returns without a token)
+        if: failure()
+        shell: bash
+        run: |
+          out=""
+          for d in build server-build build-pkg; do
+            [ -f "$d/CMakeCache.txt" ] || continue
+            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
+            t=""
+            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
+              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
+            fi
+            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
+          done
+          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
+          echo "::error title=failure details::${out:0:60000}"
 
   cuda-linux:
     name: Linux CUDA ${{ matrix.cuda }} (compile; tests without a GPU)
@@ -143,6 +191,22 @@ jobs:
         run: cmake --build build -j 4
       - name: "Test (no GPU here: jobs run on the CPU, the gpu test is skipped)"
         run: ctest --test-dir build --output-on-failure
+      - name: Failure details (as an annotation, which the public REST API returns without a token)
+        if: failure()
+        shell: bash
+        run: |
+          out=""
+          for d in build server-build build-pkg; do
+            [ -f "$d/CMakeCache.txt" ] || continue
+            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
+            t=""
+            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
+              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
+            fi
+            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
+          done
+          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
+          echo "::error title=failure details::${out:0:60000}"
 
   cuda-windows:
     name: Windows MSVC CUDA ${{ matrix.cuda }} (compile; tests without a GPU)
@@ -183,3 +247,19 @@ jobs:
         run: cmake --build build -j 4
       - name: "Test (no GPU here: jobs run on the CPU, the gpu test is skipped)"
         run: ctest --test-dir build --output-on-failure
+      - name: Failure details (as an annotation, which the public REST API returns without a token)
+        if: failure()
+        shell: bash
+        run: |
+          out=""
+          for d in build server-build build-pkg; do
+            [ -f "$d/CMakeCache.txt" ] || continue
+            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
+            t=""
+            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
+              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
+            fi
+            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
+          done
+          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
+          echo "::error title=failure details::${out:0:60000}"
