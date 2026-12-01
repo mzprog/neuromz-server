@@ -4,7 +4,7 @@ A daemon that hosts [NeuroMZ](https://github.com/mzprog/neuromz) models
 and runs training and inference jobs for clients over the network — in the
 spirit of a database server: start it once, on a machine with a GPU or
 without, and point clients at it. It speaks the
-[NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) **2.0**: a
+[NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) **1**: a
 binary protocol of its own over TCP (length-prefixed frames, a MessagePack
 subset, an HMAC-SHA256 challenge so tokens never travel, several requests
 at once, progress pushed on the same connection) — **not HTTP**: the
@@ -48,7 +48,7 @@ library, through which a web application will use this server).
 
 Requirements: CMake ≥ 3.21, a C11 compiler (GCC, Clang, or MSVC — Windows
 natively, no WSL) and git (the library and the protocol are fetched at
-pinned tags). For the GPU: the CUDA Toolkit to build, an NVIDIA driver to
+pinned commits). For the GPU: the CUDA Toolkit to build, an NVIDIA driver to
 run (see the [library's README](https://github.com/mzprog/neuromz#on-an-nvidia-gpu-cuda)).
 
 ```sh
@@ -65,8 +65,8 @@ one admin token and shows the token once (it stores only its SHA-256):
 ```
 neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin token (it is stored hashed; keep it now):
   nmz_3f6c…
-ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0-dev protocol=2.0 library=2.0.0-dev device=cuda ...
-ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=6769 protocol=2.0
+ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0-dev build="…" protocol=1.0 library=2.0.0-dev library_build="…" device=cuda ...
+ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=6769 protocol=1.0
 ```
 
 Then, from the [`neuromz` program](https://github.com/mzprog/neuromz-cli#remote-mode):
@@ -109,10 +109,10 @@ machine that other machines use might say:
 
 ```ini
 [network]
-bind = 0.0.0.0              ; every interface (no TLS yet: see "On a network")
+bind = 0.0.0.0              # every interface (no TLS yet: see "On a network")
 port = 6769
 max_connections = 64
-idle_timeout_s = 300        ; a silent connection with nothing in flight is closed
+idle_timeout_s = 300        # a silent connection with nothing in flight is closed
 handshake_timeout_s = 10
 
 [auth]
@@ -120,14 +120,14 @@ enabled = true
 tokens_file = /etc/neuromz/tokens.conf
 
 [compute]
-backend = auto              ; the GPU if usable, else the CPU
+backend = auto              # the GPU if usable, else the CPU
 cuda_device = 0
-max_vram_mb = 5000          ; what all GPU jobs together may hold
+max_vram_mb = 5000          # what all GPU jobs together may hold
 
 [storage]
 models_dir = /srv/neuromz/models
 datasets_dir = /srv/neuromz/datasets
-dataset_roots = /srv/data   ; files under it can be registered by path
+dataset_roots = /srv/data   # files under it can be registered by path
 default_save = server
 allowed_save = server,client
 quota_per_user_mb = 2048
@@ -135,12 +135,12 @@ quota_per_user_mb = 2048
 [jobs]
 max_concurrent = 2
 queue_size = 16
-max_held = 1000             ; a batch's jobs past the queue's limits wait, held (0 = queue_full)
+max_held = 1000             # a batch's jobs past the queue's limits wait, held (0 = queue_full)
 keep_finished_hours = 24
 
 [limits]
-max_frame_mb = 4                     ; the largest frame a client may send (files go in chunks)
-max_inflight_per_connection = 8      ; requests at once on one connection
+max_frame_mb = 4                     # the largest frame a client may send (files go in chunks)
+max_inflight_per_connection = 8      # requests at once on one connection
 max_upload_mb = 256
 max_epochs = 10000
 
@@ -160,18 +160,28 @@ came from:
 bind = 0.0.0.0                                   # /etc/neuromz/server.conf:2
 port = 9000                                      # env NEUROMZ_SERVER_NETWORK_PORT
 max_connections = 64                             # /etc/neuromz/server.conf:4
-idle_timeout_s = 300                             # default
+idle_timeout_s = 300                             # /etc/neuromz/server.conf:5
+handshake_timeout_s = 10                         # /etc/neuromz/server.conf:6
+heartbeat_s = 5                                  # default
 ...
 ```
 
 The sections: `[network]` bind, port, max_connections, idle_timeout_s,
-handshake_timeout_s · `[auth]` enabled, tokens_file · `[compute]` backend,
-cpu_kernels, gpu_driver, cudnn_path, cuda_device, cpu_threads, max_vram_mb · `[storage]` models_dir,
-datasets_dir, dataset_roots, default_save, allowed_save, max_model_mb,
-quota_per_user_mb, client_model_hours · `[jobs]` max_concurrent,
-queue_size, max_held, keep_finished_hours · `[limits]` max_frame_mb,
-max_inflight_per_connection, max_upload_mb, max_layer_size, max_epochs ·
-`[trace]` enabled, max_events · `[logging]` level, file.
+handshake_timeout_s, heartbeat_s · `[auth]` enabled, mode, accounts_file,
+password_iterations, max_failures, lockout_s, ip_max_failures, tokens_file ·
+`[compute]` backend, cpu_kernels, gpu_driver, cudnn_path, cuda_device,
+cpu_threads, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes,
+model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
+datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
+allowed_save, max_model_mb, quota_per_user_mb, client_model_hours,
+dataset_retention, model_retention, client_model_retention · `[jobs]`
+max_concurrent, queue_size, max_held, keep_finished_hours, dir,
+resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
+max_inflight_per_connection, max_upload_mb, upload_zstd_window_mb,
+max_dataset_memory_mb, max_layer_size, max_epochs · `[trace]` enabled,
+max_events · `[logging]` level, file, audit_file. Comments start with `#` or
+`;` at the start of a line; after a value only `#` (after a space) starts
+one.
 
 **Upgrading from the HTTP stage of early development**: its HTTP-only keys
 (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,
@@ -273,6 +283,7 @@ show` prints each value and the level it comes from:
 | `max_upload_mb` | `[limits] max_upload_mb` | the largest upload |
 | — | `[limits] upload_zstd_window_mb` | compressed dataset uploads (S52): the largest zstd window, MiB (128; 0 = plain only) |
 | `gpu_minutes_per_day` | `[jobs] gpu_minutes_per_day` | GPU time per user and per project per day (UTC); over it `auto` runs on the CPU and `cuda` waits; 0 = no budget |
+| `max_keep_alive_minutes` | `[compute] max_keep_alive_minutes` | the longest `keep_alive` a request may ask (240; 0 = unlimited) |
 | `dataset_retention` | `[storage] dataset_retention` | when datasets go |
 | `model_retention` | `[storage] model_retention` | when stored models go |
 | `client_model_retention` | `[storage] client_model_retention` | when `save=client` models go (default `ttl:client_model_hours`) |
@@ -282,7 +293,7 @@ neuromz quota set 2048 --user alice           # admin: alice's own limit
 neuromz quota set 500 --project forecasts     # the project's owner: tighter still
 neuromz settings set max_concurrent_jobs 1 --project forecasts
 neuromz retention set datasets delete_after_training,ttl:168 --project forecasts
-neuromz retention set client-models downloaded,ttl:48
+neuromz retention set client-models downloaded,ttl:12   # within the system's ttl:24
 neuromz settings set quota_mb inherit --project forecasts      # back to the level above
 ```
 
@@ -594,10 +605,10 @@ logfmt, one line per connection, request and job event (`level=info`),
 flushed at once:
 
 ```
-ts=2026-11-27T14:02:00Z level=info event=connection session=c3 ip=192.168.1.30:52144 user=alice permissions=read,train client=neuromz-cli/2.0.0-dev
+ts=2026-11-27T14:02:00Z level=info event=connection session=c3 ip=192.168.1.30:52144 user=alice permissions=read,train auth=hmac-sha256 project=default client=neuromz-cli/2.0.0-dev
 ts=2026-11-27T14:02:00Z level=info event=request session=c3 id=4 user=alice op=jobs.train result=ok bytes=612 ms=1.8
-ts=2026-11-27T14:02:00Z level=info event=job id=j7 state=running model=digits dataset=mnist-train device=cuda save=server user=alice
-ts=2026-11-27T14:02:31Z level=info event=job id=j7 state=succeeded model=digits dataset=mnist-train device=cuda save=server user=alice
+ts=2026-11-27T14:02:00Z level=info event=job id=j7 state=running project=default model=digits dataset=mnist-train device=cuda save=server user=alice attempt=1
+ts=2026-11-27T14:02:31Z level=info event=job id=j7 state=succeeded project=default model=digits dataset=mnist-train device=cuda save=server user=alice attempt=1
 ts=2026-11-27T14:05:12Z level=warn event=connection session=c4 ip=10.0.0.9:40118 error=unauthorized message="the token is not valid"
 ```
 
@@ -609,10 +620,13 @@ The client sees its `session` in the handshake's WELCOME.
 specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then
-requests — `health`, `server.info`, `server.capabilities`; `models.create`,
-`list`, `describe`, `delete`, `upload`, `download`, `predict`, `test`,
-`generate`, `trace`; `datasets.upload`, `register`, `list`, `describe`,
-`delete`; `jobs.train`, `list`, `status`, `cancel`, `subscribe`, `model` —
+requests — `health`, `server.info`, `server.capabilities`, `server.release`;
+`models.create`, `list`, `describe`, `delete`, `upload`, `download`,
+`predict`, `test`, `generate`, `generate_stream`, `trace`;
+`datasets.upload`, `upload_offset`, `register`, `list`, `describe`,
+`delete`; `jobs.train`, `predict`, `importance`, `list`, `status`,
+`cancel`, `delete`, `retry`, `subscribe`, `model`, `output`;
+`batches.*`, `users.*`, `tokens.*`, `projects.*`, `settings.show`, `set` —
 answered in any order, files in DATA frames closed by END with their
 SHA-256, errors with stable numeric codes.
 
@@ -624,7 +638,7 @@ SHA-256, errors with stable numeric codes.
   quotas per project and per user, the queue's state machine across an
   in-process restart (117 checks).
 * `integration` — the server as a separate process on a random port: the
-  protocol's conformance suite against it (25 areas, among them bad magic,
+  protocol's conformance suite against it (31 areas, among them bad magic,
   versions, HTTP, wrong tokens, replayed proofs, oversized, truncated and
   unknown frames, interleaved requests, aborts, upload integrity,
   disconnects in streams, the idle timeout), then malformed input (bytes
@@ -634,7 +648,7 @@ SHA-256, errors with stable numeric codes.
   cancelling, a restart (server and client models and datasets survive, an
   older store's metadata is rebuilt), the log, and a fuzz phase of mutated
   frames (`NMZS_FUZZ`, default 300) after which the server must still
-  answer (61 checks, the suite's 30 areas among them).
+  answer (293 checks, the suite's 31 areas among them).
 * `accounts` — users mode: a tokens-mode store migrated, password logins,
   fake salts for unknown names, the lockout, isolation between users,
   roles, settings and quotas, API tokens, a password change, the audit
@@ -642,10 +656,12 @@ SHA-256, errors with stable numeric codes.
   middle of the queue, `jobs.retry`, a silent server noticed by the
   heartbeat, the conformance suite with a password login, and a fuzz phase
   of the new handshake and operations (`NMZS_IT_JOBS` sets the number of
-  jobs).
+  jobs; 111 checks).
 * `gpu` (label `gpu`; skipped without a GPU) — jobs on the GPU, a CPU and a
   GPU job at once, GPU memory reported, generation on the GPU.
-* `example_config` — `dist/server.conf.example` is what the program prints.
+* `example_config` — the server reads `dist/server.conf.example` without an
+  error (`--print-config --config dist/server.conf.example`); the unit test
+  checks that what `--example-config` prints parses and gives the defaults.
 
 CI (GitHub Actions) builds with warnings as errors on GCC, Clang and MSVC,
 runs everything under ASan + UBSan on Linux (with a longer fuzz phase and
@@ -657,14 +673,19 @@ the protocol's CI runs its conformance suite against this server.
 ```
 src/main.c      flags, start-up, shutdown       src/conn.c    the listener: handshake, frames, uploads, a thread per request
 src/config.c    the configuration schema        src/api.c     the operations of the protocol
-src/auth.c      tokens and their proofs         src/jobs.c    the job queue on disk, workers, batches, events
+src/auth.c      tokens and their proofs         src/jobs.c    the job queue: states, scheduling, the API (S56)
+                                                src/jobs_files.c   the job and batch files on disk
+                                                src/jobs_run.c     one job run by a worker
+                                                src/jobs_batches.c batches, subscriptions to events
 src/accounts.c  users, API tokens, projects,    src/settings.c settings: system -> user -> project, retention
                 logins, locks, the audit log
 src/store.c     models and datasets on disk     src/work.c    every call into the library
 src/plat.c      threads, files (Win32 / POSIX)  src/service.c the Windows service, the port file
-src/log.c       logfmt lines                    tests/        unit, integration (+ conformance, fuzz), gpu
+src/build.c     the build id (S47)
+src/log.c       logfmt lines                    src/dcache.c  datasets parsed once (S36)
+src/mcache.c    models kept loaded (S55)        tests/        unit, integration (+ conformance, fuzz), accounts, gpu
 dist/           the example configuration, the systemd unit
-docs/DESIGN.md  the decisions behind it (S1–S35)
+docs/DESIGN.md  the decisions behind it (S1–S56)
 ```
 
 Changes: [`CHANGELOG.md`](CHANGELOG.md). License: MIT — see [`LICENSE`](LICENSE).
