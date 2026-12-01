@@ -1020,6 +1020,18 @@ S61. **A model is described without its weights** (PROTOCOL P80,
     column equal the file's, with read permission; a layer that does not
     exist is `bad_request`).
 
+S62. **A refused request leaves the cached model cached.** The program
+    asks `models.generate_stream` first and falls back to
+    `models.generate`; for a model of items the stream is refused
+    (`invalid_argument`) after the request had checked the cached net
+    out, and S55's rule dropped the net of every failed request, so the
+    generate that followed read the file again: a model of items always
+    missed the cache. A request refused for its arguments
+    (`bad_request`, `invalid_argument`) never changed the net, so it now
+    goes back to the cache like a successful one; a failure while
+    computing still drops it. Tested in `t_model_cache` (a refused stream,
+    then a generate: a hit).
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered

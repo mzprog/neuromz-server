@@ -2142,6 +2142,36 @@ static void t_model_cache(void) {
     CHECK(waited >= 40 && waited < 85, "the idle models freed %.0f s after their last use (1 minute idle, checked every 10 s)",
           waited);
     printf("  model cache: idle models freed %.0f s after their last use\n", waited);
+    { /* a refused request leaves the net cached (S62): a stream asked of a model of items, then the plain
+       * generate that a program sends next, hits it (it was a miss every time) */
+        nmzp_client c;
+        nmzp_error e;
+        nmzp_buf got;
+        nmzp_val *head = NULL, *gv;
+        const char *gt, *gsrc;
+        nmzp_buf_init(&got);
+        begin(&r, "models.generate_stream");
+        nmzp_mw_kstr(&r.w, "name", "it-names-gpt");
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 1 && !strcmp(e.name, "invalid_argument"),
+              "a stream of a model of items: refused (%s)", e.name);
+        nmzp_client_close(&c);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(head);
+        nmzp_buf_free(&got);
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-names-gpt");
+        nmzp_mw_kint(&r.w, "length", 20);
+        nmzp_mw_kint(&r.w, "seed", 5);
+        gv = NULL;
+        gt = NULL;
+        CHECK(call(g_admin, &r, &gv, &e) == 0, "models.generate it-names-gpt: %s", e.message);
+        gsrc = nmzp_get_str(gv, "model_cache");
+        CHECK(gsrc && !strcmp(gsrc, "hit"), "the generate after it: from the cache (%s)", gsrc ? gsrc : "?");
+        (void)gt;
+        nmzp_val_free(gv);
+    }
     /* the bound: model_cache_mb 1; two models of 0.6 MiB: the least recently used goes; 2.5 MiB is never kept */
     proc_stop(&g_proc);
     CHECK(start_server("compute.model_cache_mb", "1") == 0, "the server starts with model_cache_mb 1");

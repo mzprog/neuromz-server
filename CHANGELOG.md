@@ -58,6 +58,9 @@ server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
   `models.download` with `"parameters": false` sends the structure,
   `models.parameters` chosen values; a remote `show` of GPT-2 small
   receives 1.1 MiB instead of 476. `dataset_formats` lists `nmzd`.
+- **A refused request leaves its model cached** (S62): `generate` on a
+  model of items (the program asks for a stream first, refused) always
+  missed the model cache.
 - Test `test_long_paths` no longer shadows `user` (GCC `-Wshadow`); the
   integration test's `log_has` now finds a line right after another match.
 

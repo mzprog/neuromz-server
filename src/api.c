@@ -573,6 +573,11 @@ static int optimizer_arg(const request *rq, int *with, api_error *e) {
 }
 
 /* a model file to the client: models.download, jobs.model (without the optimizer: re-saved to a temporary file) */
+/* an error of the request itself (its arguments), found before anything was computed: the net is unchanged */
+static int request_error(const api_error *e) {
+    return e->code == NMZP_E_BAD_REQUEST || e->code == NMZP_E_INVALID_ARGUMENT;
+}
+
 /* the model file as it is (optimizer 1), without its optimizer state (0), or its structure alone (structure 1:
  * no parameter values, library decision 221, S61) */
 static int stream_file(request *rq, const char *path, const char *name, long version, const char *storage,
@@ -774,7 +779,10 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
             nmzp_mw_end_map(w);
             r = 0;
         }
-        mcache_done(&ref, net, keep, r == 0); /* before the GPU's count drops: its release never meets this net */
+        /* a refused request (bad or invalid arguments: a stream asked of a model of items, a count, a length) never
+         * changed the net: it stays cached, so the request that follows hits it (S62) */
+        mcache_done(&ref, net, keep, r == 0 || request_error(e)); /* before the GPU's count drops: its release never
+                                                                    * meets this net */
     }
     work_device_done();
     return r;
@@ -876,7 +884,7 @@ static int op_generate_stream(request *rq, api_error *e) {
             r = -1;
         }
         /* a generation the client stopped ended cleanly (the library resets the net): the net stays usable */
-        mcache_done(&ref, net, keep, r == 0 || rq->abort || gs.gone);
+        mcache_done(&ref, net, keep, r == 0 || rq->abort || gs.gone || (!gs.started && request_error(e)));
     }
     work_device_done();
     return r;
