@@ -11,7 +11,8 @@ Nothing is released yet. The version numbers below (0.1.0, 0.2.0) were
 development snapshots: their tags and GitHub releases were withdrawn on
 2026-11-28, and the first release will be 2.0.0 of every NeuroMZ
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
-server (protocol 1), 0.2 the first server of protocol 2.
+server (the HTTP stage, which counts as no protocol version), 0.2 the first
+server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
 
 ### The source layout — 2026-12-01
 
