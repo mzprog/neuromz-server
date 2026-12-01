@@ -217,13 +217,20 @@ nonce and its own, keyed by the token's SHA-256 — the hash the file
 keeps — and the server proves the same back
 ([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
-authenticate as its users. Keep it readable by the server's account only
-(mode 600 or 640 with the server's group). On Windows the server does not
-change a file's permissions, and files under `%ProgramData%` are readable
-by every local user; keep the tokens file (and `accounts.json`, in users
-mode) to SYSTEM, the Administrators and the account that runs the server.
-In PowerShell (the SIDs are SYSTEM's and the Administrators', in any
-language):
+authenticate as its users. **The server keeps its files to itself**
+(DESIGN S60): everything it creates — the tokens file, `accounts.json`,
+the audit log and the log, job files, models, datasets and the cache — is
+mode 600 (directories 700) on Linux and macOS, and on Windows has a
+protected access list for the server's account, SYSTEM and the
+Administrators only. A rewrite or an atomic replace keeps that. At start-up
+it makes private again what an older server, a copy or an editor left
+readable by others, and logs a warning for each
+(`message="a private file was readable by others: ..."`). A file it does
+not own (a `root:neuromz` tokens file with mode 640 under systemd) is left
+as the administrator set it; only when every user can read it does the log
+say it is not private. On Windows that is the same as this PowerShell line
+(the SIDs are SYSTEM's and the Administrators', in any language), which a
+server of 2026-12-01 or later no longer needs:
 
 ```powershell
 icacls C:\ProgramData\NeuroMZ\tokens.conf /inheritance:r /grant:r "$($env:USERNAME):(F)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)"

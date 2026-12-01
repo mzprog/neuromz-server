@@ -156,6 +156,7 @@ int server_run(int service_mode) {
         fprintf(stderr, "neuromz-server: %s", config_warnings());
         log_line(LOG_WARN, "start", "message=%s", log_quote(config_warnings()));
     }
+    private_files_fix(); /* files left readable by others: private again, with a warning (S60) */
     compute_setup();
     if (nmzp_net_init()) {
         log_line(LOG_ERROR, "start", "message=%s", log_quote("the socket library did not start"));
@@ -228,6 +229,7 @@ int server_run(int service_mode) {
 }
 
 int main(int argc, char **argv) {
+    plat_private_init(); /* what the server creates is its own: tokens, accounts, models (S60) */
     argv = plat_utf8_args(argc, argv); /* paths on the command line in UTF-8, as in the config file */
     if (parse_args(argc, argv, &g_opt)) return 2;
     if (g_opt.example) {

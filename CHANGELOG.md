@@ -45,6 +45,18 @@ server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
   (the server does not change permissions, and `%ProgramData%` is
   readable by every local user).
 
+### Private files and the last 2.0.0 fixes — 2026-12-01
+
+- **The server's files are its own** (S60): tokens, accounts, the audit log
+  and the log, job files, models, datasets and the cache are created 0600
+  (directories 0700) on POSIX, and with a protected access list (the
+  server's account, SYSTEM, Administrators) on Windows; a rewrite or an
+  atomic replace keeps that, and at start-up whatever was left readable by
+  others is made private with a warning. Before, the tokens file and
+  `accounts.json` were 0644.
+- Test `test_long_paths` no longer shadows `user` (GCC `-Wshadow`); the
+  integration test's `log_has` now finds a line right after another match.
+
 ### The source layout — 2026-12-01
 
 - **The queue in four files** (S56): `jobs.c` (2,525 lines) split into

@@ -18,6 +18,7 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <aclapi.h>
 #include <shellapi.h>
 #include <stdint.h>
 #include <wchar.h>
@@ -205,7 +206,169 @@ static wchar_t *wpath(const char *path) {
     free(full);
     return w;
 }
+
+/* --- private files on Windows (S60): a protected DACL with three entries, full control for the server's own
+ * account (the process token's user: the service's LocalSystem, or whoever runs it), SYSTEM and
+ * Administrators, as `icacls PATH /inheritance:r /grant:r USER:(F) *S-1-5-18:(F) *S-1-5-32-544:(F)`. A
+ * directory's entries are inherited by what is created in it. */
+static int win_private_sids(PSID *user, PSID *sys, PSID *adm, BYTE *tokbuf, DWORD tokn) {
+    SID_IDENTIFIER_AUTHORITY nt = {SECURITY_NT_AUTHORITY};
+    HANDLE tok;
+    DWORD len = 0;
+    BOOL ok;
+    *sys = *adm = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return -1;
+    ok = GetTokenInformation(tok, TokenUser, tokbuf, tokn, &len);
+    CloseHandle(tok);
+    if (!ok) return -1;
+    *user = ((TOKEN_USER *)tokbuf)->User.Sid;
+    if (!AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, sys) ||
+        !AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, adm)) {
+        if (*sys) FreeSid(*sys);
+        *sys = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+/* 1 = the DACL lets in someone other than the three (or inherits, or is absent), 0 = private, -1 = unknown */
+static int win_is_open(const wchar_t *wp, PSID user, PSID sys, PSID adm) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+    DWORD rev, i;
+    ACL_SIZE_INFORMATION info;
+    int open = 0;
+    if (GetNamedSecurityInfoW((LPWSTR)wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) !=
+        ERROR_SUCCESS)
+        return -1;
+    if (!dacl || !GetSecurityDescriptorControl(sd, &ctl, &rev) || !(ctl & SE_DACL_PROTECTED) ||
+        !GetAclInformation(dacl, &info, sizeof info, AclSizeInformation))
+        open = 1;
+    for (i = 0; !open && i < info.AceCount; i++) {
+        ACE_HEADER *h;
+        if (!GetAce(dacl, i, (LPVOID *)&h)) {
+            open = 1;
+        } else if (h->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            PSID sid = (PSID)&((ACCESS_ALLOWED_ACE *)h)->SidStart;
+            if (!EqualSid(sid, user) && !EqualSid(sid, sys) && !EqualSid(sid, adm)) open = 1;
+        }
+    }
+    LocalFree(sd);
+    return open;
+}
+
+/* make wp private; *was_open: whether it let others in before (when it could be read) */
+static int win_private(const wchar_t *wp, int is_dir, int *was_open) {
+    BYTE tokbuf[256];
+    PSID user, sys, adm;
+    EXPLICIT_ACCESS_W ea[3];
+    PACL acl = NULL;
+    DWORD r, k;
+    int open;
+    if (win_private_sids(&user, &sys, &adm, tokbuf, sizeof tokbuf)) return -1;
+    open = win_is_open(wp, user, sys, adm);
+    if (was_open) *was_open = open == 1;
+    if (open == 0) {
+        FreeSid(sys);
+        FreeSid(adm);
+        return 0;
+    }
+    ZeroMemory(ea, sizeof ea);
+    for (k = 0; k < 3; k++) {
+        ea[k].grfAccessPermissions = GENERIC_ALL;
+        ea[k].grfAccessMode = SET_ACCESS;
+        ea[k].grfInheritance = is_dir ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
+        ea[k].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[k].Trustee.TrusteeType = k == 0 ? TRUSTEE_IS_USER : TRUSTEE_IS_WELL_KNOWN_GROUP;
+    }
+    ea[0].Trustee.ptstrName = (LPWSTR)user;
+    ea[1].Trustee.ptstrName = (LPWSTR)sys;
+    ea[2].Trustee.ptstrName = (LPWSTR)adm;
+    r = SetEntriesInAclW(3, ea, NULL, &acl);
+    if (r == ERROR_SUCCESS)
+        r = SetNamedSecurityInfoW((LPWSTR)wp, SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL);
+    if (acl) LocalFree(acl);
+    FreeSid(sys);
+    FreeSid(adm);
+    return r == ERROR_SUCCESS ? 0 : -1;
+}
 #endif
+
+/* POSIX: what the server creates is its own (S60): files 0600, directories 0700 (plat_private_init sets the
+ * umask, so the library's own writes of models and tables are covered too; a file opened for writing is
+ * set to 0600 even when it existed with a wider mode, so a rewrite or an atomic replace keeps it private) */
+static void private_fd(FILE *f, const char *mode) {
+#if defined(_WIN32)
+    (void)f;
+    (void)mode;
+#else
+    if (f && (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+'))) (void)fchmod(fileno(f), 0600);
+#endif
+}
+
+void plat_private_init(void) {
+#if !defined(_WIN32)
+    umask(077);
+#endif
+}
+
+int plat_private(const char *path, int is_dir, int *was_open) {
+    if (was_open) *was_open = 0;
+#if defined(_WIN32)
+    {
+        wchar_t *wp = wpath(path);
+        int r;
+        if (!wp) return -1;
+        if (GetFileAttributesW(wp) == INVALID_FILE_ATTRIBUTES) {
+            free(wp);
+            return 0; /* absent */
+        }
+        r = win_private(wp, is_dir, was_open);
+        free(wp);
+        return r;
+    }
+#else
+    {
+        struct stat st;
+        if (stat(path, &st)) return errno == ENOENT ? 0 : -1;
+        (void)is_dir;
+        if (st.st_uid != geteuid()) /* an administrator's file (root:neuromz 640 under systemd): theirs to set; */
+            return st.st_mode & 007 ? -1 : 0; /* readable by every user, it is reported as not private */
+        if (!(st.st_mode & 077)) return 0;
+        if (was_open) *was_open = 1;
+        return chmod(path, S_ISDIR(st.st_mode) ? 0700 : 0600) ? -1 : 0;
+    }
+#endif
+}
+
+int plat_private_tree(const char *dir, int *opened) {
+    int was = 0, rc = plat_private(dir, 1, &was);
+    if (was) (*opened)++;
+#if !defined(_WIN32) /* Windows: the directory's protected, inherited entries reach what is in it */
+    {
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        if (!d) return rc;
+        while ((e = readdir(d)) != NULL) {
+            char full[1100];
+            struct stat st;
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            if (plat_join(full, sizeof full, dir, e->d_name) || lstat(full, &st)) continue;
+            if (S_ISDIR(st.st_mode)) {
+                if (plat_private_tree(full, opened)) rc = -1;
+            } else if (S_ISREG(st.st_mode)) {
+                was = 0;
+                if (plat_private(full, 0, &was)) rc = -1;
+                if (was) (*opened)++;
+            }
+        }
+        closedir(d);
+    }
+#endif
+    return rc;
+}
 
 FILE *plat_fopen(const char *path, const char *mode) {
 #if defined(_WIN32)
@@ -215,7 +378,9 @@ FILE *plat_fopen(const char *path, const char *mode) {
     free(wm);
     return f;
 #else
-    return fopen(path, mode);
+    FILE *f = fopen(path, mode);
+    private_fd(f, mode);
+    return f;
 #endif
 }
 
@@ -245,7 +410,9 @@ FILE *plat_fopen_shared(const char *path, const char *mode) {
     if (!(f = _fdopen(fd, mode))) _close(fd); /* closes the handle too */
     return f;
 #else
-    return fopen(path, mode);
+    FILE *f = fopen(path, mode);
+    private_fd(f, mode);
+    return f;
 #endif
 }
 
@@ -311,7 +478,7 @@ static int mkdir1(const char *path) {
     free(wp);
     return ok || e == ERROR_ALREADY_EXISTS ? 0 : -1;
 #else
-    return mkdir(path, 0750) == 0 || errno == EEXIST ? 0 : -1;
+    return mkdir(path, 0700) == 0 || errno == EEXIST ? 0 : -1; /* the server's own (S60) */
 #endif
 }
 
@@ -448,6 +615,13 @@ int plat_write_file(const char *path, const void *p, size_t n) {
     snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", path, (unsigned long)getpid(), k);
 #endif
     if (!(f = plat_fopen(tmp, "wb"))) return -1;
+#if defined(_WIN32)
+    { /* the replacement is as private as the directory makes it, and no less (S60: tokens, accounts) */
+        wchar_t *wt = wpath(tmp);
+        if (wt) (void)win_private(wt, 0, NULL);
+        free(wt);
+    }
+#endif
     if (n && fwrite(p, 1, n, f) != n) {
         fclose(f);
         plat_remove(tmp);

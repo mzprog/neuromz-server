@@ -972,6 +972,37 @@ S59. **Paths beyond Windows' MAX_PATH.** The build of the guide
     integration and accounts tests pass in 144- and 148-character
     directories.
 
+### Private files (2026-12-01)
+
+S60. **The server's files are its own.** The tokens file and
+    `accounts.json` were written 0644 (the default umask): any local user
+    could read the token hashes, which are what a client proves it knows,
+    and the password hashes. Now, on POSIX, the server sets the umask to
+    077 first thing (`plat_private_init`), so everything it creates is 0600
+    and every directory 0700, the library's own writes of models and
+    tables included; `plat_fopen` for writing sets 0600 on the open file,
+    so a rewrite, an append (the audit log, a job's events) or the
+    temporary file of an atomic replace is private even when the old file
+    was not. On Windows (`win_private`, plat.c) a file or directory gets a
+    protected DACL with full control for the process's user (the service's
+    LocalSystem, or whoever runs it), SYSTEM and the Administrators — what
+    the README's `icacls` line did by hand — with inheritance for
+    directories; `plat_write_file` gives the temporary file that DACL
+    before the replace. At start-up (`private_files_fix`, private.c) the
+    configured directories (models, datasets, cache, jobs; not the state
+    directory itself, which a test's server must not touch) and files
+    (tokens, accounts, audit, log) are made private where others could read
+    them, with a warning per file and a count per directory. A file owned
+    by another user (an administrator's `root:neuromz` 640) is left alone,
+    and reported only when every user can read it. Tested: `test_private_files`
+    (modes after create, rewrite, append and replace; a file and a
+    directory left open made private once; on Windows the second call finds
+    nothing open), and the integration test starts its server with a 0644
+    tokens file and audit log, checks the warnings and 0600, and at the end
+    walks everything the server wrote (no group or other bit). The Windows
+    code was not compiled here (no Windows headers on the laptop): the
+    Windows machine builds and checks it.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered

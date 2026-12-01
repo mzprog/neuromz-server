@@ -27,6 +27,11 @@
 #include "plat.h"
 #include "proc.h"
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+
 static int g_fails, g_checks;
 static char g_dir[1024], g_server[1024], g_conf[1024], g_port_file[1100], g_log[1100];
 static int g_port;
@@ -1221,7 +1226,7 @@ static int log_has(const char *a, const char *b) {
         int found = 0;
         while (p && !found && (p = strstr(p, a)) != NULL) {
             char *bol = p, *eol = strchr(p, '\n');
-            while (bol > text && bol[-1] != '\n') bol--;
+            while (bol > text && bol[-1] != '\n' && bol[-1] != '\0') bol--; /* not into a line already cut */
             if (eol) *eol = '\0';
             found = strstr(bol, b) != NULL;
             p = eol ? eol + 1 : NULL;
@@ -2311,6 +2316,59 @@ static void t_cpu_threads(void) {
     CHECK(cpu_threads_now() == t0, "the default thread count again");
 }
 
+/* the server's files are its own (S60): a tokens file and an audit log left readable by others were made
+ * private at start-up with a warning; everything the server wrote since (models, datasets, the cache, job
+ * files, accounts, the logs) has no group or other permission bits (POSIX) */
+#if !defined(_WIN32)
+static int g_open_files;
+static void walk_private(const char *dir) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    struct stat st;
+    if (!d) return;
+    if (!stat(dir, &st) && (st.st_mode & 077)) {
+        g_open_files++;
+        printf("  open directory: %s (%o)\n", dir, (unsigned)(st.st_mode & 0777));
+    }
+    while ((e = readdir(d)) != NULL) {
+        char full[1200];
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || plat_join(full, sizeof full, dir, e->d_name) ||
+            stat(full, &st))
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            walk_private(full);
+        } else if (S_ISREG(st.st_mode) && (st.st_mode & 077)) {
+            g_open_files++;
+            printf("  open file: %s (%o)\n", full, (unsigned)(st.st_mode & 0777));
+        }
+    }
+    closedir(d);
+}
+#endif
+
+static void t_private_files(void) {
+#if !defined(_WIN32)
+    const char *names[] = {"models", "datasets", "jobs", "accounts.json", "audit.log", "server.log", "tokens.conf"};
+    char p[1100];
+    size_t k;
+    struct stat st;
+    CHECK(log_has("readable by others", "file=tokens") && log_has("readable by others", "file=audit"),
+          "the tokens file and the audit log left open were made private, with a warning");
+    path_in(p, sizeof p, "tokens.conf");
+    CHECK(!stat(p, &st) && (st.st_mode & 0777) == 0600, "the tokens file is 0600 (%o)", (unsigned)(st.st_mode & 0777));
+    g_open_files = 0;
+    for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+        path_in(p, sizeof p, names[k]);
+        if (plat_is_dir(p)) walk_private(p);
+        else if (!stat(p, &st) && (st.st_mode & 077)) {
+            g_open_files++;
+            printf("  open file: %s (%o)\n", p, (unsigned)(st.st_mode & 0777));
+        }
+    }
+    CHECK(g_open_files == 0, "every file and directory the server wrote is its own (%d open)", g_open_files);
+#endif
+}
+
 static void t_log(void) {
     size_t n;
     char *text = plat_read_file(g_log, (size_t)64 << 20, &n);
@@ -2744,6 +2802,16 @@ int main(int argc, char **argv) {
         }
     }
     plat_remove(g_log);
+#if !defined(_WIN32)
+    { /* left readable by others (an older server, a copy): the server makes them private (S60, t_private_files) */
+        char audit[1100];
+        FILE *af;
+        path_in(audit, sizeof audit, "audit.log");
+        if ((af = fopen(audit, "ab")) != NULL) fclose(af);
+        chmod(audit, 0644);
+        chmod(tokens, 0644);
+    }
+#endif
     if (start_server(NULL, NULL)) {
         fprintf(stderr, "FAIL: the server did not start (see %s/server.out)\n", g_dir);
         return 1;
@@ -2813,6 +2881,7 @@ int main(int argc, char **argv) {
     t_cpu_threads();
     t_log();
     t_fuzz();
+    t_private_files();
     CHECK(server_alive(), "the server is still up");
     proc_stop(&g_proc);
     printf("%d checks, %d failed\n", g_checks, g_fails);

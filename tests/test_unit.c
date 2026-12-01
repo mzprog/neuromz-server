@@ -261,6 +261,62 @@ static void test_long_paths(void) {
     CHECK(plat_rmdir(cwd_dir) == 0 && !plat_is_dir(cwd_dir));
 }
 
+/* private files (S60): what the server writes is its own, a rewrite or an atomic replace keeps it so, and a
+ * file or directory left readable by others is made private and reported once. POSIX: the modes; Windows:
+ * plat_private's protected DACL (the second call finds nothing open). */
+#if !defined(_WIN32)
+#include <sys/stat.h>
+static int mode_of(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -1 : (int)(st.st_mode & 0777);
+}
+#endif
+
+static void test_private_files(void) {
+    char dir[600], sub[700], file[700], f2[700], f3[700];
+    int was = -1, opened = 0;
+    FILE *f;
+    snprintf(dir, sizeof dir, "test_unit_private");
+    plat_join(sub, sizeof sub, dir, "sub");
+    plat_join(file, sizeof file, dir, "tokens.conf");
+    plat_join(f2, sizeof f2, sub, "job.events");
+    plat_join(f3, sizeof f3, dir, "audit.log");
+    CHECK(plat_mkdirs(sub) == 0);
+    CHECK(plat_write_file(file, "admin admin x\n", 14) == 0);
+    f = plat_fopen(f2, "ab");
+    CHECK(f != NULL);
+    if (f) fclose(f);
+#if !defined(_WIN32)
+    CHECK(mode_of(dir) == 0700 && mode_of(sub) == 0700);   /* plat_mkdirs */
+    CHECK(mode_of(file) == 0600);                          /* plat_write_file: a temporary file, then a replace */
+    CHECK(mode_of(f2) == 0600);                            /* plat_fopen for writing */
+    CHECK(chmod(file, 0644) == 0 && plat_write_file(file, "admin admin y\n", 14) == 0 && mode_of(file) == 0600);
+    CHECK(chmod(f2, 0640) == 0);                           /* an existing file opened to append becomes private */
+    f = plat_fopen(f2, "ab");
+    if (f) fclose(f);
+    CHECK(mode_of(f2) == 0600);
+    /* left open by someone else: made private, reported once */
+    f = fopen(f3, "wb");
+    if (f) fclose(f);
+    CHECK(chmod(f3, 0644) == 0 && chmod(sub, 0755) == 0 && chmod(f2, 0604) == 0);
+    CHECK(plat_private(f3, 0, &was) == 0 && was == 1 && mode_of(f3) == 0600);
+    CHECK(plat_private(f3, 0, &was) == 0 && was == 0);
+    CHECK(plat_private_tree(dir, &opened) == 0 && opened == 2 && mode_of(sub) == 0700 && mode_of(f2) == 0600);
+    opened = 0;
+    CHECK(plat_private_tree(dir, &opened) == 0 && opened == 0);
+#endif
+    /* every platform: made private once, then nothing open; an absent path is no error */
+    CHECK(plat_private(file, 0, &was) == 0 && plat_private(file, 0, &was) == 0 && was == 0);
+    CHECK(plat_private(dir, 1, &was) == 0 && plat_private(dir, 1, &was) == 0 && was == 0);
+    CHECK(plat_private("test_unit_private_absent", 0, &was) == 0 && was == 0);
+    plat_remove(f2);
+    plat_remove(f3);
+    plat_remove(file);
+    plat_rmdir(sub);
+    plat_rmdir(dir);
+    printf("  private files: created 0600/0700, kept across a replace, fixed once\n");
+}
+
 /* ------------------------------------------- settings, retention, quotas, the queue */
 
 /* a request as conn.c makes one: op and arguments from an encoded map */
@@ -533,6 +589,7 @@ int main(void) {
     test_auth();
     test_paths();
     test_long_paths();
+    test_private_files();
     test_settings_queue();
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

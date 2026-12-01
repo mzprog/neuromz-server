@@ -63,6 +63,13 @@ FILE *plat_fopen_shared(const char *path, const char *mode); /* another thread m
 int plat_mkdirs(const char *path);                /* every missing level; 0 = ok */
 int plat_remove(const char *path);                /* a file; 0 = ok or absent */
 int plat_rmdir(const char *path);                 /* an empty directory; 0 = ok or absent */
+/* private files (S60): the umask 077 (POSIX; call first); a file or directory made private (POSIX 0600/0700;
+ * Windows: a protected DACL for the server's account, SYSTEM and Administrators), *was_open = whether others
+ * could read it before; 0 = ok or absent. plat_private_tree: a directory and (POSIX) everything in it,
+ * *opened counts what was open */
+void plat_private_init(void);
+int plat_private(const char *path, int is_dir, int *was_open);
+int plat_private_tree(const char *dir, int *opened);
 int plat_rename_replace(const char *from, const char *to); /* atomic replace; 0 = ok */
 char **plat_utf8_args(int argc, char **argv);    /* main()'s arguments in UTF-8 (Windows: from the wide command line) */
 int plat_exists(const char *path);                /* a regular file */
