@@ -226,9 +226,9 @@ static void test_paths(void) {
 /* files deeper than Windows' MAX_PATH (260 characters): directories made, a file written (a temporary name and
  * a replace), read, listed, renamed and removed. The partial file of an upload (S43) has a name of 100 characters
  * and more, so a server or a test run in a deep directory met the limit ("cannot write the upload's bytes"). */
-static void count_part(const char *name, void *user) {
+static void count_part(const char *name, void *ud) {
     (void)name;
-    (*(int *)user)++;
+    (*(int *)ud)++;
 }
 
 static void test_long_paths(void) {
