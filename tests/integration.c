@@ -3036,6 +3036,59 @@ static void t_gpu_cache(void) {
            u0, u1, u2, u3);
 }
 
+/* ------------------------------------ a job's GPU memory is its own (S63) */
+
+/* a GPU job of MODEL on it-flat-data, one epoch: its gpu_memory_peak_mb (-1 when it did not succeed) */
+static double peak_job(const char *model) {
+    req r;
+    nmzp_val *v = NULL;
+    char id[24] = "", st[24] = "";
+    double peak = -1;
+    int k;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", "it-flat-data");
+    nmzp_mw_kstr(&r.w, "device", "cuda");
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_kint(&r.w, "batch", 64);
+    nmzp_mw_kint(&r.w, "target_loss", 0);
+    nmzp_mw_kstr(&r.w, "optimizer", "adam");
+    nmzp_mw_end_map(&r.w);
+    if (call(g_admin, &r, &v, NULL) == 0 && nmzp_get_str(v, "id")) snprintf(id, sizeof id, "%.23s", nmzp_get_str(v, "id"));
+    nmzp_val_free(v);
+    if (!id[0]) return -1;
+    for (k = 0; k < 2400; k++) { /* 120 s */
+        job_state(id, st, sizeof st);
+        if (!not_ended(st)) break;
+        nmzp_sleep_ms(50);
+    }
+    v = get("jobs.status", "id", id);
+    if (!v || !nmzp_get_str(v, "state") || strcmp(nmzp_get_str(v, "state"), "succeeded") ||
+        !nmzp_get_num(v, "gpu_memory_peak_mb", &peak))
+        peak = -1;
+    nmzp_val_free(v);
+    return peak;
+}
+
+/* S63: the job's "GPU memory at most" was the process's highest since the start, so every job after a large one
+ * reported the large one's. A large job (17 M parameters with Adam: four copies, 265 MiB), then a small one, then
+ * the large one again: each reports its own peak. */
+static void t_gpu_job_peaks(void) {
+    double big1, small, big2;
+    mc_create("it-peak-big", "128", "4096", "4096", "1:linear");
+    big1 = peak_job("it-peak-big");
+    small = peak_job("it-flat-mlp");
+    big2 = peak_job("it-peak-big");
+    CHECK(big1 >= 250 && big2 >= 250, "a large job's GPU peak is at least its weights and Adam's state: %.1f, %.1f MiB",
+          big1, big2);
+    CHECK(small > 0 && small < 30, "the small job after it reports its own peak, not the large one's: %.1f MiB", small);
+    CHECK((big1 > big2 ? big1 - big2 : big2 - big1) < 0.05 * big1, "the large job again: the same peak (%.1f, %.1f MiB)", big1, big2);
+    printf("gpu job peaks: %.1f MiB (17 M parameters), then %.1f MiB (a small MLP), then %.1f MiB again\n", big1, small,
+           big2);
+}
+
 /* ------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
@@ -3115,6 +3168,7 @@ int main(int argc, char **argv) {
         if (rc != 77) {
             t_gpu_flat();
             t_gpu_cache();
+            t_gpu_job_peaks();
             t_gpu_released();
         }
         proc_stop(&g_proc);
