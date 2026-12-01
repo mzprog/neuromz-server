@@ -127,7 +127,7 @@ int service_install(const char *config_path) {
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
     printf("installed the service NeuroMZServer (starts with Windows; account LocalSystem)\n"
-           "  command: %s\n  start it now: sc start NeuroMZServer   (or: net start NeuroMZServer)\n"
+           "  command: %s\n  start it now: sc.exe start NeuroMZServer   (or: net start NeuroMZServer)\n"
            "  the log: [logging] file, else %%ProgramData%%\\NeuroMZ\\server.log\n",
            cmd);
     if (!plat_exists(cfg)) printf("  note: %s does not exist yet: the defaults apply (--example-config shows them)\n", cfg);

@@ -218,8 +218,18 @@ keeps — and the server proves the same back
 ([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
 authenticate as its users. Keep it readable by the server's account only
-(mode 600 or 640 with the server's group; on Windows, the default
-ProgramData ACLs plus no access for Users). `--no-auth` (or `[auth]
+(mode 600 or 640 with the server's group). On Windows the server does not
+change a file's permissions, and files under `%ProgramData%` are readable
+by every local user; keep the tokens file (and `accounts.json`, in users
+mode) to SYSTEM, the Administrators and the account that runs the server.
+In PowerShell (the SIDs are SYSTEM's and the Administrators', in any
+language):
+
+```powershell
+icacls C:\ProgramData\NeuroMZ\tokens.conf /inheritance:r /grant:r "$($env:USERNAME):(F)" "*S-1-5-18:(F)" "*S-1-5-32-544:(F)"
+```
+
+`--no-auth` (or `[auth]
 enabled = false`) turns authentication off — only for a server nobody else
 can reach; it warns if it listens beyond 127.0.0.1, and clients that hold a
 token refuse such a server unless told otherwise.
@@ -465,7 +475,7 @@ configuration):
 
 1. **Back up** the state directory (models, datasets, the tokens file,
    `server.conf`). Nothing below deletes anything, but this is the moment.
-2. **Stop the server** (`systemctl stop neuromz-server`, or `sc stop
+2. **Stop the server** (`systemctl stop neuromz-server`, or `sc.exe stop
    NeuroMZServer` / the Services console). Running jobs are interrupted
    and resume after the start.
 3. **Set the mode** in `server.conf`: `[auth] mode = users` (only
