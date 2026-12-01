@@ -978,13 +978,14 @@ static int queue_room(const char *project, const char *owner, api_error *e) {
     settings_of_project(project, SET_MAX_QUEUED, &pv);
     settings_of_user(owner, SET_MAX_QUEUED, &uv);
     if (all >= g_srv.cfg.queue_size)
-        return api_fail(e, NMZP_E_QUEUE_FULL, "%d jobs are waiting already (the server's queue_size); try again later", all);
+        return api_fail(e, NMZP_E_QUEUE_FULL, "%d job%s %s waiting already (the server's queue_size); try again later", all,
+                        all == 1 ? "" : "s", all == 1 ? "is" : "are");
     if (here >= atol(pv.value))
-        return api_fail(e, NMZP_E_QUEUE_FULL, "project %s has %d jobs waiting (max_queued_jobs %s, from %s); try again later",
-                        project, here, pv.value, pv.source);
+        return api_fail(e, NMZP_E_QUEUE_FULL, "project %s has %d job%s waiting (max_queued_jobs %s, from %s); try again later",
+                        project, here, here == 1 ? "" : "s", pv.value, pv.source);
     if (mine >= atol(uv.value))
-        return api_fail(e, NMZP_E_QUEUE_FULL, "%s has %d jobs waiting (max_queued_jobs %s, from %s); try again later", owner, mine,
-                        uv.value, uv.source);
+        return api_fail(e, NMZP_E_QUEUE_FULL, "%s has %d job%s waiting (max_queued_jobs %s, from %s); try again later", owner,
+                        mine, mine == 1 ? "" : "s", uv.value, uv.source);
     return 0;
 }
 
@@ -1003,8 +1004,8 @@ static int place(job *j, int *state, api_error *e) {
     for (it = g_jobs; it; it = it->next) held += it->state == J_HELD;
     if (!j->batch_id[0] || g_srv.cfg.max_held <= 0) return -1; /* e: queue_full, from queue_room */
     if (held >= g_srv.cfg.max_held)
-        return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %d jobs of batches are held for it already (the "
-                        "server's max_held); try again later", held);
+        return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %d job%s of batches %s held for it already (the "
+                        "server's max_held); try again later", held, held == 1 ? "" : "s", held == 1 ? "is" : "are");
     held_text(j, e);
     memset(e, 0, sizeof *e);
     *state = J_HELD;
@@ -1253,7 +1254,8 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     if (!j || !visible(j, u)) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
     else if (!may_manage(j, u)) r = api_fail(e, NMZP_E_FORBIDDEN, "the job %s belongs to %s", id, j->owner);
     else if (WAITING(j) || WORKING(j) || j->state == J_SUCCEEDED)
-        r = api_fail(e, NMZP_E_CONFLICT, "the job %s is %s: only a failed, cancelled or interrupted job is retried", id, k_state[j->state]);
+        r = api_fail(e, NMZP_E_CONFLICT, "the job %s %s %s: only a failed, cancelled or interrupted job is retried", id,
+                     j->state == J_SUCCEEDED ? "has" : "is", k_state[j->state]);
     else if (!(r = place(j, &placed, e)) && !(r = hold(j, e))) { /* queued, or held when its batch is past the limits */
         long version;
         j->state = placed;

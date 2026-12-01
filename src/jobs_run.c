@@ -123,7 +123,7 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
         for (at = 0; at < ds->n_samples; at += chunk) {
             int b = ds->n_samples - at < chunk ? ds->n_samples - at : chunk;
             if (j->cancel || j->interrupt) {
-                api_fail(e, NMZP_E_CANCELLED, "cancelled after %d of %d rows", at, ds->n_samples);
+                api_fail(e, NMZP_E_CANCELLED, "cancelled after %d of %d row%s", at, ds->n_samples, ds->n_samples == 1 ? "" : "s");
                 goto out;
             }
             if (nmz_net_predict_batch(net, ds->x + (size_t)at * ds->n_inputs, b, y + (size_t)at * n_out) != NMZ_OK) {
