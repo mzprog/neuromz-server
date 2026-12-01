@@ -34,6 +34,10 @@ server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
   stays. The release also counts the cached copies it gives back
   (`freed_mb`: 487.1 MiB with GPT-2, where it said 4.0) and logs
   `cached_mb`, and it warns if anything is still held.
+- **Windows: paths beyond MAX_PATH** (S59): an upload's partial file has a
+  name of 100 characters and more, so a server (or its tests) in a deep
+  directory could not write it ("cannot write the upload's bytes"). Long
+  paths now get Windows' extended-length prefix.
 - **Windows:** `--install-service` now says `sc.exe start NeuroMZServer`
   (in Windows PowerShell `sc` is `Set-Content`), and the README's
   `sc stop` is `sc.exe stop`. The README gives the `icacls` line that keeps

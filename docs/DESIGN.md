@@ -952,6 +952,26 @@ S58. **The GPU's release counts what the cached models gave back, and
     that the release's `freed_mb` includes the cached copy and that
     `held_mb` is 0.
 
+S59. **Paths beyond Windows' MAX_PATH.** The build of the guide
+    (docs/SERVER.md in the program's repository), run in a fresh clone
+    deep in `%TEMP%`, failed the conformance suite: an upload's partial
+    file (S43) is named `project+user+name+sha256+size.part`, 100
+    characters and more, and in the test's 154-character datasets
+    directory the path passed 260 characters (248 for a directory), where
+    the plain Win32 calls stop. Every path the server hands the file API
+    now goes through `wpath()` (src/plat.c): a path whose full form has 240
+    characters or more is made absolute (`GetFullPathNameW`, which also
+    turns `/` into `\`) and gets the extended-length prefix (`\\?\`,
+    `\\?\UNC\` on a share); shorter paths are passed as before. New
+    `plat_rmdir`. The library's own file calls (a job reading a model or a
+    data file, a parsed table) are unchanged: their names are short (a
+    model's or dataset's name, a SHA-256), so they reach the limit only in
+    a directory of about 170 characters. Tested (unit): a 301-character
+    directory, a file in it written, read, listed, renamed and removed,
+    the directories removed; without the prefix every step fails. The
+    integration and accounts tests pass in 144- and 148-character
+    directories.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered
