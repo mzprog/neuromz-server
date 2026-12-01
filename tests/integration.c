@@ -2683,9 +2683,17 @@ static void t_gpu_cache(void) {
           "the next GPU request is a hit (%s; the host copy, uploaded again), the same outputs", s3);
     u3 = gpu_used_mb();
     CHECK(u3 - u2 >= 50, "and its parameters are on the GPU again: %.1f -> %.1f MiB", u2, u3);
-    begin(&r, "server.release");
-    CHECK(!strcmp(result(g_admin, &r), "ok"), "server.release with a model cached on the GPU");
-    CHECK(log_has("message=released", "cached_models=1"), "the release gave back the cached model's GPU copy");
+    { /* the release counts the cached copy it gave back, and nothing stays: the CUDA context goes (S58) */
+        nmzp_val *v = NULL;
+        double freed = -1, held = -1;
+        begin(&r, "server.release");
+        CHECK(call(g_admin, &r, &v, NULL) == 0 && nmzp_get_num(v, "freed_mb", &freed) && nmzp_get_num(v, "held_mb", &held),
+              "server.release with a model cached on the GPU");
+        CHECK(freed >= u3 - u2 - 1, "it says %.1f MiB given back: the cached copy's %.1f MiB included", freed, u3 - u2);
+        CHECK(held == 0, "nothing stays on the GPU (%.1f MiB held): the CUDA context goes too", held);
+        CHECK(log_has("message=released", "cached_models=1"), "the release gave back the cached model's GPU copy");
+        nmzp_val_free(v);
+    }
     n4 = gc_predict(o4, sizeof o4, s4, sizeof s4);
     CHECK(n4 == n1 && !strcmp(s4, "hit") && !memcmp(o1, o4, n1),
           "after the release: a hit (%s), uploaded again, the same outputs", s4);
