@@ -13,6 +13,12 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (protocol 1), 0.2 the first server of protocol 2.
 
+### The source layout — 2026-12-01
+
+- **The queue in four files** (S56): `jobs.c` (2,525 lines) split into
+  `jobs.c`, `jobs_files.c`, `jobs_run.c` and `jobs_batches.c`, whole
+  sections unchanged, with `jobs_internal.h`. No change in behaviour.
+
 ### The model cache — 2026-11-30
 
 - **Models stay loaded for inference** (S55, P79, capability
