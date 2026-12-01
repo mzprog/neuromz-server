@@ -894,7 +894,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
             int rows = ds->n_samples - first < bsz ? ds->n_samples - first : bsz, k, shape[NMZ_MAX_RANK + 1], rank = 1;
             const nmz_layer *l0 = nmz_net_layer(net, 0);
             nmz_tensor x = NMZ_TENSOR_EMPTY;
-            const nmz_tensor *y;
+            const nmz_tensor *y = NULL; /* (MSVC C4701: set only by a forward pass that succeeded) */
             shape[0] = rows;
             for (k = 0; k < l0->in_rank; k++) shape[rank++] = l0->in_shape[k];
             if (nmz_tensor_init(&x, rank, shape) != NMZ_OK) break;

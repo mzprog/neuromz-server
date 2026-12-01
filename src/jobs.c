@@ -1043,19 +1043,19 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     if (!device) device = g_srv.cfg.backend;
     if (strcmp(device, "auto") && strcmp(device, "cpu") && strcmp(device, "cuda"))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
+        return free(sets), api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
     { /* checked now, applied by the worker (S48) */
         const nmzp_val *gd = nmzp_get(req, "gpu_driver");
         nmz_gpu_driver d;
         if (gd && !nmzp_is_nil(gd) && (!nmzp_get_str(req, "gpu_driver") || nmz_gpu_driver_parse(nmzp_get_str(req, "gpu_driver"), &d) != NMZ_OK))
-            return api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn");
+            return free(sets), api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn");
     }
     if (!strcmp(device, "cuda") && !g_srv.cuda_usable)
-        return api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
+        return free(sets), api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
     if (!save) save = g_srv.cfg.default_save;
-    if (strcmp(save, "server") && strcmp(save, "client")) return api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
+    if (strcmp(save, "server") && strcmp(save, "client")) return free(sets), api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
     if (!strcmp(save, "server") ? !g_srv.cfg.allow_server : !g_srv.cfg.allow_client)
-        return api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
+        return free(sets), api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
     {
         long keep;
         if (work_keep_alive(req, project, u->name, &keep, e)) {
@@ -1081,7 +1081,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     max_epochs = settings_int(project, u->name, SET_MAX_EPOCHS);
     if (nmzp_get(nmzp_get(req, "options"), "epochs") && probe.max_epochs > max_epochs)
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", probe.max_epochs,
+        return free(sets), api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", probe.max_epochs,
                         project, max_epochs);
     if (!strcmp(device, "cuda")) {
         long gm = settings_int(project, u->name, SET_GPU_MINUTES);
@@ -1095,7 +1095,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
             over = gpu_exhausted(&probe_job);
             plat_unlock(&g_mu);
             if (over)
-                return api_fail(e, NMZP_E_BUDGET_EXCEEDED,
+                return free(sets), api_fail(e, NMZP_E_BUDGET_EXCEEDED,
                                 "today's GPU minutes (gpu_minutes_per_day %ld) are used up for %s or project %s: use device "
                                 "auto (the CPU) or wait for tomorrow (UTC)",
                                 gm, u->name, project);

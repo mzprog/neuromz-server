@@ -1120,10 +1120,17 @@ static void t_fuzz(int n) {
         }
         nmzp_buf_free(&b);
     }
-    {
+    { /* the fuzz's failed logins as root may lock root out for a moment (retry_after_s): ask again until it is over */
         req r;
-        begin(&r, "health");
-        alive = !strcmp(call_as(&g_root, &r, NULL), "ok");
+        const char *got = "";
+        int tries;
+        for (tries = 0; tries < 40 && !alive; tries++) {
+            if (tries) nmzp_sleep_ms(250);
+            begin(&r, "health");
+            got = call_as(&g_root, &r, NULL);
+            alive = !strcmp(got, "ok");
+        }
+        if (!alive) printf("  fuzz: the health request got %s\n", got);
     }
     CHECK(alive, "fuzz: %d mutated password handshakes and requests of the new operations, the server still answers", n);
 }

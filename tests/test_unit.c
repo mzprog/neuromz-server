@@ -276,6 +276,7 @@ static void test_private_files(void) {
     char dir[600], sub[700], file[700], f2[700], f3[700];
     int was = -1, opened = 0;
     FILE *f;
+    (void)opened; /* POSIX only (MSVC C4189) */
     snprintf(dir, sizeof dir, "test_unit_private");
     plat_join(sub, sizeof sub, dir, "sub");
     plat_join(file, sizeof file, dir, "tokens.conf");
