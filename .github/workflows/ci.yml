@@ -58,6 +58,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e # a failing command here only adds to the details
           out=""
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
@@ -105,6 +106,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e # a failing command here only adds to the details
           out=""
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
@@ -144,6 +146,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e # a failing command here only adds to the details
           out=""
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
@@ -195,6 +198,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e # a failing command here only adds to the details
           out=""
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
@@ -251,6 +255,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e # a failing command here only adds to the details
           out=""
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
