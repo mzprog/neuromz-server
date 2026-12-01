@@ -9,11 +9,13 @@
 # S25); a manual run may name another ref of the protocol (protocol_ref) to
 # try one.
 name: CI
+# Local checks are the rule (scripts/linux-check.sh and the Windows check): CI only shows visitors that a
+# release works. It runs on pushes to pre-release (fast-forwarded from 2.0.0-dev) and to the release branch
+# (main; master until it is renamed), on tags, and by hand; never on 2.0.0-dev.
 on:
   push:
-    branches: [2.0.0-dev, master] # development happens on 2.0.0-dev; master moves only at a release
+    branches: [pre-release, main, master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
     inputs:
       protocol_ref:
