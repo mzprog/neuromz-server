@@ -25,6 +25,10 @@
  *   - The GPU's release (S38) gives back the device copies of the cached
  *     nets first (nmz_net_release_device): their host copies stay, and
  *     the next GPU request uploads again.
+ *   - A job on the GPU has the card (S57): when it starts, the cached nets
+ *     give their device copies back the same way, and while any job
+ *     computes on the GPU a net that a GPU request gives back keeps no
+ *     device copy either, so cached models never squeeze a job's memory.
  *   - Access: the lookup comes after the request's project and role checks
  *     and the store's lookup, under the same project and name, so a cached
  *     net is only ever handed to a request that may read that model. */
@@ -47,6 +51,7 @@ static plat_mutex g_mu = PLAT_MUTEX_INIT;
 static plat_mutex g_devmu = PLAT_MUTEX_INIT; /* GPU memory given back: one at a time, never during the release */
 static mc_entry *g_list; /* most recently used first */
 static size_t g_bytes;   /* every entry's, busy ones included */
+static int g_gpu_jobs;   /* jobs computing on the GPU now: no cached net keeps a device copy meanwhile (S57) */
 static long long g_hits, g_misses, g_loads_s_ms, g_evicted;
 
 static size_t limit_bytes(void) { return (size_t)g_srv.cfg.model_cache_mb << 20; }
@@ -134,16 +139,18 @@ int mcache_load(const char *project, const char *name, const char *path, unsigne
 }
 
 void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
-    mc_entry **pp, *victims = NULL, **vt = &victims, *x = (mc_entry *)ref->entry, *mine = NULL;
+    mc_entry **pp, *victims = NULL, **vt = &victims, *x = (mc_entry *)ref->entry, *mine = NULL, *kept = NULL;
     double now = nmzp_clock();
     size_t bytes, limit = limit_bytes();
     unsigned long long current = 0;
+    int gpu = strcmp(ref->device, "cpu") != 0, dropped = 0;
     if (!net) return;
     /* the store's stamp now: a model written while this request computed is not kept */
     if (store_model_stamp(ref->project, ref->name, &current)) current = 0;
     /* a net the cache may keep only infers: its gradients and optimizer state go (GPT-2 small: 1.9 GiB -> 0.5) */
     if (ok && !x && mcache_enabled()) nmz_net_drop_training_state(net);
     bytes = nmz_net_host_bytes(net);
+    if (gpu) plat_lock(&g_devmu); /* a GPU net kept while a job runs gives its device copy back here (S57) */
     plat_lock(&g_mu);
     if (x) { /* an entry this request checked out */
         x->busy = 0;
@@ -156,6 +163,8 @@ void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
             for (pp = &g_list; *pp && *pp != x; pp = &(*pp)->next) {
             }
             if (*pp) unlink_entry(pp, &vt);
+        } else {
+            kept = x;
         }
     } else if (ok && mcache_enabled() && current == ref->stamp && bytes <= limit) {
         int dup = 0;
@@ -177,7 +186,13 @@ void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
             g_list = mine;
             g_bytes += bytes;
             net = NULL; /* the cache's now */
+            kept = mine;
         }
+    }
+    if (kept && kept->on_device && g_gpu_jobs > 0) { /* a job computes on the GPU: the host copy only (S57) */
+        nmz_net_release_device(kept->net);
+        kept->on_device = 0;
+        dropped = 1;
     }
     /* the bound: the least recently used idle entries go */
     while (g_bytes > limit) {
@@ -189,6 +204,10 @@ void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
         unlink_entry(last, &vt);
     }
     plat_unlock(&g_mu);
+    if (gpu) plat_unlock(&g_devmu);
+    if (dropped)
+        log_line(LOG_DEBUG, "mcache", "message=device_copy_released reason=gpu_job project=%s model=%s", ref->project,
+                 ref->name);
     if (net && !ref->entry) nmz_net_free(net); /* not kept */
     free_victims(victims, "bound");
     memset(ref, 0, sizeof *ref);
@@ -244,6 +263,40 @@ size_t mcache_release_device_begin(void) {
 }
 
 void mcache_release_device_end(void) { plat_unlock(&g_devmu); }
+
+/* a job starts on the GPU (jobs_run.c, on its thread, the cuda backend selected): the cached nets give their
+ * device copies back now, so the job has all the card that max_vram_mb allows (S57). Their host copies stay:
+ * the next GPU request uploads the parameters again, without reading the file. Until the job's
+ * mcache_gpu_job_end, a net that a GPU request gives back keeps no device copy either (mcache_done). A net in
+ * use now gives its copy back when its request ends. Returns the nets released; *freed_mb the library's GPU
+ * memory that went (-1 when it could not be read). */
+size_t mcache_gpu_job_begin(double *freed_mb) {
+    mc_entry *x;
+    size_t n = 0;
+    nmz_device_info di;
+    double before = -1, after = -1;
+    plat_lock(&g_devmu);
+    plat_lock(&g_mu);
+    g_gpu_jobs++;
+    for (x = g_list; x; x = x->next)
+        if (x->on_device && !x->busy) {
+            if (!n && nmz_backend_query("cuda", &di) == NMZ_OK) before = (double)di.mem_used;
+            nmz_net_release_device(x->net);
+            x->on_device = 0;
+            n++;
+        }
+    if (n && before >= 0 && nmz_backend_query("cuda", &di) == NMZ_OK) after = (double)di.mem_used;
+    plat_unlock(&g_mu);
+    plat_unlock(&g_devmu);
+    *freed_mb = before >= 0 && after >= 0 ? (before - after) / 1048576.0 : -1;
+    return n;
+}
+
+void mcache_gpu_job_end(void) {
+    plat_lock(&g_mu);
+    if (g_gpu_jobs > 0) g_gpu_jobs--;
+    plat_unlock(&g_mu);
+}
 
 void mcache_stats(nmzp_mw *w) {
     mc_entry *x;

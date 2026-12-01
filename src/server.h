@@ -263,6 +263,8 @@ void mcache_forget(const char *project, const char *name); /* name NULL: the who
 void mcache_idle_check(void);
 size_t mcache_release_device_begin(void);
 void mcache_release_device_end(void);
+size_t mcache_gpu_job_begin(double *freed_mb); /* a job starts on the GPU: the cached nets' device copies go (S57) */
+void mcache_gpu_job_end(void);
 void mcache_stats(nmzp_mw *w);
 void mcache_shutdown(void);
 

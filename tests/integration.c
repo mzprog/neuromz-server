@@ -2616,6 +2616,84 @@ static void t_gpu_released(void) {
     nmzp_val_free(again_all);
 }
 
+/* --------------- the model cache on the GPU (S55) and a GPU job beside a cached model (S57) */
+
+/* the library's GPU memory now, MiB (-1: not in the answer, e.g. a released GPU) */
+static double gpu_used_mb(void) {
+    nmzp_val *all = NULL;
+    const nmzp_val *c = cuda_item(&all);
+    double mb = -1;
+    if (!c || !nmzp_get_num(c, "memory_used_mb", &mb)) mb = -1;
+    nmzp_val_free(all);
+    return mb;
+}
+
+/* one predict of it-gc on the GPU: its outputs' bytes into out (n of them; 0 = failed), and where the net
+ * came from ("hit", "miss") into source */
+static size_t gc_predict(unsigned char *out, size_t cap, char *source, size_t sn) {
+    req r;
+    nmzp_val *v = NULL;
+    const unsigned char *b;
+    size_t n = 0;
+    int k;
+    begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", "it-gc");
+    nmzp_mw_kstr(&r.w, "device", "cuda");
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 64; k++) nmzp_mw_float(&r.w, 0.01 * (k % 13) - 0.06);
+    nmzp_mw_end_arr(&r.w);
+    snprintf(source, sn, "%s", "");
+    if (call(g_admin, &r, &v, NULL) == 0 && (b = nmzp_bin(nmzp_get(v, "outputs"), &n)) != NULL && n <= cap) {
+        memcpy(out, b, n);
+        snprintf(source, sn, "%s", nmzp_get_str(v, "model_cache") ? nmzp_get_str(v, "model_cache") : "?");
+    } else {
+        n = 0;
+    }
+    nmzp_val_free(v);
+    return n;
+}
+
+/* S55 on a real GPU: a cached net keeps its parameters on the device between requests (65 MiB here), the
+ * same outputs. S57: a GPU job starts by taking those device copies back (the log says so) and the host copy
+ * stays: the next GPU request is a hit again, uploads, and gives the same outputs. A release (S38) frees the
+ * device copy the same way. */
+static void t_gpu_cache(void) {
+    unsigned char o1[64], o2[64], o3[64], o4[64];
+    size_t n1, n2, n3, n4;
+    char s1[16], s2[16], s3[16], s4[16];
+    double u0, u1, u2, u3, el;
+    req r;
+    mc_create("it-gc", "64", "4096", "4096", "1:linear"); /* 17 M parameters: 65 MiB */
+    u0 = gpu_used_mb();
+    n1 = gc_predict(o1, sizeof o1, s1, sizeof s1);
+    n2 = gc_predict(o2, sizeof o2, s2, sizeof s2);
+    CHECK(n1 > 0 && !strcmp(s1, "miss") && n2 == n1 && !strcmp(s2, "hit") && !memcmp(o1, o2, n1),
+          "on the GPU: first from the file (%s), then from the cache (%s), the same outputs", s1, s2);
+    u1 = gpu_used_mb();
+    CHECK(u0 >= 0 && u1 - u0 >= 50, "the cached net's parameters stay on the GPU: %.1f -> %.1f MiB", u0, u1);
+    el = flat_job(1); /* it-flat-mlp on the GPU (t_gpu_flat) */
+    CHECK(el >= 0, "a GPU job beside the cached model succeeded");
+    CHECK(log_has("the model cache gave back the GPU copies of", "event=job"),
+          "the job's log line says the cached models' GPU copies went first");
+    u2 = gpu_used_mb();
+    CHECK(u2 >= 0 && u1 - u2 >= 50, "after the job the cached copy is off the GPU: %.1f -> %.1f MiB", u1, u2);
+    n3 = gc_predict(o3, sizeof o3, s3, sizeof s3);
+    CHECK(n3 == n1 && !strcmp(s3, "hit") && !memcmp(o1, o3, n1),
+          "the next GPU request is a hit (%s; the host copy, uploaded again), the same outputs", s3);
+    u3 = gpu_used_mb();
+    CHECK(u3 - u2 >= 50, "and its parameters are on the GPU again: %.1f -> %.1f MiB", u2, u3);
+    begin(&r, "server.release");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "server.release with a model cached on the GPU");
+    CHECK(log_has("message=released", "cached_models=1"), "the release gave back the cached model's GPU copy");
+    n4 = gc_predict(o4, sizeof o4, s4, sizeof s4);
+    CHECK(n4 == n1 && !strcmp(s4, "hit") && !memcmp(o1, o4, n1),
+          "after the release: a hit (%s), uploaded again, the same outputs", s4);
+    printf("gpu cache: library GPU memory %.1f MiB, %.1f with the cached net, %.1f after a GPU job, %.1f with it "
+           "uploaded again\n",
+           u0, u1, u2, u3);
+}
+
 /* ------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
@@ -2667,6 +2745,7 @@ int main(int argc, char **argv) {
         rc = t_gpu();
         if (rc != 77) {
             t_gpu_flat();
+            t_gpu_cache();
             t_gpu_released();
         }
         proc_stop(&g_proc);

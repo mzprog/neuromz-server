@@ -300,6 +300,20 @@ void run_job(job *j) {
     snprintf(j->device, sizeof j->device, "%s", used);
     if (on_gpu) g_running_gpu++;
     plat_unlock(&g_mu);
+    if (on_gpu) { /* the job has the card: the cached models' GPU copies go first, their host copies stay (S57) */
+        double freed = -1;
+        size_t nets = mcache_gpu_job_begin(&freed);
+        if (nets) {
+            char msg[256];
+            if (freed >= 0)
+                snprintf(msg, sizeof msg, "the model cache gave back the GPU copies of %zu cached model(s), %.1f MiB, "
+                         "before the job (their host copies stay)", nets, freed);
+            else
+                snprintf(msg, sizeof msg, "the model cache gave back the GPU copies of %zu cached model(s) before the job "
+                         "(their host copies stay)", nets);
+            log_line(LOG_INFO, "job", "id=%s message=%s", j->id, log_quote(msg));
+        }
+    }
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
         goto failed;
     tm_model = nmzp_clock();
@@ -506,6 +520,7 @@ done:
         }
         plat_cond_broadcast(&g_work);
         plat_unlock(&g_mu);
+        mcache_gpu_job_end();
     }
     work_device_done();
     for (k = 0; parts && k < n_parts; k++) nmz_dataset_free(parts[k]);
