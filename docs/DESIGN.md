@@ -896,6 +896,62 @@ S56. **The queue in four files.** `jobs.c` had grown to 2,525 lines. It
     other files keep the flat `src/` (the library's layout is its
     decision 219). Tested: GCC and Clang, every server suite.
 
+### The model cache on the GPU, checked on Windows (2026-12-01)
+
+S57. **A job on the GPU has the card: the cached models give their GPU
+    copies back when it starts.** S55's cache keeps a net used on the GPU
+    there between requests: GPT-2 small holds 482.6 MiB of the card for
+    as long as it stays cached (30 minutes by default), and the library
+    counts it against `max_vram_mb`. A training job that needs most of the
+    card then failed with `out_of_memory` beside a model nobody was using.
+    Now a job that runs on the GPU first calls `mcache_gpu_job_begin`: the
+    idle cached nets give their device copies back
+    (`nmz_net_release_device`, as the GPU's release does, S55), their host
+    copies stay, and the job's log line says so (`event=job id=jN
+    message="the model cache gave back the GPU copies of N cached
+    model(s), M MiB, before the job (their host copies stay)"`). Until the
+    job ends (`mcache_gpu_job_end`), a net that a GPU request gives back
+    keeps no device copy either (a request computing when the job starts
+    gives its copy back when it ends), so a request during a job uploads
+    its parameters, computes and frees them, as before S55. Always, rather
+    than only when the job's memory needs it: what a job will hold is not
+    known before it allocates (its activations, the backward's buffers,
+    cuBLAS's and cuDNN's workspaces), and the cost is one upload at the next
+    GPU request, without reading the file (GPT-2 small: its first token
+    after 0.12 s, against 0.006–0.009 s with its copy on the GPU and 5.2 s
+    from the file). The lock order is S55's (`g_devmu`, then the cache's
+    lock); a GPU request's give-back now takes `g_devmu` too, which only
+    orders it with the other device frees.
+    Tested: `t_gpu_cache` (the GPU test, `--gpu`): a cached net's 65 MiB stay
+    on the GPU between two requests with the same outputs; a GPU job
+    beside it logs the line, the library's GPU memory drops by those 65 MiB,
+    the next request is a hit (uploaded again) with the same outputs; a
+    release frees them the same way (S55 on a real GPU). Measured on the
+    GTX 1660 Ti with `max_vram_mb = 5000`: an MLP 512-4096×4-1 trained at
+    batch 15,360 needs 4,769 MiB alone. Beside GPT-2 cached on the GPU
+    (488 MiB held) it failed with `out_of_memory` (94.5 MiB of the device
+    free); now its line says 483.8 MiB went back, it runs at its 4,769 MiB,
+    and GPT-2 stays cached (the next request a hit, the same text). A
+    GPT-2 request while a job of 2.9 GB runs: the library held 2,934 MiB
+    before it and 2,890 after it (3,417 and 3,421 before this change:
+    GPT-2's copy stayed beside the job).
+
+S58. **The GPU's release counts what the cached models gave back, and
+    nothing may keep the context.** S55 gives the cached nets' device
+    copies back before `nmz_backend_release_idle`, which then counted only
+    what was left: with GPT-2 cached, `neuromz release` said "4.0 MiB given
+    back" for 487.1. The release now adds what the cached copies gave back
+    (the library's `mem_used` before and after them) to `freed_mb`, and its
+    log line has `cached_mb`. It also found that the release was not one:
+    the library resets the device (and frees the CUDA context) only when
+    no tensor holds device memory, and a cached GPT-2 kept 0.2 MiB, its
+    head's unused bias (fixed in the library, decision 220). The server
+    process kept 68.8 MiB of the card through every "release"; now 0.0. A
+    release that leaves anything held logs a warning (`message="released,
+    but tensors still hold GPU memory: …"`). Tested: `t_gpu_cache` checks
+    that the release's `freed_mb` includes the cached copy and that
+    `held_mb` is 0.
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered

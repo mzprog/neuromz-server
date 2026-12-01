@@ -2,7 +2,7 @@
 
 All notable changes to neuromz-server. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The protocol it
-speaks has its own number (wire protocol 2,
+speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
 ## Unreleased (2.0.0-dev)
@@ -13,6 +13,33 @@ development snapshots: their tags and GitHub releases were withdrawn on
 repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (the HTTP stage, which counts as no protocol version), 0.2 the first
 server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
+
+### The model cache on the GPU, the Windows check — 2026-12-01
+
+- **A job on the GPU has the card** (S57): when a job starts on the GPU,
+  the model cache gives back its models' GPU copies (their host copies
+  stay; the next GPU request uploads them again without reading the
+  file), and while a job computes on the GPU a model given back by a GPU
+  request keeps no GPU copy. Before, GPT-2 small cached on the GPU held
+  482.6 MiB of `max_vram_mb` for up to 30 minutes, and a job that needed
+  most of the card failed with `out_of_memory`. The job's log line says
+  how many models and MiB went. Tested by the GPU test's `t_gpu_cache`,
+  which also checks S55 on a real GPU (the release frees a cached model's
+  GPU copy, the next request is a hit with the same outputs). Measured:
+  a job needing 4,769 MiB of the 5,000 failed beside a cached GPT-2 and
+  now runs.
+- **The GPU's release is a release again with GPT-2 cached** (S58, the
+  library's decision 220): 0.2 MiB of GPT-2's unused head bias kept the
+  CUDA context (68.8 MiB of the card) through every release; now nothing
+  stays. The release also counts the cached copies it gives back
+  (`freed_mb`: 487.1 MiB with GPT-2, where it said 4.0) and logs
+  `cached_mb`, and it warns if anything is still held.
+- **Windows:** `--install-service` now says `sc.exe start NeuroMZServer`
+  (in Windows PowerShell `sc` is `Set-Content`), and the README's
+  `sc stop` is `sc.exe stop`. The README gives the `icacls` line that keeps
+  the tokens file to SYSTEM, the Administrators and the server's account
+  (the server does not change permissions, and `%ProgramData%` is
+  readable by every local user).
 
 ### The source layout — 2026-12-01
 
