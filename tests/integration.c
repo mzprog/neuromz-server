@@ -2534,6 +2534,7 @@ static int dacl_open(const wchar_t *wp, int *protected_dacl) {
     BYTE tokbuf[256];
     PSID user, sys = NULL, adm = NULL;
     HANDLE tok;
+    DWORD got;
     int open = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return -1;
     if (!GetTokenInformation(tok, TokenUser, tokbuf, sizeof tokbuf, &len)) {
@@ -2545,8 +2546,11 @@ static int dacl_open(const wchar_t *wp, int *protected_dacl) {
     AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sys);
     AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adm);
     memset(&info, 0, sizeof info);
-    if (!sys || !adm || GetNamedSecurityInfoW(wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL,
-                                              &sd) != ERROR_SUCCESS) {
+    got = sys && adm ? GetNamedSecurityInfoW(wp, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd)
+                     : ERROR_INVALID_PARAMETER;
+    if (got == ERROR_FILE_NOT_FOUND || got == ERROR_PATH_NOT_FOUND) {
+        open = -2; /* gone since it was listed: an atomic replace's temporary file, renamed meanwhile */
+    } else if (got != ERROR_SUCCESS) {
         open = -1;
     } else if (!dacl || !GetAclInformation(dacl, &info, sizeof info, AclSizeInformation)) {
         open = 1;
@@ -2570,6 +2574,7 @@ static int dacl_open(const wchar_t *wp, int *protected_dacl) {
 
 static void check_private(const wchar_t *wp, int want_protected) {
     int prot = 0, o = dacl_open(wp, &prot);
+    if (o == -2) return; /* no longer there (a job's .tmp renamed while the folder was walked) */
     g_dacls++;
     if (o != 0 || (want_protected && !prot)) {
         g_open_files++;
