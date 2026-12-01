@@ -62,6 +62,7 @@ FILE *plat_fopen(const char *path, const char *mode);
 FILE *plat_fopen_shared(const char *path, const char *mode); /* another thread may delete it meanwhile ("wb", "r+b", "rb") */
 int plat_mkdirs(const char *path);                /* every missing level; 0 = ok */
 int plat_remove(const char *path);                /* a file; 0 = ok or absent */
+int plat_rmdir(const char *path);                 /* an empty directory; 0 = ok or absent */
 int plat_rename_replace(const char *from, const char *to); /* atomic replace; 0 = ok */
 char **plat_utf8_args(int argc, char **argv);    /* main()'s arguments in UTF-8 (Windows: from the wide command line) */
 int plat_exists(const char *path);                /* a regular file */

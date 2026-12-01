@@ -223,6 +223,44 @@ static void test_paths(void) {
     plat_remove("test_unit_outside.csv");
 }
 
+/* files deeper than Windows' MAX_PATH (260 characters): directories made, a file written (a temporary name and
+ * a replace), read, listed, renamed and removed. The partial file of an upload (S43) has a name of 100 characters
+ * and more, so a server or a test run in a deep directory met the limit ("cannot write the upload's bytes"). */
+static void count_part(const char *name, void *user) {
+    (void)name;
+    (*(int *)user)++;
+}
+
+static void test_long_paths(void) {
+    char dir[1024], file[1100], moved[1100], cwd_dir[600];
+    size_t n = 0;
+    int found = 0;
+    char *text;
+    snprintf(cwd_dir, sizeof cwd_dir, "test_unit_long");
+    snprintf(dir, sizeof dir, "%s", cwd_dir);
+    while (strlen(dir) < 300) {
+        size_t k = strlen(dir);
+        snprintf(dir + k, sizeof dir - k, "%cdirectory-of-forty-characters-0123456789", PLAT_SEP);
+    }
+    CHECK(plat_mkdirs(dir) == 0 && plat_is_dir(dir));
+    plat_join(file, sizeof file, dir, "project+user+a-dataset-name+0123456789abcdef0123456789abcdef.part");
+    CHECK(plat_write_file(file, "1,2,3\n", 6) == 0 && plat_exists(file) && plat_file_size(file) == 6);
+    text = plat_read_file(file, 100, &n);
+    CHECK(text && n == 6 && !strcmp(text, "1,2,3\n"));
+    free(text);
+    plat_list_dir(dir, ".part", count_part, &found);
+    CHECK(found == 1);
+    plat_join(moved, sizeof moved, dir, "moved.csv");
+    CHECK(plat_rename_replace(file, moved) == 0 && plat_exists(moved) && !plat_exists(file));
+    CHECK(plat_remove(moved) == 0 && !plat_exists(moved));
+    printf("  long paths: a %zu-character directory\n", strlen(dir));
+    while (strlen(dir) > strlen(cwd_dir)) { /* the directories go too */
+        CHECK(plat_rmdir(dir) == 0);
+        plat_dirname(dir);
+    }
+    CHECK(plat_rmdir(cwd_dir) == 0 && !plat_is_dir(cwd_dir));
+}
+
 /* ------------------------------------------- settings, retention, quotas, the queue */
 
 /* a request as conn.c makes one: op and arguments from an encoded map */
@@ -494,6 +532,7 @@ int main(void) {
     test_config();
     test_auth();
     test_paths();
+    test_long_paths();
     test_settings_queue();
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

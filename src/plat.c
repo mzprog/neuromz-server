@@ -179,11 +179,37 @@ static int narrow(const wchar_t *w, char *out, size_t n) {
     int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL);
     return k > 0 ? 0 : -1;
 }
+
+/* a path for the file API: one whose full form has 240 characters or more gets the extended-length prefix
+ * (\\?\, or \\?\UNC\ on a share), so a deep directory does not meet MAX_PATH (260 characters, 248 for a
+ * directory): an upload's partial file alone has a name of 100 and more (project+user+name+sha256+size,
+ * S43). GetFullPathNameW makes the path absolute with backslashes first, as the prefix needs (it turns
+ * the API's own normalisation off). Shorter paths are passed as they are. */
+static wchar_t *wpath(const char *path) {
+    wchar_t *w = wide(path), *full, *out;
+    DWORD n, k;
+    size_t fl;
+    if (!w || !wcsncmp(w, L"\\\\?\\", 4)) return w;
+    if ((n = GetFullPathNameW(w, 0, NULL, NULL)) == 0 || !(full = malloc((size_t)n * sizeof *full))) return w;
+    k = GetFullPathNameW(w, n, full, NULL);
+    fl = k > 0 && k < n ? wcslen(full) : 0;
+    if (fl >= 240 && (out = malloc((fl + 8) * sizeof *out)) != NULL) {
+        int unc = full[0] == L'\\' && full[1] == L'\\';
+        const wchar_t *pre = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+        size_t pl = wcslen(pre), skip = unc ? 2 : 0;
+        memcpy(out, pre, pl * sizeof *out);
+        memcpy(out + pl, full + skip, (fl - skip + 1) * sizeof *out);
+        free(w);
+        w = out;
+    }
+    free(full);
+    return w;
+}
 #endif
 
 FILE *plat_fopen(const char *path, const char *mode) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path), *wm = wide(mode);
+    wchar_t *wp = wpath(path), *wm = wide(mode);
     FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
     free(wp);
     free(wm);
@@ -201,7 +227,7 @@ FILE *plat_fopen(const char *path, const char *mode) {
  * Windows 10 1809, else when the last handle closes) and its bytes when the last handle closes. */
 FILE *plat_fopen_shared(const char *path, const char *mode) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path);
+    wchar_t *wp = wpath(path);
     int wr = mode[0] == 'w' || strchr(mode, '+') != NULL, fd;
     HANDLE h;
     FILE *f;
@@ -225,7 +251,7 @@ FILE *plat_fopen_shared(const char *path, const char *mode) {
 
 int plat_is_dir(const char *path) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path);
+    wchar_t *wp = wpath(path);
     DWORD a = wp ? GetFileAttributesW(wp) : INVALID_FILE_ATTRIBUTES;
     free(wp);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
@@ -248,7 +274,7 @@ int plat_ftruncate(FILE *f, long long n) {
 /* the last modification, seconds since 1970 (-1 if absent) */
 long long plat_file_mtime(const char *path) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path);
+    wchar_t *wp = wpath(path);
     WIN32_FILE_ATTRIBUTE_DATA a;
     BOOL ok;
     ULARGE_INTEGER t;
@@ -267,7 +293,7 @@ long long plat_file_mtime(const char *path) {
 
 int plat_exists(const char *path) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path);
+    wchar_t *wp = wpath(path);
     DWORD a = wp ? GetFileAttributesW(wp) : INVALID_FILE_ATTRIBUTES;
     free(wp);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
@@ -279,7 +305,7 @@ int plat_exists(const char *path) {
 
 static int mkdir1(const char *path) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path);
+    wchar_t *wp = wpath(path);
     BOOL ok = wp ? CreateDirectoryW(wp, NULL) : FALSE;
     DWORD e = GetLastError();
     free(wp);
@@ -311,7 +337,7 @@ int plat_mkdirs(const char *path) {
 
 int plat_remove(const char *path) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path);
+    wchar_t *wp = wpath(path);
     BOOL ok = wp ? DeleteFileW(wp) : FALSE;
     DWORD e = GetLastError();
     free(wp);
@@ -321,9 +347,21 @@ int plat_remove(const char *path) {
 #endif
 }
 
+int plat_rmdir(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wpath(path);
+    BOOL ok = wp ? RemoveDirectoryW(wp) : FALSE;
+    DWORD e = GetLastError();
+    free(wp);
+    return ok || e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? 0 : -1;
+#else
+    return rmdir(path) == 0 || errno == ENOENT ? 0 : -1;
+#endif
+}
+
 int plat_rename_replace(const char *from, const char *to) {
 #if defined(_WIN32)
-    wchar_t *wf = wide(from), *wt = wide(to);
+    wchar_t *wf = wpath(from), *wt = wpath(to);
     BOOL ok = FALSE;
     int tries;
     /* a reader holding the target open makes the replace fail for a moment: retry (2 s at most) */
@@ -434,7 +472,7 @@ int plat_list_dir(const char *dir, const char *suffix, void (*fn)(const char *na
     WIN32_FIND_DATAW fd;
     HANDLE h;
     if (plat_join(pattern, sizeof pattern, dir, "*")) return -1;
-    if (!(wp = wide(pattern))) return -1;
+    if (!(wp = wpath(pattern))) return -1;
     h = FindFirstFileW(wp, &fd);
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -471,7 +509,7 @@ int plat_join(char *out, size_t n, const char *dir, const char *name) {
 
 int plat_realpath(const char *path, char *out, size_t n) {
 #if defined(_WIN32)
-    wchar_t *wp = wide(path), full[1024];
+    wchar_t *wp = wpath(path), full[1024];
     HANDLE h;
     DWORD k;
     if (!wp) return -1;
