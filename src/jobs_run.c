@@ -313,6 +313,7 @@ void run_job(job *j) {
                          "(their host copies stay)", nets);
             log_line(LOG_INFO, "job", "id=%s message=%s", j->id, log_quote(msg));
         }
+        nmz_backend_thread_peak_reset(); /* the job's GPU memory peak counts from here (S63) */
     }
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
         goto failed;
@@ -465,10 +466,8 @@ void run_job(job *j) {
         plat_unlock(&g_mu);
         goto done;
     }
-    if (on_gpu) {
-        nmz_device_info di;
-        if (nmz_backend_info(&di) == NMZ_OK) j->gpu_peak_mb = di.mem_peak / 1048576.0;
-    }
+    if (on_gpu) /* this job's own: its thread's tensors at most (library 222), not the server's peak since it started */
+        j->gpu_peak_mb = (double)nmz_backend_thread_peak() / 1048576.0;
     /* where the result goes (PROTOCOL.md §14) */
     if (j->batches_done > 0) {
         int created = 0;

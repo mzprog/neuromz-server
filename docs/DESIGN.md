@@ -1032,6 +1032,23 @@ S62. **A refused request leaves the cached model cached.** The program
     computing still drops it. Tested in `t_model_cache` (a refused stream,
     then a generate: a hit).
 
+S63. **A job's GPU memory is its own.** The job's "GPU memory at most"
+    (`gpu_memory_peak_mb`) was the library's `mem_peak`, the process's
+    highest use since it started: every job after a large one reported
+    the large one's figure. The job's thread now resets the library's
+    per-thread peak (decision 222) when it starts on the GPU (after the
+    cached models gave their copies back, S57) and reads it at the end:
+    its own tensors and resident data at most, other jobs and the
+    backend's workspaces not included. GPU only: checked on the Windows
+    machine.
+
+S64. **A released GPU says why.** After an explicit `release`, the
+    program's `show device` said "released after 5 idle minutes": it only
+    knew `released`. `holding` now has `release_reason` (`"idle"` or
+    `"request"`) and `released_s` (PROTOCOL P81), and the program words
+    each case; an older server's is just "released". Tested in
+    `t_gpu_released` (GPU test).
+
 ## Deferred
 
 TLS (protocol decision P25: an SSH tunnel or a VPN for now); locks kept across restarts; windows gathered

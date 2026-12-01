@@ -338,6 +338,7 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
 static plat_mutex g_gmu = PLAT_MUTEX_INIT;
 static int g_gpu_active, g_gpu_released, g_gpu_started, g_have_snap;
 static double g_gpu_last, g_keep_until, g_released_at;
+static char g_released_why[16]; /* "idle" or "request" (server.release): holding.release_reason (S64) */
 static long long g_freed_total;
 static nmz_device_info g_snap;
 static NMZS_TLS int t_on_gpu;
@@ -478,6 +479,7 @@ static int release_locked(const char *why, size_t *freed, size_t *held) {
     *freed += cached;
     g_gpu_released = 1;
     g_released_at = nmzp_clock();
+    snprintf(g_released_why, sizeof g_released_why, "%s", strcmp(why, "idle") ? "request" : "idle");
     g_freed_total += (long long)*freed;
     g_states_logged = 0; /* the release took every per-thread state */
     log_line(LOG_INFO, "gpu",
@@ -528,6 +530,10 @@ int work_gpu_state(nmzp_mw *w, nmz_device_info *snap) {
     released = g_gpu_released;
     if (snap && g_have_snap) *snap = g_snap;
     nmzp_mw_kbool(w, "released", g_gpu_released);
+    if (g_gpu_released && g_released_why[0]) { /* why and when (S64): `release` was reported as an idle release */
+        nmzp_mw_kstr(w, "release_reason", g_released_why);
+        nmzp_mw_kfloat(w, "released_s", now - g_released_at);
+    }
     nmzp_mw_kint(w, "idle_release_minutes", g_srv.cfg.gpu_idle_release_minutes);
     nmzp_mw_kint(w, "in_use", g_gpu_active > jobs_running_on_gpu() ? g_gpu_active : jobs_running_on_gpu());
     if (g_gpu_started && !g_gpu_released && g_gpu_active == 0) {

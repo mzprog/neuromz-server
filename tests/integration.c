@@ -2819,6 +2819,9 @@ static void t_gpu_released(void) {
     rel = cuda_item(&rel_all);
     CHECK(rel && nmzp_get_bool(nmzp_get(rel, "holding"), "released", &released) && released, "the GPU is released");
     CHECK(rel && nmzp_is_nil(nmzp_get(rel, "memory_free_mb")), "the answer is the released one (memory_free_mb nil)");
+    CHECK(rel && nmzp_get_str(nmzp_get(rel, "holding"), "release_reason") &&
+              !strcmp(nmzp_get_str(nmzp_get(rel, "holding"), "release_reason"), "request"),
+          "released by the request, and it says so (S64; not an idle release)");
     CHECK(rel && live && same_str(nmzp_get_str(rel, "gpu_driver"), nmzp_get_str(live, "gpu_driver")),
           "released: the GPU driver %s, as live (%s)", rel ? nmzp_get_str(rel, "gpu_driver") : "?",
           live ? nmzp_get_str(live, "gpu_driver") : "?");

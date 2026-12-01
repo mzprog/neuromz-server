@@ -64,6 +64,9 @@ server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
 - **Wording**: "1 job is waiting already" (not "1 jobs are"), "the job
   j3 has succeeded" (not "is succeeded"), and the other counts of jobs and
   rows that can be one.
+- **A job's GPU memory peak is its own** (S63; it was the server's highest
+  since it started), and **a released GPU says why** (S64:
+  `release_reason`, `released_s` in `holding`).
 - Test `test_long_paths` no longer shadows `user` (GCC `-Wshadow`); the
   integration test's `log_has` now finds a line right after another match.
 
