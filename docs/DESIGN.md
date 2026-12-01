@@ -2,10 +2,11 @@
 
 Why the reference server of the
 [NeuroMZ protocol](https://github.com/mzprog/neuromz-protocol) is built the
-way it is. The protocol's own decisions are P1–P42 in
+way it is. The protocol's own decisions are P1–P79 in
 [its DESIGN](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/docs/DESIGN.md)
-(P18–P37, P42, P44 and P45: the NeuroMZ protocol, protocol 1, which this
-server speaks; there is no HTTP any more); the library's are 1–172 in
+(P1–P17: the HTTP stage, replaced or carried over; from P18 on, the NeuroMZ
+protocol, protocol 1, which this server speaks; there is no HTTP any more);
+the library's are 1–219 in
 [neuromz/docs/DESIGN.md](https://github.com/mzprog/neuromz/blob/2.0.0-dev/docs/DESIGN.md)
 (158: threads; 159: models described in words; 160: stopping). Decisions
 here are S1, S2, …; the code refers to them. S22–S27 are shared by every NeuroMZ
@@ -25,7 +26,7 @@ protocol version).
    │ api.c     the operations: validate → run → answer            │
    │   ├─ store.c   models_dir / datasets_dir (atomic files)      │
    │   ├─ work.c    every library call; a net per request        │
-   │   └─ jobs.c    queue → max_concurrent workers → events       │
+   │   └─ jobs*.c   queue → max_concurrent workers → events       │
    │ config.c  schema: defaults < file < env < flags              │
    │ auth.c  log.c  plat.c (Win32 / POSIX)  service.c (Windows)   │
    └────────────────┬─────────────────────────────────────────────┘
@@ -78,8 +79,9 @@ S5. **Configuration: one schema, four layers, provenance.** Every key is
     (`NEUROMZ_SERVER_<SECTION>_<KEY>`), the flags (`--set section.key=v`
     and the short ones), the validation, `--print-config` and
     `--example-config` all read that table, so they cannot disagree; the
-    committed `dist/server.conf.example` is tested to be what the program
-    prints. Precedence defaults < file < environment < flags, as in most
+    committed `dist/server.conf.example` is what the program prints, and
+    the tests check that it loads and that the printed file gives the
+    defaults. Precedence defaults < file < environment < flags, as in most
     daemons; each value remembers where it came from. Default paths:
     Linux `/etc/neuromz/server.conf`, then `~/.config/neuromz/server.conf`;
     Windows `%ProgramData%\NeuroMZ\server.conf`; state under
@@ -150,6 +152,7 @@ S11. **A net per request.** Inference loads the model file into a net of
     file is the single source of truth, and a job writing a new version
     cannot disturb a prediction in flight. Loading costs milliseconds for
     the models NeuroMZ trains; a cache is deferred until it matters.
+    *(Since S55, recently used nets stay loaded for inference.)*
 
 S12. **GPU memory: a shared cap, and a second chance alone.** The
     library's GPU memory limit (`max_vram_mb`, or what was free at start)
@@ -320,7 +323,7 @@ S25. **The repositories pin each other by full commit SHA.** Every
 
 S26. **Platform code stays in the portability layers; nothing depends on
     Python.** Code that differs between operating systems lives only in each
-    repository's portability layer: the library's `src/platform.c` (file
+    repository's portability layer: the library's `src/platform/platform.c` (file
     names, the process-wide lock, loading shared libraries such as cuBLAS),
     the program's `src/platform.c`, the protocol's `src/sock.c` (sockets,
     randomness, sleeping, clocks) and the server's `src/plat.c` (with
