@@ -59,18 +59,20 @@ jobs:
         shell: bash
         run: |
           set +e # a failing command here only adds to the details
-          out=""
+          # portable to macOS's bash 3.2 and BSD tools: the details go to a file, sed and awk encode it
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
-            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
-            t=""
-            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
-              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
-            fi
-            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
-          done
-          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
-          echo "::error title=failure details::${out:0:60000}"
+            echo "[$d] build:"
+            cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25
+            l="$d/Testing/Temporary/LastTest.log"
+            [ -f "$l" ] || continue
+            echo "[$d] failed tests (their FAIL lines, then their last 40 lines of output):"
+            awk '/^[0-9]+\/[0-9]+ Test(ing)?: /{n=0; name=$0} {buf[n++]=$0}
+                 /^Test Failed|Timeout/{print name; for (i = 0; i < n; i++) if (buf[i] ~ /^FAIL|Sanitizer|runtime error|stopped|refus/) print buf[i]
+                   print "  ..."; for (i = (n > 40 ? n - 40 : 0); i < n; i++) print buf[i]}' "$l" | head -200
+          done >failure-details.txt 2>&1
+          msg=$(sed 's/%/%25/g; s/\r//g' failure-details.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
+          echo "::error title=failure details::$msg"
 
   sanitize:
     name: Linux ${{ matrix.cc }} ASan + UBSan (and fuzzing)
@@ -107,18 +109,20 @@ jobs:
         shell: bash
         run: |
           set +e # a failing command here only adds to the details
-          out=""
+          # portable to macOS's bash 3.2 and BSD tools: the details go to a file, sed and awk encode it
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
-            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
-            t=""
-            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
-              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
-            fi
-            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
-          done
-          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
-          echo "::error title=failure details::${out:0:60000}"
+            echo "[$d] build:"
+            cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25
+            l="$d/Testing/Temporary/LastTest.log"
+            [ -f "$l" ] || continue
+            echo "[$d] failed tests (their FAIL lines, then their last 40 lines of output):"
+            awk '/^[0-9]+\/[0-9]+ Test(ing)?: /{n=0; name=$0} {buf[n++]=$0}
+                 /^Test Failed|Timeout/{print name; for (i = 0; i < n; i++) if (buf[i] ~ /^FAIL|Sanitizer|runtime error|stopped|refus/) print buf[i]
+                   print "  ..."; for (i = (n > 40 ? n - 40 : 0); i < n; i++) print buf[i]}' "$l" | head -200
+          done >failure-details.txt 2>&1
+          msg=$(sed 's/%/%25/g; s/\r//g' failure-details.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
+          echo "::error title=failure details::$msg"
 
   windows:
     name: Windows MSVC
@@ -147,18 +151,20 @@ jobs:
         shell: bash
         run: |
           set +e # a failing command here only adds to the details
-          out=""
+          # portable to macOS's bash 3.2 and BSD tools: the details go to a file, sed and awk encode it
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
-            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
-            t=""
-            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
-              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
-            fi
-            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
-          done
-          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
-          echo "::error title=failure details::${out:0:60000}"
+            echo "[$d] build:"
+            cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25
+            l="$d/Testing/Temporary/LastTest.log"
+            [ -f "$l" ] || continue
+            echo "[$d] failed tests (their FAIL lines, then their last 40 lines of output):"
+            awk '/^[0-9]+\/[0-9]+ Test(ing)?: /{n=0; name=$0} {buf[n++]=$0}
+                 /^Test Failed|Timeout/{print name; for (i = 0; i < n; i++) if (buf[i] ~ /^FAIL|Sanitizer|runtime error|stopped|refus/) print buf[i]
+                   print "  ..."; for (i = (n > 40 ? n - 40 : 0); i < n; i++) print buf[i]}' "$l" | head -200
+          done >failure-details.txt 2>&1
+          msg=$(sed 's/%/%25/g; s/\r//g' failure-details.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
+          echo "::error title=failure details::$msg"
 
   cuda-linux:
     name: Linux CUDA ${{ matrix.cuda }} (compile; tests without a GPU)
@@ -199,18 +205,20 @@ jobs:
         shell: bash
         run: |
           set +e # a failing command here only adds to the details
-          out=""
+          # portable to macOS's bash 3.2 and BSD tools: the details go to a file, sed and awk encode it
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
-            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
-            t=""
-            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
-              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
-            fi
-            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
-          done
-          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
-          echo "::error title=failure details::${out:0:60000}"
+            echo "[$d] build:"
+            cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25
+            l="$d/Testing/Temporary/LastTest.log"
+            [ -f "$l" ] || continue
+            echo "[$d] failed tests (their FAIL lines, then their last 40 lines of output):"
+            awk '/^[0-9]+\/[0-9]+ Test(ing)?: /{n=0; name=$0} {buf[n++]=$0}
+                 /^Test Failed|Timeout/{print name; for (i = 0; i < n; i++) if (buf[i] ~ /^FAIL|Sanitizer|runtime error|stopped|refus/) print buf[i]
+                   print "  ..."; for (i = (n > 40 ? n - 40 : 0); i < n; i++) print buf[i]}' "$l" | head -200
+          done >failure-details.txt 2>&1
+          msg=$(sed 's/%/%25/g; s/\r//g' failure-details.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
+          echo "::error title=failure details::$msg"
 
   cuda-windows:
     name: Windows MSVC CUDA ${{ matrix.cuda }} (compile; tests without a GPU)
@@ -256,15 +264,17 @@ jobs:
         shell: bash
         run: |
           set +e # a failing command here only adds to the details
-          out=""
+          # portable to macOS's bash 3.2 and BSD tools: the details go to a file, sed and awk encode it
           for d in build server-build build-pkg; do
             [ -f "$d/CMakeCache.txt" ] || continue
-            b=$(cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25)
-            t=""
-            if [ -f "$d/Testing/Temporary/LastTestsFailed.log" ]; then
-              t=$(ctest --test-dir "$d" -C Release --rerun-failed --output-on-failure 2>&1 | grep -E -v "^ *[0-9]+: (ok|PASS) " | tail -60)
-            fi
-            out="$out[$d] build:%0A$b%0A[$d] tests:%0A$t%0A"
-          done
-          out="${out//'%'/'%25'}"; out="${out//'%250A'/'%0A'}"; out="${out//$'\r'/}"; out="${out//$'\n'/'%0A'}"
-          echo "::error title=failure details::${out:0:60000}"
+            echo "[$d] build:"
+            cmake --build "$d" --config Release 2>&1 | grep -E -i "error|undefined reference|unresolved|warning:" | head -25
+            l="$d/Testing/Temporary/LastTest.log"
+            [ -f "$l" ] || continue
+            echo "[$d] failed tests (their FAIL lines, then their last 40 lines of output):"
+            awk '/^[0-9]+\/[0-9]+ Test(ing)?: /{n=0; name=$0} {buf[n++]=$0}
+                 /^Test Failed|Timeout/{print name; for (i = 0; i < n; i++) if (buf[i] ~ /^FAIL|Sanitizer|runtime error|stopped|refus/) print buf[i]
+                   print "  ..."; for (i = (n > 40 ? n - 40 : 0); i < n; i++) print buf[i]}' "$l" | head -200
+          done >failure-details.txt 2>&1
+          msg=$(sed 's/%/%25/g; s/\r//g' failure-details.txt | awk '{printf "%s%%0A", $0}' | cut -c1-60000)
+          echo "::error title=failure details::$msg"

@@ -14,6 +14,15 @@ repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (the HTTP stage, which counts as no protocol version), 0.2 the first
 server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
 
+### The Linux check of the CUDA module — 2026-12-02
+
+- The library at d256498: GCC builds the CUDA loader again (decision 224's
+  Linux review) and `libneuromz_cuda.so` exports its two entry points
+  only. The Linux packages (the program's DESIGN C45) carry the server
+  with the program, and its systemd unit for `/opt/neuromz`.
+- CI's failure details work under macOS's bash 3.2; the README badge shows
+  `master`, the release branch.
+
 ### One server for the CPU and the GPU; the Windows check of the last items — 2026-12-01
 
 - **The server links nothing of CUDA** (S67, the library's decision 224):
