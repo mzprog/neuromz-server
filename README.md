@@ -14,8 +14,8 @@ server has no HTTP at all. It listens on port 6769 by default (N-R-M-Z on
 a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
-NeuroMZ is in active development, with no releases yet (the version is
-`2.0.0-dev`; development happens on the `2.0.0-dev` branch).
+This is neuromz-server 2.0.0, released on 2026-12-02 (development
+continues on the `2.0.0-dev` branch).
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -49,7 +49,7 @@ library, through which a web application will use this server).
 A longer guide with real commands and outputs — configuration, accounts
 and tokens, the queue and batches, remote training, the caches, GPU
 settings, services and troubleshooting — is
-[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/2.0.0-dev/docs/SERVER.md) in neuromz-cli.
+[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/SERVER.md) in neuromz-cli.
 
 ## Quick start
 
@@ -76,7 +76,7 @@ one admin token and shows the token once (it stores only its SHA-256):
 ```
 neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin token (it is stored hashed; keep it now):
   nmz_3f6c…
-ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0-dev build="…" protocol=1.0 library=2.0.0-dev library_build="…" device=cuda ...
+ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0 build="…" protocol=1.0 library=2.0.0 library_build="…" device=cuda ...
 ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=6769 protocol=1.0
 ```
 
@@ -222,7 +222,7 @@ The server reads the file at start. A token never crosses the network:
 the client proves it knows it with HMAC-SHA256 over the server's random
 nonce and its own, keyed by the token's SHA-256 — the hash the file
 keeps — and the server proves the same back
-([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/PROTOCOL.md#6-authentication)).
+([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/v1.0.0/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
 authenticate as its users. **The server keeps its files to itself**
 (DESIGN S60): everything it creates — the tokens file, `accounts.json`,
@@ -637,7 +637,7 @@ logfmt, one line per connection, request and job event (`level=info`),
 flushed at once:
 
 ```
-ts=2026-11-27T14:02:00Z level=info event=connection session=c3 ip=192.168.1.30:52144 user=alice permissions=read,train auth=hmac-sha256 project=default client=neuromz-cli/2.0.0-dev
+ts=2026-11-27T14:02:00Z level=info event=connection session=c3 ip=192.168.1.30:52144 user=alice permissions=read,train auth=hmac-sha256 project=default client=neuromz-cli/2.0.0
 ts=2026-11-27T14:02:00Z level=info event=request session=c3 id=4 user=alice op=jobs.train result=ok bytes=612 ms=1.8
 ts=2026-11-27T14:02:00Z level=info event=job id=j7 state=running project=default model=digits dataset=mnist-train device=cuda save=server user=alice attempt=1
 ts=2026-11-27T14:02:31Z level=info event=job id=j7 state=succeeded project=default model=digits dataset=mnist-train device=cuda save=server user=alice attempt=1
@@ -648,7 +648,7 @@ The client sees its `session` in the handshake's WELCOME.
 
 ## The protocol
 
-[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/1.0.0-dev/PROTOCOL.md)
+[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/v1.0.0/PROTOCOL.md)
 specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then

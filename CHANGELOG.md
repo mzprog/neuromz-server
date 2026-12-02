@@ -5,14 +5,30 @@ All notable changes to neuromz-server. The format follows
 speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
-## Unreleased (2.0.0-dev)
+## 2.0.0 — 2026-12-02
 
-Nothing is released yet. The version numbers below (0.1.0, 0.2.0) were
-development snapshots: their tags and GitHub releases were withdrawn on
-2026-11-28, and the first release will be 2.0.0 of every NeuroMZ
-repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
-server (the HTTP stage, which counts as no protocol version), 0.2 the first
-server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
+The first release of `neuromz-server` (NeuroMZ 1.0 of 2017 had no
+server): it holds models and datasets and runs training and inference jobs
+for the `neuromz` program over the NeuroMZ protocol 1, on the CPU or an
+NVIDIA GPU.
+
+- **Jobs:** a queue of training, test, prediction and generation jobs with
+  progress pushed to the client, detached jobs and batches, and a model
+  cache that keeps hot models in memory.
+- **Accounts:** tokens with permissions, or users with passwords, projects
+  and permissions; quotas, limits and retention; every file it writes is its own
+  (0600 / 0700 on POSIX, private ACLs on Windows).
+- **Data:** datasets parsed once and kept by content hash; windows cut
+  from series without materialising them.
+- **One program for the CPU and the GPU:** the CUDA module is loaded at
+  run time when it is there; `[compute]` picks the device and its memory.
+- **Operations:** a systemd unit and a Windows service, structured logs,
+  `server.conf` with every setting documented.
+
+The version numbers 0.1.0 and 0.2.0 in the entries below were development
+snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DESIGN.md)
+S22–S25): 0.1 was the HTTP server, 0.2 the first server of the NeuroMZ
+protocol. The entries dated after that are the development of this release.
 
 ### The Linux check of the CUDA module — 2026-12-02
 
