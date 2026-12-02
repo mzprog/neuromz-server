@@ -84,8 +84,9 @@ static const key k_keys[] = {
      "system's search path."},
     {"compute", "cuda_module", T_STR, "", 0, 0, NULL, F(cuda_module),
      "Where the CUDA module is when it is not next to neuromz-server: its file (neuromz_cuda.dll /\n"
-     "libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only. Without\n"
-     "the module (the CUDA package) the server computes on the CPU (the library's decision 224)."},
+     "libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only (where the\n"
+     "NeuroMZ package puts it). Without the module, or without a usable GPU, the server computes on the CPU\n"
+     "(the library's decisions 224, 226)."},
     {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
      "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),

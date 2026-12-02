@@ -14,6 +14,14 @@ repository ([`docs/DESIGN.md`](docs/DESIGN.md) S22–S25). 0.1 was the HTTP
 server (the HTTP stage, which counts as no protocol version), 0.2 the first
 server of the NeuroMZ protocol (called protocol 2 then; it is protocol 1).
 
+### One package per system — 2026-12-02
+
+- `[compute] cuda_module`'s help (and `dist/server.conf.example`): the
+  NeuroMZ package puts the module next to the server; without it, or
+  without a usable GPU, the server computes on the CPU (the library's
+  decision 226, whose texts the server's log and `show device` use: one
+  short note where there is no GPU, what to do for an old GPU or driver).
+
 ### The Linux check of the CUDA module — 2026-12-02
 
 - The library at d256498: GCC builds the CUDA loader again (decision 224's
