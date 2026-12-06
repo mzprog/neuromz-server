@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/mzprog/neuromz-server/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/mzprog/neuromz-server/actions/workflows/ci.yml?query=branch%3Amaster)
 
-A daemon that hosts [NeuroMZ](https://github.com/mzprog/neuromz) models
+The server of [NeuroMZ](https://github.com/mzprog/neuromz), a neural network manager system in
+C: a daemon that hosts NeuroMZ models
 and runs training and inference jobs for clients over the network — in the
 spirit of a database server: start it once, on a machine with a GPU or
 without, and point clients at it. It speaks the
@@ -15,7 +16,7 @@ a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
 This is neuromz-server 2.0.0, released on 2026-12-02 (development
-continues on the `2.0.0-dev` branch).
+continues on the `2.1.0-dev` branch).
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -59,8 +60,7 @@ pinned commits). For the GPU: the CUDA Toolkit to build the CUDA module, an
 NVIDIA driver to run (see the [library's README](https://github.com/mzprog/neuromz#on-an-nvidia-gpu-cuda)).
 The server links nothing of CUDA: it loads the module (`neuromz_cuda.dll`,
 `libneuromz_cuda.so`) at run time from next to itself or from `[compute]
-cuda_module`, and computes on the CPU where there is none (the library's
-decision 224, S67).
+cuda_module`, and computes on the CPU where there is none, saying why.
 
 ```sh
 git clone https://github.com/mzprog/neuromz-server && cd neuromz-server
@@ -95,7 +95,7 @@ running server against the protocol.
 Build options: `-DNMZ_CUDA=ON` (the CUDA module for GPU jobs, written next to
 the server; the server itself is the same file), `-DNMZ_LIBRARY_REF=…` and
 `-DNMZP_REF=…` (the library and the protocol are pinned to full commit SHAs
-on their `2.0.0-dev` branches in `CMakeLists.txt`; another commit, branch or
+on their `2.1.0-dev` branches in `CMakeLists.txt`; another commit, branch or
 tag to try one), `-DNMZ_LOCAL_PATH=../neuromz` and
 `-DNMZP_LOCAL_PATH=../neuromz-protocol` (local checkouts instead),
 `-DNMZS_WERROR=OFF`, `-DNMZS_SANITIZE=ON` (ASan + UBSan, GCC/Clang).
@@ -148,7 +148,8 @@ quota_per_user_mb = 2048
 max_concurrent = 2
 queue_size = 16
 max_held = 1000             # a batch's jobs past the queue's limits wait, held (0 = queue_full)
-keep_finished_hours = 24
+max_held_per_user = 100     # held jobs per user; they count against max_queued_jobs outside a batch
+keep_finished_hours = 0     # finished jobs stay until `jobs delete` (or after N hours)
 
 [limits]
 max_frame_mb = 4                     # the largest frame a client may send (files go in chunks)
@@ -187,7 +188,7 @@ model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
 datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
 allowed_save, max_model_mb, quota_per_user_mb, client_model_hours,
 dataset_retention, model_retention, client_model_retention · `[jobs]`
-max_concurrent, queue_size, max_held, keep_finished_hours, dir,
+max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
 max_inflight_per_connection, max_upload_mb, upload_zstd_window_mb,
 max_dataset_memory_mb, max_layer_size, max_epochs · `[trace]` enabled,
@@ -224,8 +225,8 @@ nonce and its own, keyed by the token's SHA-256 — the hash the file
 keeps — and the server proves the same back
 ([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/v1.0.0/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
-authenticate as its users. **The server keeps its files to itself**
-(DESIGN S60): everything it creates — the tokens file, `accounts.json`,
+authenticate as its users. **The server keeps its files to itself**:
+everything it creates — the tokens file, `accounts.json`,
 the audit log and the log, job files, models, datasets and the cache — is
 mode 600 (directories 700) on Linux and macOS, and on Windows has a
 protected access list for the server's account, SYSTEM and the
@@ -310,12 +311,12 @@ show` prints each value and the level it comes from:
 | `max_queued_jobs` | `[jobs] queue_size` | jobs waiting (per user, per project; the system: the whole queue) |
 | `max_epochs` | `[limits] max_epochs` | epochs of one job |
 | `max_upload_mb` | `[limits] max_upload_mb` | the largest upload |
-| — | `[limits] upload_zstd_window_mb` | compressed dataset uploads (S52): the largest zstd window, MiB (128; 0 = plain only) |
+| — | `[limits] upload_zstd_window_mb` | compressed dataset uploads: the largest zstd window, MiB (128; 0 = plain only) |
 | `gpu_minutes_per_day` | `[jobs] gpu_minutes_per_day` | GPU time per user and per project per day (UTC); over it `auto` runs on the CPU and `cuda` waits; 0 = no budget |
 | `max_keep_alive_minutes` | `[compute] max_keep_alive_minutes` | the longest `keep_alive` a request may ask (240; 0 = unlimited) |
 | `dataset_retention` | `[storage] dataset_retention` | when datasets go |
 | `model_retention` | `[storage] model_retention` | when stored models go |
-| `client_model_retention` | `[storage] client_model_retention` | when `save=client` models go (default `ttl:client_model_hours`) |
+| `client_model_retention` | `[storage] client_model_retention` | when `save=client` models go (default `keep`; empty = `ttl:client_model_hours`) |
 
 ```sh
 neuromz quota set 2048 --user alice           # admin: alice's own limit
@@ -350,7 +351,7 @@ itself; out of memory alone, it fails with `out_of_memory` and a message
 that suggests a smaller batch. `cuda_device` picks the GPU,
 `cpu_threads` the threads of a CPU job (0: OpenMP's default, `OMP_NUM_THREADS` or every core), `cpu_kernels` the CPU code (`fast`, the default: the library's packed, vectorised kernels; `reference`: its reference loops, bit for bit).
 `gpu_driver` the GPU code of requests that name none (`native`, the default; `cudnn`: NVIDIA's cuDNN 9
-for the convolutions, 2–4× faster on large ones — the library's decision 210 has the guide — where
+for the convolutions, 2–4× faster on large ones — the library's docs/DESIGN.md has the guide — where
 cuDNN is installed, `cudnn_path` naming its directory if it is not on the search path); a request or
 job chooses with `gpu_driver` (`neuromz --gpu-driver cudnn ...`), and `neuromz show device` tells
 which is the default and whether cuDNN is there.
@@ -367,7 +368,7 @@ lower it) bounds it. `neuromz release` (an admin) releases it now;
 `neuromz show device` says what the server holds, how long it has been
 idle and when it will be released.
 
-**Models stay loaded for inference** (S55): `predict`, `test` and
+**Models stay loaded for inference**: `predict`, `test` and
 `generate` take a recently used model from memory instead of reading its
 file again, so GPT-2 small's first token comes in a fraction of a second
 instead of after ~5 s. `[compute] model_cache_mb` (default 2048; 0 = off)
@@ -384,13 +385,13 @@ hits); a remote `generate` says whether the model came from memory.
 Every thread that computes on the GPU (each request runs on a thread of
 its own) uses a *per-thread GPU state*: a CUDA stream, a cuBLAS handle and
 buffers, ~8 MiB. They are as many as threads compute at once and are
-reused by the next threads (the library's decision 203); `show device`
+reused by the next threads (from a pool in the library); `show device`
 prints their number and memory, and the log has a line
 `event=gpu message=held ... thread_states=N ... held_mb=X` after every GPU
 job and whenever the number changes. A number that keeps growing with the
-requests is a leak: before 2026-11-29 every finished request left its
-state on the card on Windows, until Windows paged the card to system
-memory ("shared GPU memory" in the Task Manager) and training crawled.
+requests is a leak: on Windows, a state left on the card by every
+finished request fills it until Windows pages the card to system memory
+("shared GPU memory" in the Task Manager) and training crawls.
 
 ## Datasets parsed once, columns and windows
 
@@ -401,24 +402,24 @@ same file uploaded twice, or into two projects, is parsed once. Tables
 stay in memory up to `dataset_cache_mb` (default 1024; least recently
 used first out; 0 = read the `.nmzd` copy for each job); after a restart
 the copy is read in binary. The copy goes with the last dataset of its
-content. On the field report's shape (3,500 rows × 2,005 columns, 60 MB)
+content. On a dataset of 3,500 rows × 2,005 columns (60 MB),
 a whole call on a known dataset (`train FILE --epochs 1`, a tiny model)
 went from 1.35 s to 0.08–0.09 s against a server on the same machine, of
 which 0.07 s is the epoch itself: the job spends 5–13 ms on its data. The
-log's `event=job message=timing` line splits every training job's time
-(S40), and the program's `NEUROMZ_TIMING=1` splits the client's side.
+log's `event=job message=timing` line splits every training job's time,
+and the program's `NEUROMZ_TIMING=1` splits the client's side.
 
 Clients may also upload `.nmzd` themselves (`neuromz pack`, format
 `nmzd`, checked whole before it is stored), version 2 too: columns kept
 as float64 (`pack --f64-columns`, capability `nmzd-f64`). A CSV's numbers
 that float32 cannot hold exactly (prices such as 2650.123) stay in double
 precision in the parsed copy, and windows are scaled from the double
-values, so a CSV and its float64 `.nmzd` give the same windows (S51). Jobs and `models.test` choose
+values, so a CSV and its float64 `.nmzd` give the same windows. Jobs and `models.test` choose
 **columns** by name, index or range (`inputs`, `targets`) and cut
 **windows** from a series on the server (`window`: size, stride, horizon,
 a series column, per-window `minmax`, `zscore` or `last` scaling), so one
 uploaded series serves every experiment. Windows are cut from one copy of
-the series when each batch needs them (S65): memory is the series and one
+the series when each batch needs them: memory is the series and one
 batch, not the windows. `[limits] max_dataset_memory_mb` (default 4096)
 bounds what one job holds (for windows: the series and their targets;
 every file of a run together), and `show server` reports it with the
@@ -440,7 +441,9 @@ never write it.
 Jobs wait in a queue (`queue_size`, and each user's and project's
 `max_queued_jobs`; more get `queue_full`, but a **batch is accepted
 whole**: its jobs past the limits are `held` and join the queue in order
-as places free, up to `max_held` server-wide) and run up to `max_concurrent`
+as places free, up to `max_held_per_user` per user and `max_held`
+server-wide; `batches.create` with `jobs` refuses a batch that would not
+fit whole) and run up to `max_concurrent`
 at once, taken **round robin between users** within each user's and
 project's `max_concurrent_jobs`. A cancel stops a running job after its
 current batch. Clients follow a job with `jobs.subscribe` (numbered events
@@ -454,10 +457,10 @@ stopped — is queued again by itself when its model and data are unchanged
 since it started (the run gives what it would have given), and otherwise
 waits as `interrupted` for `neuromz jobs retry ID`. A clean stop
 (SIGTERM, the service's stop) interrupts running jobs after their batch
-and writes nothing for them, so they resume. Finished jobs stay listed for
-`keep_finished_hours`, or until they are deleted (`neuromz jobs delete ID`,
-`neuromz batch delete B`; a project's trainers delete their own, its
-owners every one). A job is `preparing` while it reads its model and data
+and writes nothing for them, so they resume. Finished jobs stay listed
+until they are deleted (`neuromz jobs delete ID`, `neuromz batch delete
+B`; a project's trainers delete their own, its owners every one), or for
+`keep_finished_hours` when that is set above 0. A job is `preparing` while it reads its model and data
 (the time so far is in `jobs show`), then `running`; a GPU budget counts
 from there. Predict jobs report rows done, importance jobs passes.
 Jobs on one model run in the order they were submitted: a later one waits
@@ -653,7 +656,7 @@ specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then
 requests — `health`, `server.info`, `server.capabilities`, `server.release`;
-`models.create`, `list`, `describe`, `delete`, `upload`, `download` (whole, or the structure: P80), `parameters`,
+`models.create`, `list`, `describe`, `delete`, `upload`, `download` (whole, or the structure alone), `parameters`,
 `predict`, `test`, `generate`, `generate_stream`, `trace`;
 `datasets.upload`, `upload_offset`, `register`, `list`, `describe`,
 `delete`; `jobs.train`, `predict`, `importance`, `list`, `status`,
@@ -705,7 +708,7 @@ the protocol's CI runs its conformance suite against this server.
 ```
 src/main.c      flags, start-up, shutdown       src/conn.c    the listener: handshake, frames, uploads, a thread per request
 src/config.c    the configuration schema        src/api.c     the operations of the protocol
-src/auth.c      tokens and their proofs         src/jobs.c    the job queue: states, scheduling, the API (S56)
+src/auth.c      tokens and their proofs         src/jobs.c    the job queue: states, scheduling, the API
                                                 src/jobs_files.c   the job and batch files on disk
                                                 src/jobs_run.c     one job run by a worker
                                                 src/jobs_batches.c batches, subscriptions to events
@@ -713,11 +716,11 @@ src/accounts.c  users, API tokens, projects,    src/settings.c settings: system 
                 logins, locks, the audit log
 src/store.c     models and datasets on disk     src/work.c    every call into the library
 src/plat.c      threads, files (Win32 / POSIX)  src/service.c the Windows service, the port file
-src/build.c     the build id (S47)
-src/log.c       logfmt lines                    src/dcache.c  datasets parsed once (S36)
-src/mcache.c    models kept loaded (S55)        tests/        unit, integration (+ conformance, fuzz), accounts, gpu
+src/build.c     the build id
+src/log.c       logfmt lines                    src/dcache.c  datasets parsed once
+src/mcache.c    models kept loaded              tests/        unit, integration (+ conformance, fuzz), accounts, gpu
 dist/           the example configuration, the systemd unit
-docs/DESIGN.md  the decisions behind it (S1–S56)
+docs/DESIGN.md  the principles behind it, and why
 ```
 
 Changes: [`CHANGELOG.md`](CHANGELOG.md). License: MIT — see [`LICENSE`](LICENSE).

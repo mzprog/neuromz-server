@@ -1,6 +1,6 @@
 /* config.h — the server's configuration: INI files, environment variables
  * and command-line flags, in that order of precedence over the defaults
- * (DESIGN decision S5). Every value remembers where it came from, for
+ * (one schema read by every layer). Every value remembers where it came from, for
  * --print-config. */
 #ifndef NMZS_CONFIG_H
 #define NMZS_CONFIG_H
@@ -15,7 +15,7 @@ typedef struct server_config {
     int port, max_connections, idle_timeout_s, handshake_timeout_s, heartbeat_s;
     /* [auth] */
     int auth_enabled;
-    char mode[8]; /* tokens | users | both (DESIGN S28) */
+    char mode[8]; /* tokens | users | both */
     char tokens_file[CFG_PATH], accounts_file[CFG_PATH];
     int password_iterations, max_failures, lockout_s, ip_max_failures;
     /* [compute] */
@@ -28,12 +28,13 @@ typedef struct server_config {
     int allow_server, allow_client, max_model_mb, quota_per_user_mb, client_model_hours;
     char dataset_retention[64], model_retention[64], client_model_retention[64];
     /* [jobs] */
-    int max_concurrent, queue_size, max_held, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
+    int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
+    int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
     char jobs_dir[CFG_PATH];
     /* [limits] */
     int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
-    int upload_zstd_window_mb; /* S52: the largest window a compressed upload may ask for; 0 = no compressed uploads */
-    /* [compute] the model cache (S55): MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
+    int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
+    /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
     int model_cache_mb, model_cache_idle_minutes;
     /* [trace] */
     int trace_enabled, trace_max_events;

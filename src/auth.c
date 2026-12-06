@@ -8,7 +8,7 @@
  * The hash is the key K of the challenge and response: a client proves it
  * knows the token with HMAC-SHA256(K, label || Ns || Nc), and the token
  * never travels. The client's key id is compared with every entry's, and
- * the proof in constant time (decision S8). Plain-text entries are hashed
+ * the proof in constant time. Plain-text entries are hashed
  * when the file is read. */
 #include <stdlib.h>
 #include <string.h>

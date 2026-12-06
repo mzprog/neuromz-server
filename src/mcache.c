@@ -1,4 +1,4 @@
-/* mcache.c — models kept loaded for inference (DESIGN S55).
+/* mcache.c — models kept loaded for inference.
  *
  * Every predict, test and generate used to read its model file again (5 s
  * for GPT-2 small before the first token). The cache keeps recently used
@@ -10,7 +10,7 @@
  *     cuda: a net never moves between devices inside the cache, so a CPU
  *     request never touches GPU memory).
  *   - A request checks an entry out (busy: no other request computes on
- *     that net; nets are not shared between threads, S11) and gives it
+ *     that net; nets are never shared between threads) and gives it
  *     back. A second request for a busy model reads the file, as before;
  *     at most one copy per model and device stays cached.
  *   - Stale entries are never served: the lookup wants the stamp the store
@@ -22,10 +22,10 @@
  *     nmz_net_host_bytes when they come back; least recently used idle
  *     entries go first; 0 = no cache); model_cache_idle_minutes (an entry
  *     unused that long is freed; a request's keep_alive keeps it longer).
- *   - The GPU's release (S38) gives back the device copies of the cached
+ *   - The GPU's release (idle, or asked for) gives back the device copies of the cached
  *     nets first (nmz_net_release_device): their host copies stay, and
  *     the next GPU request uploads again.
- *   - A job on the GPU has the card (S57): when it starts, the cached nets
+ *   - A job on the GPU has the card: when it starts, the cached nets
  *     give their device copies back the same way, and while any job
  *     computes on the GPU a net that a GPU request gives back keeps no
  *     device copy either, so cached models never squeeze a job's memory.
@@ -51,7 +51,7 @@ static plat_mutex g_mu = PLAT_MUTEX_INIT;
 static plat_mutex g_devmu = PLAT_MUTEX_INIT; /* GPU memory given back: one at a time, never during the release */
 static mc_entry *g_list; /* most recently used first */
 static size_t g_bytes;   /* every entry's, busy ones included */
-static int g_gpu_jobs;   /* jobs computing on the GPU now: no cached net keeps a device copy meanwhile (S57) */
+static int g_gpu_jobs;   /* jobs computing on the GPU now: no cached net keeps a device copy meanwhile */
 static long long g_hits, g_misses, g_loads_s_ms, g_evicted;
 
 static size_t limit_bytes(void) { return (size_t)g_srv.cfg.model_cache_mb << 20; }
@@ -150,7 +150,7 @@ void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
     /* a net the cache may keep only infers: its gradients and optimizer state go (GPT-2 small: 1.9 GiB -> 0.5) */
     if (ok && !x && mcache_enabled()) nmz_net_drop_training_state(net);
     bytes = nmz_net_host_bytes(net);
-    if (gpu) plat_lock(&g_devmu); /* a GPU net kept while a job runs gives its device copy back here (S57) */
+    if (gpu) plat_lock(&g_devmu); /* a GPU net kept while a job runs gives its device copy back here */
     plat_lock(&g_mu);
     if (x) { /* an entry this request checked out */
         x->busy = 0;
@@ -189,7 +189,7 @@ void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
             kept = mine;
         }
     }
-    if (kept && kept->on_device && g_gpu_jobs > 0) { /* a job computes on the GPU: the host copy only (S57) */
+    if (kept && kept->on_device && g_gpu_jobs > 0) { /* a job computes on the GPU: the host copy only */
         nmz_net_release_device(kept->net);
         kept->on_device = 0;
         dropped = 1;
@@ -265,7 +265,7 @@ size_t mcache_release_device_begin(void) {
 void mcache_release_device_end(void) { plat_unlock(&g_devmu); }
 
 /* a job starts on the GPU (jobs_run.c, on its thread, the cuda backend selected): the cached nets give their
- * device copies back now, so the job has all the card that max_vram_mb allows (S57). Their host copies stay:
+ * device copies back now, so the job has all the card that max_vram_mb allows. Their host copies stay:
  * the next GPU request uploads the parameters again, without reading the file. Until the job's
  * mcache_gpu_job_end, a net that a GPU request gives back keeps no device copy either (mcache_done). A net in
  * use now gives its copy back when its request ends. Returns the nets released; *freed_mb the library's GPU

@@ -1,7 +1,7 @@
-/* dcache.c — datasets parsed once (DESIGN S36).
+/* dcache.c — datasets parsed once.
  *
- * A CSV of 3,500 rows of 2,000 numbers took the field report's server
- * 2.4 s to read again on every call, against 0.03 s of training. Now the
+ * A CSV of 3,500 rows of 2,000 numbers took 2.4 s to read again on every
+ * call, against 0.03 s of training. Now the
  * first use of a dataset parses it into a table (the library's nmz_table)
  * and writes the table as .nmzd to cache_dir, named by the dataset's
  * SHA-256: the content, so the same file uploaded twice or into two
@@ -13,10 +13,10 @@
  * Every job makes its own dataset from the shared table (columns, windows,
  * the legacy split), so the table itself is never changed.
  *
- * The copy keeps the CSV's float64 columns (S51; the library's decision
- * 215: numbers float32 cannot hold exactly, such as prices), so windows
+ * The copy keeps the CSV's float64 columns (numbers float32 cannot hold
+ * exactly, such as prices), so windows
  * scaled from the copy equal those scaled from the CSV. It is named
- * SHA.f64.nmzd: a copy written before S51 (SHA.nmzd, float32 only) is not
+ * SHA.f64.nmzd: an older copy (SHA.nmzd, float32 only) is not
  * read again, and is removed when its replacement is written. */
 #include "server.h"
 
@@ -103,7 +103,7 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
         nmz_status s;
         t = NULL;
         if ((s = nmz_table_load(&t, path, &to)) != NMZ_OK) {
-            /* the message names the dataset, not the server's file (the field report) */
+            /* the message names the dataset, not the server's file, which the user never sees */
             char why[600];
             const char *m = nmz_last_error(), *p = strstr(m, path);
             if (p)
@@ -121,7 +121,7 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
                 if (nmz_table_save_nmzd_f64(t, -2, "auto", cf) != NMZ_OK)
                     log_line(LOG_WARN, "dataset", "dataset=%s message=%s", name,
                              log_quote("the parsed copy could not be written; it is parsed again next time"));
-                else if (!cache_name(sha, ".nmzd", old, sizeof old)) /* the float32 copy of before S51 */
+                else if (!cache_name(sha, ".nmzd", old, sizeof old)) /* an older float32-only copy */
                     plat_remove(old);
             }
         }
@@ -201,7 +201,7 @@ void dcache_forget(const char *sha) {
         }
     plat_unlock(&g_mu);
     if (!cache_file(sha, cf, sizeof cf)) plat_remove(cf);
-    if (!cache_name(sha, ".nmzd", cf, sizeof cf)) plat_remove(cf); /* a copy of before S51 */
+    if (!cache_name(sha, ".nmzd", cf, sizeof cf)) plat_remove(cf); /* an older float32-only copy */
 }
 
 void dcache_stats(dcache_stats_t *st) {

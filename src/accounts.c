@@ -1,5 +1,5 @@
 /* accounts.c — users, their API tokens, projects and their members, and the
- * settings users and projects set (DESIGN S28–S31), kept in one JSON file
+ * settings users and projects set, kept in one JSON file
  * (`[auth] accounts_file`) that is written whole and atomically on every
  * change. Also: the password login's server side (PROTOCOL §5.5, §6.2),
  * failed logins and locks, the audit log, `--create-admin`, the import of
@@ -70,6 +70,8 @@ static int g_loaded;
 
 int accounts_users_mode(void) { return strcmp(g_srv.cfg.mode, "tokens") != 0; }
 int accounts_tokens_mode(void) { return strcmp(g_srv.cfg.mode, "users") != 0; }
+
+const char *accounts_role_name(int r) { return r == ROLE_OWNER ? "owner" : r == ROLE_TRAINER ? "trainer" : r == ROLE_READER ? "reader" : "none"; }
 
 static const char *role_name(int r) {
     return r == ROLE_OWNER ? "owner" : r == ROLE_TRAINER ? "trainer" : r == ROLE_READER ? "reader" : "none";

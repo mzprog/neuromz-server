@@ -1,5 +1,5 @@
 /* accounts_it.c — users, projects, settings and the persistent queue, with
- * the server as a separate process on a random port (DESIGN S28–S33):
+ * the server as a separate process on a random port:
  *
  *   server_accounts_it --server PATH --dir DIR [--jobs N]
  *
@@ -17,7 +17,7 @@
  *      when they would exceed the level above; quotas enforced
  *   5. API tokens with a scope; a password change; the audit log
  *   6. jobs: a batch and its progress; thousands of jobs listed in pages
- *      that the client library reads (the field report's jobs.list); a
+ *      that the client library reads (its jobs.list paging); a
  *      restart in the middle of the queue (a crash, then a clean stop): the
  *      running job resumes, the queued ones stay queued; jobs.retry
  *   7. the heartbeat: a server that stops answering is noticed in seconds
@@ -294,7 +294,7 @@ static void verifier(nmzp_mw *w, const char *password) {
     nmzp_mw_kbin(w, "server_key", k.server_key, 32);
 }
 
-/* save=server claims the model (one writer, S18): a job beside another on the same model uses save=client */
+/* save=server claims the model (one writer per model): a job beside another on the same model uses save=client */
 static const char *train_save(const who *w, const char *project, const char *model, const char *dataset, int epochs,
                               const char *batch, char *id_out, size_t idn, const char *save) {
     req r;
@@ -683,7 +683,7 @@ static void t_users_projects(void) {
         CHECK(v && nmzp_get(v, "items")->n == 0, "nor list it");
         nmzp_val_free(v);
     }
-    { /* the model cache (S55): alice's model, cached, is never served to bob; his own 'am' is his */
+    { /* the model cache: alice's model, cached, is never served to bob; his own 'am' is his */
         char src[16];
         int outs = 0;
         CHECK(!strcmp(predict_as(&g_alice, NULL, "am", src, sizeof src, &outs), "ok") && outs == 1, "alice predicts");
@@ -996,7 +996,7 @@ static void t_jobs(void) {
         nmzp_mw_kstr(&r.w, "id", id);
         CHECK(!strcmp(call_as(&g_alice, &r, NULL), "ok"), "it is cancelled");
         CHECK(wait_state(&g_alice, id, "cancelled", 30), "and stops");
-        /* the jobs behind it on the same model counted on it: they are cancelled, naming it (S44) */
+        /* the jobs behind it on the same model counted on it: they are cancelled, naming it */
         CHECK(wait_state(&g_alice, q1, "cancelled", 30) && wait_state(&g_alice, q2, "cancelled", 30),
               "the jobs that waited on the model are cancelled with it");
         v = job_status(&g_alice, q1);
@@ -1059,7 +1059,8 @@ static void t_conformance(void) {
     CHECK(proc_start(&p, argv, out) == 0 && proc_wait(&p, 600000, &code) == 0 && code == 0,
           "the conformance suite passes against a users-mode server (exit %d, see %s)", code, out);
     /* the line ends there (not "# SKIP"): with \n, or \r\n from a Windows program's stdout */
-    CHECK(file_has("conformance.log", "ok 26 - password login\n") || file_has("conformance.log", "ok 26 - password login\r\n"),
+    /* by name, not number: the suite's numbers move when a check is added (the exit code says none failed) */
+    CHECK(file_has("conformance.log", " - password login\n") || file_has("conformance.log", " - password login\r\n"),
           "with the password login checked, not skipped");
 }
 

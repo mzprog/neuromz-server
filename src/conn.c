@@ -1,5 +1,5 @@
-/* conn.c — the protocol's listener (PROTOCOL.md §2–§10; decision S2:
- * our own, on nmzp's frames, no third-party code). One thread per
+/* conn.c — the protocol's listener (PROTOCOL.md §2–§10; our own, on
+ * nmzp's frames, no third-party code). One thread per
  * connection reads its frames: the greeting, the hello and its proof, the
  * welcome, then requests. Each request runs in a thread of its own, so
  * answers go out as they are ready and a long one does not hold up a short
@@ -27,13 +27,13 @@ typedef struct inflight {
     int uploading, linked, has_thread;
     uint64_t size;
     nmzp_sha256 sha;
-    /* a resumable upload (S43): the whole file's SHA-256 and size, where this stream starts */
+    /* a resumable upload: the whole file's SHA-256 and size, where this stream starts */
     int resume;
     char file_sha[65], project[65], name[65], u_name[65], ppath[CFG_PATH];
     long long total, offset;
     uint64_t got; /* this stream's bytes so far (compressed: the bytes on the wire) */
-    FILE *pf;     /* a resumable upload's bytes go to its file as they come (S43) */
-    /* a compressed upload (S52, P77): size counts the decoded bytes; got and sha the wire's, at most wire_max */
+    FILE *pf;     /* a resumable upload's bytes go to its file as they come */
+    /* a compressed upload: size counts the decoded bytes; got and sha the wire's, at most wire_max */
     nmzp_zdec *zd;
     uint64_t wire_max;
     int zd_fail; /* why the decoded bytes could not be kept: 1 another connection resumed it, 2 a write failed */
@@ -512,7 +512,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             send_code(c, h->id, NMZP_E_BAD_REQUEST, "an upload needs \"size\": the file's bytes", NULL, 0);
             return 0;
         }
-        { /* the limit of the request's project and user (settings, DESIGN S30) */
+        { /* the limit of the request's project and user (settings) */
             const char *proj = nmzp_get_str(v, "project");
             long mb;
             if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
@@ -542,7 +542,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     f->rq.conn = c;
     f->uploading = stream;
     f->size = (uint64_t)size;
-    if (stream && !strcmp(op, "datasets.upload")) { /* resume, offset, sha256 (P67) */
+    if (stream && !strcmp(op, "datasets.upload")) { /* resume, offset, sha256 */
         int res = 0;
         nmzp_get_bool(v, "resume", &res);
         if (res) {
@@ -585,7 +585,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             }
         }
     }
-    if (stream && !strcmp(op, "datasets.upload")) { /* "encoding": "zstd" (S52, P77) */
+    if (stream && !strcmp(op, "datasets.upload")) { /* "encoding": "zstd" */
         const char *enc = nmzp_get_str(v, "encoding");
         if (enc && strcmp(enc, "zstd")) {
             snprintf(msg, sizeof msg, "\"encoding\" is \"zstd\" or absent, not '%.40s'", enc);
@@ -639,7 +639,7 @@ static void drop_upload(conn *c, inflight *f, int code, const char *msg) {
     free(f);
 }
 
-/* a compressed upload's decoded bytes: to its file (a resume, S43) or to the request's data (S52) */
+/* a compressed upload's decoded bytes: to its file (a resume) or to the request's data */
 static int keep_decoded(void *arg, const void *p, size_t n) {
     inflight *f = (inflight *)arg;
     if (f->pf) {
@@ -668,7 +668,7 @@ static int on_data(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "DATA for a request that takes no file");
     if (!(h->flags & NMZP_MORE) || pl->len == 0)
         return fatal(c, NMZP_E_PROTOCOL, "a DATA frame without MORE, or empty: a stream ends with END");
-    if (f->zd) { /* compressed (S52): decoded as it comes, within the announced size and the window limit */
+    if (f->zd) { /* compressed: decoded as it comes, within the announced size and the window limit */
         char err[200];
         if (f->got + pl->len > f->wire_max) {
             drop_upload(c, f, NMZP_E_INTEGRITY, "more compressed bytes than a zstd stream of the announced size can take");
@@ -733,7 +733,7 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         return 0;
     }
     nmzp_val_free(v);
-    if (f->zd) { /* the stream was whole: its frame ended, decoded to the announced size (S52) */
+    if (f->zd) { /* the stream was whole: its frame ended, decoded to the announced size */
         int whole = nmzp_zdec_done(f->zd) && nmzp_zdec_out(f->zd) == f->size;
         nmzp_zdec_free(f->zd);
         f->zd = NULL;
@@ -761,7 +761,7 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             }
         }
     }
-    if (f->resume) { /* the whole file from its bytes on disk, and its SHA-256 (S43) */
+    if (f->resume) { /* the whole file from its bytes on disk, and its SHA-256 */
         nmzp_sha256 sh;
         unsigned char d2[32];
         char hex[65];
@@ -845,7 +845,7 @@ static void serve(void *arg) {
             f->rq.abort = 1;
             f->linked = 0;
             c->n_inflight--;
-            if (f->pf) { /* the link went during a resumable upload: its bytes stay on disk (S43) */
+            if (f->pf) { /* the link went during a resumable upload: its bytes stay on disk */
                 fclose(f->pf);
                 f->pf = NULL;
                 partial_release(f->ppath, f);
@@ -908,9 +908,9 @@ int conn_run(char *err, size_t errn) {
         int timed_out = 0, busy;
         nmzp_socket s = nmzp_accept(ls, 500, &timed_out, peer, sizeof peer);
         conn *c;
-        if (nmzp_clock() - last_gpu_check > 10) { /* the GPU's idle release (S38) */
+        if (nmzp_clock() - last_gpu_check > 10) { /* the GPU's idle release */
             work_gpu_idle_check();
-            mcache_idle_check(); /* the model cache's idle release (S55) */
+            mcache_idle_check(); /* the model cache's idle release */
             last_gpu_check = nmzp_clock();
         }
         if (nmzp_clock() - last_sweep > 60) {

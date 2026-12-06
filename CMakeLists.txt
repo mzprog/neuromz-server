@@ -6,30 +6,30 @@
 #   ctest --test-dir build                            unit + integration tests (the conformance suite)
 #
 # Its two dependencies come from GitHub at pinned commits (full SHAs on their
-# development branches, DESIGN S25: update them in the same piece of work as
+# development branches: update them in the same piece of work as
 # a change they need), or from local checkouts:
 #   NMZ_LIBRARY_REF / -DNMZ_LOCAL_PATH=../neuromz             the NeuroMZ library
 #   NMZP_REF        / -DNMZP_LOCAL_PATH=../neuromz-protocol    the protocol (wire library, conformance suite)
 cmake_minimum_required(VERSION 3.21)
-project(neuromz_server VERSION 2.0.0 DESCRIPTION "NeuroMZ server: models, training jobs, inference over the NeuroMZ protocol" LANGUAGES C)
+project(neuromz_server VERSION 2.1.0 DESCRIPTION "NeuroMZ server: models, training jobs, inference over the NeuroMZ protocol" LANGUAGES C)
 
 # The version string: CMake's VERSION holds numbers only, so the whole string
-# (2.0.0-dev until the first release, DESIGN S23) is here and in
+# (X.Y.Z-dev between releases; 2.0.0-dev until the first release) is here and in
 # src/server.h (SERVER_VERSION); they must agree with each other and with the
 # VERSION above.
-set(NMZS_VERSION_STRING "2.0.0")
+set(NMZS_VERSION_STRING "2.1.0-dev")
 file(STRINGS "${PROJECT_SOURCE_DIR}/src/server.h" _nmzs_h REGEX "^#define SERVER_VERSION ")
 if(NOT _nmzs_h STREQUAL "#define SERVER_VERSION \"${NMZS_VERSION_STRING}\""
    OR NOT NMZS_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
   message(FATAL_ERROR "src/server.h (${_nmzs_h}) does not match the version here (${PROJECT_VERSION}, ${NMZS_VERSION_STRING})")
 endif()
 
-set(NMZ_LIBRARY_REF "391bad8a78e9791de4eb33789ae307ff9e67e821" CACHE STRING
-    "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.0.0-dev; a branch or tag to try one)")
+set(NMZ_LIBRARY_REF "9b94985df63da28729745c75f80bd6c4c9ed65f1" CACHE STRING
+    "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "f3ee340bc42a06c460fd6be3c6d4b97e1b71a98b" CACHE STRING
-    "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 1.0.0-dev; a branch or tag to try one)")
+set(NMZP_REF "7f29e371e33bba7933b8db4ada8c5f749a7778f3" CACHE STRING
+    "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")
 option(NMZ_CUDA "Build the library's CUDA backend (jobs on NVIDIA GPUs)" OFF)
@@ -48,7 +48,7 @@ if(NMZS_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(NMZ_CUDA)
-  enable_language(CUDA) # the library builds its CUDA module (decision 224); the server links nothing of CUDA
+  enable_language(CUDA) # the library builds its CUDA module, loaded at run time; the server links nothing of CUDA
 endif()
 
 # ------------------------------------------------------------ dependencies
@@ -62,7 +62,7 @@ function(nmzs_shallow ref out)
     set(${out} TRUE PARENT_SCOPE)
   endif()
 endfunction()
-# Threads for the fast CPU kernels (the library's decision 208): OpenMP when the
+# Threads for the library's fast CPU kernels: OpenMP when the
 # compiler has it; [compute] cpu_threads sets how many a job uses.
 option(NMZ_OPENMP "Multi-threaded CPU kernels in the library (OpenMP, when the compiler has it)" ON)
 if(NMZ_LOCAL_PATH)
@@ -97,7 +97,7 @@ else()
                                               -Wmissing-prototypes -Wvla $<$<BOOL:${NMZS_WERROR}>:-Werror>>)
 endif()
 
-set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/jobs_files.c src/jobs_run.c src/jobs_batches.c src/log.c src/plat.c src/store.c src/accounts.c src/settings.c
+set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/jobs_files.c src/jobs_run.c src/jobs_batches.c src/derive.c src/log.c src/plat.c src/store.c src/accounts.c src/settings.c
                  src/work.c src/dcache.c src/mcache.c src/build.c src/private.c)
 add_library(nmzs_core STATIC ${NMZS_SOURCES})
 set_target_properties(nmzs_core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -122,7 +122,7 @@ else()
 endif()
 
 add_executable(neuromz-server src/main.c src/service.c)
-if(TARGET neuromz_cuda) # the CUDA module, next to the server (the library's decision 224)
+if(TARGET neuromz_cuda) # the CUDA module, next to the server, where the library's loader looks first
   add_dependencies(neuromz-server neuromz_cuda)
 endif()
 set_target_properties(neuromz-server PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -144,7 +144,7 @@ if(NMZS_BUILD_TESTS)
   # the server on a random port, the conformance suite against it, then the server's own checks
   add_test(NAME integration COMMAND server_it --server $<TARGET_FILE:neuromz-server>
                                     --conformance $<TARGET_FILE:nmz-conformance> --dir ${CMAKE_BINARY_DIR}/it)
-  # users, projects, settings, the persistent queue (DESIGN S28-S33), in users mode
+  # users, projects, settings, the persistent queue, in users mode
   add_test(NAME accounts COMMAND server_accounts_it --server $<TARGET_FILE:neuromz-server>
            --conformance $<TARGET_FILE:nmz-conformance> --dir ${CMAKE_BINARY_DIR}/it-accounts)
   add_test(NAME gpu COMMAND server_it --server $<TARGET_FILE:neuromz-server> --dir ${CMAKE_BINARY_DIR}/it-gpu --gpu)

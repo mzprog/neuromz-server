@@ -78,7 +78,7 @@ static const key k_keys[] = {
     {"compute", "gpu_driver", T_ENUM, "native", 0, 0, "native|cudnn", F(gpu_driver),
      "The GPU code of jobs and inference that do not ask for one (a request's gpu_driver): native (the\n"
      "library's kernels and cuBLAS) or cudnn (NVIDIA's cuDNN 9 for the convolutions, where it is installed;\n"
-     "elsewhere the native code runs). See the library's decision 210 for when each is faster."},
+     "elsewhere the native code runs). The library's docs/DESIGN.md says when each is faster."},
     {"compute", "cudnn_path", T_STR, "", 0, 0, NULL, F(cudnn_path),
      "The directory of cuDNN's libraries (cudnn64_9.dll / libcudnn.so.9); empty = NMZ_CUDNN_PATH, else the\n"
      "system's search path."},
@@ -86,11 +86,11 @@ static const key k_keys[] = {
      "Where the CUDA module is when it is not next to neuromz-server: its file (neuromz_cuda.dll /\n"
      "libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only (where the\n"
      "NeuroMZ package puts it). Without the module, or without a usable GPU, the server computes on the CPU\n"
-     "(the library's decisions 224, 226)."},
+     "(and says why in its log)."},
     {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
      "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),
-     "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set, S49); 0 = OpenMP's default\n"
+     "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set); 0 = OpenMP's default\n"
      "(OMP_NUM_THREADS when the server was started with it, else every core)."},
     {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
@@ -103,7 +103,7 @@ static const key k_keys[] = {
      "The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may\n"
      "lower it (settings max_keep_alive_minutes)."},
     {"compute", "model_cache_mb", T_INT, "2048", 0, 10000000, NULL, F(model_cache_mb),
-     "Models kept loaded for predict, test and generate, in MiB of host memory (S55): a request\n"
+     "Models kept loaded for predict, test and generate, in MiB of host memory: a request\n"
      "then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.\n"
      "A model is read again after any write (upload, overwrite, training). 0 = no cache."},
     {"compute", "model_cache_idle_minutes", T_INT, "30", 0, 100000, NULL, F(model_cache_idle_minutes),
@@ -138,9 +138,9 @@ static const key k_keys[] = {
     {"storage", "model_retention", T_STR, "keep", 0, 0, NULL, F(model_retention),
      "When stored (save=server) models are deleted: keep, or any of downloaded (after a whole\n"
      "download), ttl:HOURS (since last use)."},
-    {"storage", "client_model_retention", T_STR, "", 0, 0, NULL, F(client_model_retention),
-     "When save=client models are deleted: downloaded, ttl:HOURS or both (whichever comes\n"
-     "first); empty = ttl:client_model_hours."},
+    {"storage", "client_model_retention", T_STR, "keep", 0, 0, NULL, F(client_model_retention),
+     "When save=client models are deleted: keep (default: until deleted), downloaded, ttl:HOURS or\n"
+     "both (whichever comes first); empty = ttl:client_model_hours."},
     {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
     {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
      "Jobs that may wait; more get queue_full."},
@@ -148,8 +148,17 @@ static const key k_keys[] = {
      "Jobs of batches held beyond the queue's limits (queue_size, max_queued_jobs), server-wide:\n"
      "a batch is accepted whole, and its jobs past the limit join the queue in order as room\n"
      "frees. 0 = none held: a job past the limit gets queue_full, batch or not."},
-    {"jobs", "keep_finished_hours", T_INT, "24", 0, 100000, NULL, F(keep_finished_hours),
-     "How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir)."},
+    {"jobs", "max_held_per_user", T_INT, "100", 0, 1000000, NULL, F(max_held_per_user),
+     "Jobs of batches one user may have held. A user's held jobs also count against\n"
+     "their max_queued_jobs for jobs outside a batch. A batch created with its number of jobs\n"
+     "(`batch create --jobs N`) that would not fit is refused whole, saying how many fit."},
+    {"jobs", "keep_finished_hours", T_INT, "0", 0, 100000, NULL, F(keep_finished_hours),
+     "How long finished jobs (and their results) stay listed; 0 (default) = until `jobs.delete`.\n"
+     "Jobs survive restarts (jobs dir)."},
+    {"jobs", "checkpoint_every", T_INT, "0", 0, 100000, NULL, F(checkpoint_every),
+     "A training job saves its model as MODEL@checkpoint every N epochs (a read-only version that\n"
+     "test and predict read while it trains), when the request does not say (checkpoint_every);\n"
+     "0 = none unless asked."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
     {"jobs", "resume_interrupted", T_BOOL, "true", 0, 0, NULL, F(resume_interrupted),
@@ -166,7 +175,7 @@ static const key k_keys[] = {
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
     {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
     {"limits", "upload_zstd_window_mb", T_INT, "128", 0, 2048, NULL, F(upload_zstd_window_mb),
-     "Compressed dataset uploads (zstd, S52): the largest window a stream may ask for, in MiB (a power\n"
+     "Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power\n"
      "of 2 is used, rounded down); each compressed upload being received holds at most this much (or\n"
      "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
      "uncompressed uploads only (the capability upload-zstd is not announced)."},

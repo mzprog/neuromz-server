@@ -79,6 +79,39 @@ int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
     return 0;
 }
 
+/* the validation datasets a request names: "validations" (an array of names) or "validation", or none
+ * (*n 0); 0 = ok */
+int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
+    const nmzp_val *a = nmzp_get(req, "validations");
+    const char *one = nmzp_get_str(req, "validation");
+    size_t k;
+    *out = NULL;
+    *n = 0;
+    if (!nmzp_is_nil(a)) {
+        if (one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"validation\" or \"validations\", not both");
+        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > 64)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"validations\" is an array of 1 to 64 dataset names");
+        if (!(*out = calloc(a->n, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        for (k = 0; k < a->n; k++) {
+            const char *nm = nmzp_str(nmzp_at(a, k));
+            if (!nm || !nmzp_name_valid(nm)) {
+                free(*out);
+                *out = NULL;
+                return api_fail(e, NMZP_E_INVALID_NAME, "validations[%lu] is not a valid dataset name", (unsigned long)k);
+            }
+            snprintf((*out)[k], sizeof (*out)[k], "%s", nm);
+        }
+        *n = (int)a->n;
+        return 0;
+    }
+    if (!nmzp_get(req, "validation") || nmzp_is_nil(nmzp_get(req, "validation"))) return 0;
+    if (!one || !nmzp_name_valid(one)) return api_fail(e, NMZP_E_INVALID_NAME, "\"validation\" is not a valid dataset name");
+    if (!(*out = calloc(1, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    snprintf((*out)[0], sizeof (*out)[0], "%s", one);
+    *n = 1;
+    return 0;
+}
+
 /* the content of the training datasets in order: one dataset's SHA-256, or a
  * SHA-256 of theirs; 0 = every one exists */
 int sets_sha(const char *project, char (*sets)[65], int n, char out[65]) {
@@ -109,6 +142,10 @@ void fill_from_body(job *j) {
     j->sets = NULL;
     j->n_sets = 0;
     if (req && request_sets(req, &j->sets, &j->n_sets, &e) != 0) j->n_sets = 0;
+    free(j->vsets);
+    j->vsets = NULL;
+    j->n_vsets = 0;
+    if (req && request_vsets(req, &j->vsets, &j->n_vsets, &e) != 0) j->n_vsets = 0;
     nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
     snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && nmzp_name_valid(nf) ? nf : "");
     nmzp_val_free(req);
@@ -131,6 +168,23 @@ void write_job(const job *j) { /* lock held */
     nmzp_jw_kint(&w, "seq", j->seq);
     nmzp_jw_kstr(&w, "project", j->project);
     nmzp_jw_kstr(&w, "batch", j->batch_id);
+    nmzp_jw_kstr(&w, "tags", j->tags);
+    nmzp_jw_kstr(&w, "as", j->as);
+    nmzp_jw_knum(&w, "order", j->order); /* a waiting job's place */
+    nmzp_jw_kbool(&w, "paused", j->paused);
+    nmzp_jw_kint(&w, "checkpoint_every", j->ckpt_every);
+    nmzp_jw_kint(&w, "checkpoint_epoch", j->ckpt_epoch);
+    if (j->warned) { /* the collapse check's warning */
+        nmzp_jw_kint(&w, "warned", j->warned);
+        nmzp_jw_kint(&w, "warn_dead_units", j->wd_units);
+        nmzp_jw_kint(&w, "warn_relu_units", j->wd_relu);
+        nmzp_jw_kint(&w, "warn_dead_layer", j->wd_layer);
+        nmzp_jw_kint(&w, "warn_dead_epoch", j->wd_epoch);
+        nmzp_jw_kint(&w, "warn_constant_epoch", j->wc_epoch);
+        num_j(&w, "warn_preact", j->wp_value);
+        nmzp_jw_kint(&w, "warn_preact_layer", j->wp_layer);
+        nmzp_jw_kint(&w, "warn_preact_epoch", j->wp_epoch);
+    }
     nmzp_jw_kstr(&w, "owner", j->owner);
     nmzp_jw_kint(&w, "owner_perms", j->owner_perms);
     nmzp_jw_kbool(&w, "owner_legacy", j->owner_legacy);
@@ -176,6 +230,10 @@ void write_job(const job *j) { /* lock held */
         nmzp_jw_kbool(&w, "stopped", j->res.stopped);
         nmzp_jw_kint(&w, "best_epoch", j->res.best_epoch);
         nmzp_jw_kbool(&w, "early_stopped", j->res.early_stopped);
+        nmzp_jw_kint(&w, "norm_fit_rows", j->res.norm_fit_rows);
+        nmzp_jw_kint(&w, "train_samples", j->res.n_train);
+        nmzp_jw_kint(&w, "val_samples", j->res.n_val);
+        nmzp_jw_kbool(&w, "val_random", j->res.val_random);
         nmzp_jw_knum(&w, "target_loss", j->target_loss);
         nmzp_jw_end_obj(&w);
     }
@@ -223,6 +281,7 @@ void write_batch(const batch *b) { /* lock held */
     nmzp_jw_kstr(&w, "owner", b->owner);
     nmzp_jw_kstr(&w, "label", b->label);
     nmzp_jw_kint(&w, "created", b->created);
+    if (b->expected) nmzp_jw_kint(&w, "expected", b->expected);
     nmzp_jw_end_obj(&w);
     if (!buf.oom) plat_write_file(path, buf.data, buf.len);
     nmzp_buf_free(&buf);

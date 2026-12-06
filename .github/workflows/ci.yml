@@ -1,17 +1,17 @@
-# CI for the server (the badge; testing is local, DESIGN S24): Linux (GCC, Clang; Release, and ASan + UBSan with the
+# CI for the server (the badge; testing is local): Linux (GCC, Clang; Release, and ASan + UBSan with the
 # protocol's own tests and a longer phase of mutated frames against the live
 # server),
 # Windows (MSVC), and the CUDA build compiled on Linux and Windows (no GPU on
 # the runners: the gpu test reports "skipped", auto falls back to the CPU).
 # Every build runs the integration test, which starts the server on a random
 # port and runs the protocol's conformance suite against it. The library and
-# the protocol come from GitHub at the commits CMakeLists.txt pins (DESIGN
-# S25); a manual run may name another ref of the protocol (protocol_ref) to
+# the protocol come from GitHub at the commits CMakeLists.txt pins (full
+# SHAs); a manual run may name another ref of the protocol (protocol_ref) to
 # try one.
 name: CI
 # Local checks are the rule (scripts/linux-check.sh and the Windows check): CI only shows visitors that a
-# release works. It runs on pushes to pre-release (fast-forwarded from 2.0.0-dev) and to the release branch
-# (main; master until it is renamed), on tags, and by hand; never on 2.0.0-dev.
+# release works. It runs on pushes to pre-release (fast-forwarded from 2.1.0-dev) and to the release branch
+# (main; master until it is renamed), on tags, and by hand; never on 2.1.0-dev.
 on:
   push:
     branches: [pre-release, main, master]

@@ -12,11 +12,12 @@
 
 static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     job *j;
-    long counts[N_STATES] = {0}, njobs = 0, done = 0, total = 0, unknown = 0;
+    long counts[N_STATES] = {0}, njobs = 0, unknown = 0;
+    long long done = 0, total = 0; /* epochs x batches of big jobs */
     int i;
     const char *state;
     for (j = g_jobs; j; j = j->next) {
-        long t;
+        long long t;
         if (strcmp(j->batch_id, b->id)) continue;
         njobs++;
         counts[j->state]++;
@@ -39,6 +40,7 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     nmzp_mw_kstr(w, "owner", b->owner);
     nmzp_mw_kstr(w, "label", b->label[0] ? b->label : NULL);
     nmzp_mw_kint(w, "created", b->created);
+    if (b->expected) nmzp_mw_kint(w, "expected", b->expected); /* the jobs announced at its creation */
     nmzp_mw_kstr(w, "state", state);
     nmzp_mw_kint(w, "jobs", njobs);
     nmzp_mw_kint(w, "jobs_finished", counts[J_SUCCEEDED] + counts[J_FAILED] + counts[J_CANCELLED] + counts[J_INTERRUPTED]);
@@ -53,11 +55,24 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     nmzp_mw_end_map(w);
 }
 
-int jobs_batch_create(const char *project, const char *label, const user *u, nmzp_mw *w, api_error *e) {
+int jobs_batch_create(const char *project, const char *label, long jobs, const user *u, nmzp_mw *w, api_error *e) {
     batch *b;
     if (label && strlen(label) > 128) return api_fail(e, NMZP_E_BAD_REQUEST, "a label of at most 128 bytes");
     if (!(b = calloc(1, sizeof *b))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     plat_lock(&g_mu);
+    if (jobs > 0) { /* all of them fit now (queued or held), or the batch is refused whole */
+        long q, h;
+        promote();
+        jobs_room_now(project, u->name, &q, &h);
+        if (jobs > q + h) {
+            plat_unlock(&g_mu);
+            free(b);
+            return api_fail(e, NMZP_E_QUEUE_FULL, "a batch of %ld jobs does not fit: %ld fit now (%ld in the queue, %ld held for "
+                            "it; max_held_per_user %d, max_held %d); submit at most %ld, or wait for jobs to finish",
+                            jobs, q + h, q, h, g_srv.cfg.max_held_per_user, g_srv.cfg.max_held, q + h);
+        }
+        b->expected = jobs;
+    }
     b->seq = ++g_bseq;
     snprintf(b->id, sizeof b->id, "b%ld", b->seq);
     snprintf(b->project, sizeof b->project, "%s", project);
@@ -129,14 +144,14 @@ int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         n++;
     }
     batch_object(b, w);
-    promote(); /* the places it had in the queue go to other held jobs (S46), even while every worker is busy */
+    promote(); /* the places it had in the queue go to other held jobs, even while every worker is busy */
     plat_cond_broadcast(&g_work);
     plat_unlock(&g_mu);
     log_line(LOG_INFO, "batch", "id=%s cancelled=%d user=%s", id, n, log_quote(u->name));
     return 0;
 }
 
-/* who may delete a finished job (S42): its owner with train, or the
+/* who may delete a finished job: its owner with train, or the
  * project's owner, being at least a trainer of its project; or an admin */
 static int may_delete(const job *j, const user *u) {
     return (u->perms & PERM_ADMIN) || (accounts_role(j->project, u) >= ROLE_TRAINER && may_manage(j, u));

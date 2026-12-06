@@ -1,5 +1,5 @@
 /* settings.c — limits and retention policies, inherited system → user →
- * project (DESIGN S30). The system level is the configuration file; users
+ * project. The system level is the configuration file; users
  * and projects store values of their own in the accounts file, and a
  * lower level may only tighten what the level above allows:
  *

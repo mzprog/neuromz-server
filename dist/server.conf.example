@@ -104,7 +104,7 @@ cpu_kernels = fast
 
 # The GPU code of jobs and inference that do not ask for one (a request's gpu_driver): native (the
 # library's kernels and cuBLAS) or cudnn (NVIDIA's cuDNN 9 for the convolutions, where it is installed;
-# elsewhere the native code runs). See the library's decision 210 for when each is faster.
+# elsewhere the native code runs). The library's docs/DESIGN.md says when each is faster.
 # one of: native|cudnn
 gpu_driver = native
 
@@ -115,14 +115,14 @@ cudnn_path = ""
 # Where the CUDA module is when it is not next to neuromz-server: its file (neuromz_cuda.dll /
 # libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only (where the
 # NeuroMZ package puts it). Without the module, or without a usable GPU, the server computes on the CPU
-# (the library's decisions 224, 226).
+# (and says why in its log).
 cuda_module = ""
 
 # Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set).
 # 0..63
 cuda_device = 0
 
-# Threads for one CPU job (OpenMP builds: the library's nmz_threads_set, S49); 0 = OpenMP's default
+# Threads for one CPU job (OpenMP builds: the library's nmz_threads_set); 0 = OpenMP's default
 # (OMP_NUM_THREADS when the server was started with it, else every core).
 # 0..1024
 cpu_threads = 0
@@ -143,7 +143,7 @@ gpu_idle_release_minutes = 5
 # 0..100000
 max_keep_alive_minutes = 240
 
-# Models kept loaded for predict, test and generate, in MiB of host memory (S55): a request
+# Models kept loaded for predict, test and generate, in MiB of host memory: a request
 # then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.
 # A model is read again after any write (upload, overwrite, training). 0 = no cache.
 # 0..10000000
@@ -207,9 +207,9 @@ dataset_retention = keep
 # download), ttl:HOURS (since last use).
 model_retention = keep
 
-# When save=client models are deleted: downloaded, ttl:HOURS or both (whichever comes
-# first); empty = ttl:client_model_hours.
-client_model_retention = ""
+# When save=client models are deleted: keep (default: until deleted), downloaded, ttl:HOURS or
+# both (whichever comes first); empty = ttl:client_model_hours.
+client_model_retention = keep
 
 [jobs]
 
@@ -227,9 +227,22 @@ queue_size = 16
 # 0..1000000
 max_held = 1000
 
-# How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir).
+# Jobs of batches one user may have held. A user's held jobs also count against
+# their max_queued_jobs for jobs outside a batch. A batch created with its number of jobs
+# (`batch create --jobs N`) that would not fit is refused whole, saying how many fit.
+# 0..1000000
+max_held_per_user = 100
+
+# How long finished jobs (and their results) stay listed; 0 (default) = until `jobs.delete`.
+# Jobs survive restarts (jobs dir).
 # 0..100000
-keep_finished_hours = 24
+keep_finished_hours = 0
+
+# A training job saves its model as MODEL@checkpoint every N epochs (a read-only version that
+# test and predict read while it trains), when the request does not say (checkpoint_every);
+# 0 = none unless asked.
+# 0..100000
+checkpoint_every = 0
 
 # Where jobs and batches are kept (one file each), so the queue survives a restart.
 # default (state): jobs
@@ -260,7 +273,7 @@ max_inflight_per_connection = 8
 # 1..100000
 max_upload_mb = 64
 
-# Compressed dataset uploads (zstd, S52): the largest window a stream may ask for, in MiB (a power
+# Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power
 # of 2 is used, rounded down); each compressed upload being received holds at most this much (or
 # its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take
 # uncompressed uploads only (the capability upload-zstd is not announced).

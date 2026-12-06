@@ -224,7 +224,7 @@ static void test_paths(void) {
 }
 
 /* files deeper than Windows' MAX_PATH (260 characters): directories made, a file written (a temporary name and
- * a replace), read, listed, renamed and removed. The partial file of an upload (S43) has a name of 100 characters
+ * a replace), read, listed, renamed and removed. The partial file of a resumable upload has a name of 100 characters
  * and more, so a server or a test run in a deep directory met the limit ("cannot write the upload's bytes"). */
 static void count_part(const char *name, void *ud) {
     (void)name;
@@ -261,7 +261,7 @@ static void test_long_paths(void) {
     CHECK(plat_rmdir(cwd_dir) == 0 && !plat_is_dir(cwd_dir));
 }
 
-/* private files (S60): what the server writes is its own, a rewrite or an atomic replace keeps it so, and a
+/* private files: what the server writes is its own, a rewrite or an atomic replace keeps it so, and a
  * file or directory left readable by others is made private and reported once. POSIX: the modes; Windows:
  * plat_private's protected DACL (the second call finds nothing open). */
 #if !defined(_WIN32)
@@ -369,7 +369,7 @@ static int wait_job(const char *id, const char *state, int seconds) {
         nmzp_buf_init(&b);
         nmzp_mw_init(&w, &b);
         memset(&e, 0, sizeof e);
-        jobs_json(id, &all, &w, &e);
+        jobs_json(id, 0, &all, &w, &e);
         v = nmzp_decode(b.data, b.len, NULL, 0);
         ok = v && nmzp_get_str(v, "state") && !strcmp(nmzp_get_str(v, "state"), state);
         nmzp_val_free(v);
@@ -392,7 +392,7 @@ static long long job_int(const char *id, const char *key) {
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
     memset(&e, 0, sizeof e);
-    jobs_json(id, &all, &w, &e);
+    jobs_json(id, 0, &all, &w, &e);
     v = nmzp_decode(b.data, b.len, NULL, 0);
     nmzp_get_int(v, key, &x);
     nmzp_val_free(v);
@@ -511,8 +511,28 @@ static void test_settings_queue(void) {
         long ver = 0;
         char path[CFG_PATH];
         CHECK(work_build(av, 3, &u, &net, NULL, &e) == 0);
-        CHECK(store_put_model(DEFAULT_PROJECT, "cm", &u, "client", net, 0, NULL, NULL, &e) == 0);
-        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &u, "server", net, 0, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "cm", &u, "client", net, 0, NULL, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &u, "server", net, 0, NULL, NULL, NULL, &e) == 0);
+        { /* an uploaded file's SHA-256 stays with its version; any other write clears it */
+            static const char sha[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            int k;
+            for (k = 0; k < 2; k++) {
+                nmzp_buf ub;
+                nmzp_mw w2;
+                nmzp_val *v;
+                CHECK(store_put_model(DEFAULT_PROJECT, "up", &u, "server", net, k, NULL, k ? NULL : sha, NULL, &e) == 0);
+                nmzp_buf_init(&ub);
+                nmzp_mw_init(&w2, &ub);
+                CHECK(store_model_json(DEFAULT_PROJECT, "up", 1, &w2, &e) == 0);
+                v = nmzp_decode(ub.data, ub.len, NULL, 0);
+                CHECK(v != NULL);
+                if (k == 0) CHECK(nmzp_get_str(v, "upload_sha256") && !strcmp(nmzp_get_str(v, "upload_sha256"), sha));
+                else CHECK(nmzp_get(v, "upload_sha256") == NULL);
+                nmzp_val_free(v);
+                nmzp_buf_free(&ub);
+            }
+            CHECK(store_delete_model(DEFAULT_PROJECT, "up", &u, 1, NULL, &e) == 0);
+        }
         CHECK(store_put_dataset(DEFAULT_PROJECT, "xor", &u, "csv", NULL, "0,0,0\n0,1,1\n1,0,1\n1,1,0\n", 24, 0, NULL, NULL, &e) == 0);
         nmz_net_free(net);
         store_sweep(nmzp_now() + 3600);
@@ -564,7 +584,7 @@ static void test_settings_queue(void) {
         user boss = admin;
         CHECK(work_build(av, 3, &u, &net, NULL, &e) == 0);
         store_model_unclaim(DEFAULT_PROJECT, "sm", id);
-        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &boss, "server", net, 1, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &boss, "server", net, 1, NULL, NULL, NULL, &e) == 0);
         nmz_net_free(net);
     }
     CHECK(jobs_start(err, sizeof err) == 0);

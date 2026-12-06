@@ -120,14 +120,14 @@ static void compute_setup(void) {
         snprintf(v, sizeof v, "%d", g_srv.cfg.cuda_device);
         plat_setenv("CUDA_VISIBLE_DEVICES", v);
     }
-    /* the threads of a CPU job's products (S49): the library's own count, since OMP_NUM_THREADS set here would
+    /* the threads of a CPU job's products: the library's own count, since OMP_NUM_THREADS set here would
      * come after the OpenMP runtime read it (at load, before main); 0 leaves OpenMP's default */
     if (g_srv.cfg.cpu_threads > 0) nmz_threads_set(g_srv.cfg.cpu_threads);
-    { /* the CPU kernels of every job and request (S45; the library's decision 208) */
+    { /* the CPU kernels of every job and request: fast by default, reference by choice */
         nmz_cpu_kernels k = NMZ_CPU_FAST;
         if (nmz_cpu_kernels_parse(g_srv.cfg.cpu_kernels, &k) == NMZ_OK) nmz_cpu_kernels_set(k);
     }
-    { /* the GPU driver of jobs and requests that do not ask for one, and where cuDNN is (S48; decision 210) */
+    { /* the GPU driver of jobs and requests that do not ask for one, and where cuDNN is */
         nmz_gpu_driver d = NMZ_GPU_NATIVE;
         if (nmz_gpu_driver_parse(g_srv.cfg.gpu_driver, &d) == NMZ_OK) nmz_gpu_driver_set(d);
         if (g_srv.cfg.cudnn_path[0]) nmz_cudnn_path_set(g_srv.cfg.cudnn_path);
@@ -157,7 +157,7 @@ int server_run(int service_mode) {
         fprintf(stderr, "neuromz-server: %s", config_warnings());
         log_line(LOG_WARN, "start", "message=%s", log_quote(config_warnings()));
     }
-    private_files_fix(); /* files left readable by others: private again, with a warning (S60) */
+    private_files_fix(); /* files left readable by others: private again, with a warning */
     compute_setup();
     if (nmzp_net_init()) {
         log_line(LOG_ERROR, "start", "message=%s", log_quote("the socket library did not start"));
@@ -230,7 +230,7 @@ int server_run(int service_mode) {
 }
 
 int main(int argc, char **argv) {
-    plat_private_init(); /* what the server creates is its own: tokens, accounts, models (S60) */
+    plat_private_init(); /* what the server creates is its own: tokens, accounts, models */
     argv = plat_utf8_args(argc, argv); /* paths on the command line in UTF-8, as in the config file */
     if (parse_args(argc, argv, &g_opt)) return 2;
     if (g_opt.example) {

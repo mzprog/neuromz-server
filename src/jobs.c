@@ -1,5 +1,5 @@
 /* jobs.c — the training queue (PROTOCOL.md §12.4), batches (§12.10) and
- * the events of jobs (§9), kept on disk (DESIGN S12, S13, S32, S33).
+ * the events of jobs (§9), kept on disk.
  *
  * Every job is a file in [jobs] dir: ID.json (the job, rewritten at each
  * change of state and each epoch) and ID.events (its numbered events,
@@ -14,7 +14,7 @@
  *
  * Scheduling: max_concurrent worker threads take the next runnable job,
  * round robin between the users who have one (each user's oldest first),
- * within the limits of settings (S30): jobs running at once per user and
+ * within the limits of settings: jobs running at once per user and
  * per project, and a day's GPU minutes per user and per project (over it,
  * "auto" runs on the CPU and "cuda" waits for the next day). Each worker
  * selects its job's device for itself (nmz_backend_select_thread) and
@@ -22,7 +22,7 @@
  * on_batch callbacks; a cancel makes on_batch ask the library to stop after
  * the current batch. A job that runs out of GPU memory while other GPU jobs
  * run goes back to the queue and runs again when it has the GPU to itself;
- * out of memory alone, it fails cleanly (decision S12). */
+ * out of memory alone, it fails cleanly. */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,15 +118,75 @@ static void time_or_nil(nmzp_mw *w, const char *k, long long t) {
     else nmzp_mw_knil(w, k);
 }
 
-long steps_total(const job *j) { return j->batches > 0 && j->epochs > 0 ? (long)j->epochs * j->batches : 0; }
+long long steps_total(const job *j) { return j->batches > 0 && j->epochs > 0 ? (long long)j->epochs * j->batches : 0; }
+
+/* the collapse warnings of bits as "warnings": [{"code", "epoch", the numbers, "message"}] (lock held) */
+void warning_objects(const job *j, int bits, nmzp_mw *w) {
+    char m[240];
+    nmzp_mw_key(w, "warnings");
+    nmzp_mw_arr(w);
+    if (bits & 1) {
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "code", "dead_units");
+        nmzp_mw_kint(w, "epoch", j->wd_epoch);
+        nmzp_mw_kint(w, "units", j->wd_units);
+        nmzp_mw_kint(w, "relu_units", j->wd_relu);
+        nmzp_mw_kint(w, "layer", j->wd_layer + 1);
+        snprintf(m, sizeof m, "%d of %d relu units output 0 for every sample (dead; from layer %d, epoch %d): a lower "
+                 "learning rate, or leaky_relu, keeps them alive", j->wd_units, j->wd_relu, j->wd_layer + 1, j->wd_epoch);
+        nmzp_mw_kstr(w, "message", m);
+        nmzp_mw_end_map(w);
+    }
+    if (bits & 2) {
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "code", "constant_output");
+        nmzp_mw_kint(w, "epoch", j->wc_epoch);
+        snprintf(m, sizeof m, "the output is the same for every sample (epoch %d): the net has collapsed to a constant; "
+                 "a lower learning rate helps, or inputs on a smaller scale", j->wc_epoch);
+        nmzp_mw_kstr(w, "message", m);
+        nmzp_mw_end_map(w);
+    }
+    if (bits & 4) {
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "code", "large_preactivation");
+        nmzp_mw_kint(w, "epoch", j->wp_epoch);
+        nmzp_mw_kfloat(w, "value", j->wp_value);
+        nmzp_mw_kint(w, "layer", j->wp_layer + 1);
+        snprintf(m, sizeof m, "a pre-activation reaches %.3g (layer %d, epoch %d): the inputs or the weights are very "
+                 "large; normalize the inputs or lower the learning rate", j->wp_value, j->wp_layer + 1, j->wp_epoch);
+        nmzp_mw_kstr(w, "message", m);
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_arr(w);
+}
 
 void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "id", j->id);
     nmzp_mw_kstr(w, "type", j->type[0] ? j->type : "train");
-    nmzp_mw_kstr(w, "state", k_state[j->state]);
+    /* asked to stop and still at it: "cancelling" until it ends */
+    nmzp_mw_kstr(w, "state", j->cancel && WORKING(j) ? "cancelling" : k_state[j->state]);
     nmzp_mw_kstr(w, "project", j->project);
     nmzp_mw_kstr(w, "batch", j->batch_id[0] ? j->batch_id : NULL);
+    if (j->as[0]) { /* the version it saves */
+        char v[100];
+        snprintf(v, sizeof v, "%s@%s", j->model, j->as);
+        nmzp_mw_kstr(w, "version_saved", v);
+    }
+    nmzp_mw_key(w, "tags");
+    nmzp_mw_arr(w);
+    {
+        const char *p = j->tags;
+        while (*p) {
+            const char *c = strchr(p, ',');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            char one[32];
+            snprintf(one, sizeof one, "%.*s", (int)(len < 31 ? len : 31), p);
+            nmzp_mw_str(w, one);
+            p += len + (c ? 1 : 0);
+        }
+    }
+    nmzp_mw_end_arr(w);
     nmzp_mw_kstr(w, "owner", j->owner);
     nmzp_mw_kstr(w, "model", j->model);
     nmzp_mw_kstr(w, "dataset", j->dataset);
@@ -138,6 +198,13 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_end_arr(w);
     }
     nmzp_mw_kstr(w, "validation", j->validation[0] ? j->validation : NULL);
+    if (j->n_vsets > 1) { /* several validation datasets, joined in order */
+        int k;
+        nmzp_mw_key(w, "validations");
+        nmzp_mw_arr(w);
+        for (k = 0; k < j->n_vsets; k++) nmzp_mw_str(w, j->vsets[k]);
+        nmzp_mw_end_arr(w);
+    }
     nmzp_mw_kstr(w, "device_requested", j->device_req);
     nmzp_mw_kstr(w, "device", j->device[0] ? j->device : NULL);
     nmzp_mw_kstr(w, "save", j->save);
@@ -145,7 +212,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     time_or_nil(w, "created", j->created);
     time_or_nil(w, "started", j->started);
     time_or_nil(w, "finished", j->finished);
-    if (j->type[0] && strcmp(j->type, "train")) { /* predict: rows, importance: passes over the data (S41) */
+    if (j->type[0] && strcmp(j->type, "train")) { /* predict: rows, importance: passes over the data */
         nmzp_mw_kint(w, "done", j->prog_done);
         nmzp_mw_kint(w, "total", j->prog_total);
         nmzp_mw_kstr(w, "unit", !strcmp(j->type, "predict") ? "rows" : "passes");
@@ -155,6 +222,20 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kstr(w, "unit", "batches");
     }
     if (j->waiting[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
+    if (j->warned) warning_objects(j, j->warned, w);
+    if (j->ckpt_epoch > 0) { /* the last checkpoint */
+        char v[100];
+        snprintf(v, sizeof v, "%s@checkpoint", j->model);
+        nmzp_mw_key(w, "checkpoint");
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "model", v);
+        nmzp_mw_kint(w, "epoch", j->ckpt_epoch);
+        nmzp_mw_end_map(w);
+    }
+    if (WAITING(j)) {
+        nmzp_mw_kfloat(w, "order", j->order);
+        nmzp_mw_kbool(w, "paused", j->paused);
+    }
     if (j->state == J_PREPARING) nmzp_mw_kfloat(w, "setup_s", nmzp_clock() - j->t0); /* so far */
     else if (j->setup_s > 0) nmzp_mw_kfloat(w, "setup_s", j->setup_s);
     else nmzp_mw_knil(w, "setup_s");
@@ -189,7 +270,13 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kbool(w, "converged", j->res.converged);
         nmzp_mw_kbool(w, "stopped", j->res.stopped);
         nmzp_mw_kint(w, "best_epoch", j->res.best_epoch);
-        nmzp_mw_kbool(w, "early_stopped", j->res.early_stopped); /* patience ended it before max_epochs (S41) */
+        nmzp_mw_kbool(w, "early_stopped", j->res.early_stopped); /* patience ended it before max_epochs */
+        nmzp_mw_kint(w, "norm_fit_rows", j->res.norm_fit_rows); /* rows the normalization was fitted on */
+        if (j->res.n_train > 0) { /* how many trained and validated, and whether those were taken at random */
+            nmzp_mw_kint(w, "train_samples", j->res.n_train);
+            nmzp_mw_kint(w, "val_samples", j->res.n_val);
+            nmzp_mw_kbool(w, "val_random", j->res.val_random);
+        }
         nmzp_mw_kfloat(w, "target_loss", j->target_loss);
         nmzp_mw_end_map(w);
     } else {
@@ -271,27 +358,41 @@ void free_job(job *j) {
     free_events(j);
     free(j->body);
     free(j->sets);
+    free(j->vsets);
     free(j->result_mp);
     free(j);
 }
 
-/* jobs on one model run in the order they came (S44): the nearest earlier job on j's model that has
+/* jobs on one model run in the order they came: the nearest earlier job on j's model that has
  * not finished, or NULL (lock held) */
 static job *model_ahead(const job *j) {
     job *k, *best = NULL;
     for (k = g_jobs; k; k = k->next)
-        if (k != j && k->seq < j->seq && (WAITING(k) || WORKING(k)) && !strcmp(k->project, j->project) &&
-            !strcmp(k->model, j->model) && (!best || k->seq > best->seq))
-            best = k;
+        if (k != j && (WORKING(k) || (WAITING(k) && k->order < j->order)) && !strcmp(k->project, j->project) &&
+            !strcmp(k->model, j->model) && (!best || WORKING(k) || (!WORKING(best) && k->order > best->order)))
+            best = k; /* a running one first: nothing passes it */
     return best;
 }
+
+/* k waits after j: every waiting job does once j has started (nothing passes a started job) */
+static int after(const job *k, const job *j) { return j->started || k->order > j->order; }
 
 /* the next job in j's model's queue: the earliest waiting one after j, queued or held (lock held) */
 static job *model_next(const job *j) {
     job *k, *best = NULL;
     for (k = g_jobs; k; k = k->next)
-        if (k != j && k->seq > j->seq && WAITING(k) && !strcmp(k->project, j->project) &&
-            !strcmp(k->model, j->model) && (!best || k->seq < best->seq))
+        if (k != j && after(k, j) && WAITING(k) && !strcmp(k->project, j->project) &&
+            !strcmp(k->model, j->model) && (!best || k->order < best->order))
+            best = k;
+    return best;
+}
+
+/* the next waiting training job on j's model */
+static job *model_next_train(const job *j) {
+    job *k, *best = NULL;
+    for (k = g_jobs; k; k = k->next)
+        if (k != j && after(k, j) && WAITING(k) && !strcmp(k->project, j->project) && !strcmp(k->model, j->model) &&
+            !strcmp(k->type[0] ? k->type : "train", "train") && (!best || k->order < best->order))
             best = k;
     return best;
 }
@@ -322,7 +423,10 @@ static void release(job *j) { /* lock held */
             for (k = 0; k < j->n_sets; k++) store_dataset_use(j->project, j->sets[k], -1, trained);
         else
             store_dataset_use(j->project, j->dataset, -1, trained);
-        if (j->validation[0]) store_dataset_use(j->project, j->validation, -1, 0);
+        if (j->n_vsets)
+            for (k = 0; k < j->n_vsets; k++) store_dataset_use(j->project, j->vsets[k], -1, 0);
+        else if (j->validation[0])
+            store_dataset_use(j->project, j->validation, -1, 0);
         if (j->norm_from[0]) store_dataset_use(j->project, j->norm_from, -1, 0);
     }
     j->uses_sets = 0;
@@ -335,8 +439,11 @@ void finish(job *j, int state) { /* lock held */
     j->elapsed = j->t0 > 0 ? nmzp_clock() - j->t0 : 0;
     release(j);
     push_state(j, "end");
-    /* the model's later jobs counted on this one (a curriculum, then its shuffled run): they go too, saying why (S44) */
-    while ((state == J_FAILED || state == J_CANCELLED) && (n = model_next(j)) != NULL) {
+    /* the model's later training jobs counted on this one (a curriculum, then its shuffled run): they go too, saying
+     * why. Only training builds on training: a predict, test or importance job queued behind reads the model
+     * as it is and runs */
+    while ((state == J_FAILED || state == J_CANCELLED) && !strcmp(j->type[0] ? j->type : "train", "train") &&
+           (n = model_next_train(j)) != NULL) {
         snprintf(n->err_code, sizeof n->err_code, "cancelled");
         snprintf(n->err_msg, sizeof n->err_msg, "job %s, ahead of it on model %s, %s%s%.500s", j->id, j->model,
                  state == J_FAILED ? "failed" : "was cancelled", state == J_FAILED ? ": " : "",
@@ -409,9 +516,9 @@ static int running_of(char kind, const char *name) { /* lock held */
     return n;
 }
 
-static int queue_room(const char *project, const char *owner, api_error *e);
+static int queue_room(const char *project, const char *owner, int held_too, api_error *e);
 
-/* a held job's reason, from the limit queue_room named (S46) */
+/* a held job's reason, from the limit queue_room named */
 static void held_text(job *j, const api_error *e) {
     /* the limit's text, cut to what fits in waiting[] around the fixed words (66 characters); bounded with
      * %.*s so that GCC's -Wformat-truncation can see it fits */
@@ -425,7 +532,7 @@ static void held_text(job *j, const api_error *e) {
 }
 
 /* a batch's jobs held beyond the queue's limits join the queue, oldest first, while the limits leave
- * room (S46): after a job leaves the queue (it starts, is cancelled or fails), and before a new job
+ * room: after a job leaves the queue (it starts, is cancelled or fails), and before a new job
  * is placed, so a later job never passes a held one (lock held) */
 void promote(void) {
     job *j;
@@ -445,7 +552,7 @@ void promote(void) {
             skip = !strcmp(blocked[k]->owner, first->owner) && !strcmp(blocked[k]->project, first->project);
         if (skip) continue;
         memset(&e, 0, sizeof e);
-        if (queue_room(first->project, first->owner, &e)) {
+        if (queue_room(first->project, first->owner, 0, &e)) {
             held_text(first, &e); /* the reason as it is now */
             if (nb < 32) blocked[nb++] = first;
             continue;
@@ -467,10 +574,15 @@ static job *next_job(void) {
         long *t;
         if (j->state != J_QUEUED) continue;
         j->waiting[0] = '\0';
+        if (j->paused) {
+            snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
+            continue;
+        }
         {
             job *a = model_ahead(j);
-            if (a) { /* FIFO per model; other models' jobs are scheduled around it (S44) */
-                snprintf(j->waiting, sizeof j->waiting, "for %s (an earlier job on model %s)", a->id, j->model);
+            if (a) { /* FIFO per model; other models' jobs are scheduled around it */
+                snprintf(j->waiting, sizeof j->waiting, "for %s (an earlier job on model %s%s)", a->id, j->model,
+                         a->paused ? ", paused" : "");
                 continue;
             }
         }
@@ -491,7 +603,7 @@ static job *next_job(void) {
             continue;
         }
         t = rr_tick(j->owner);
-        if (!pick || (t && *t <= pick_tick)) {
+        if (!pick || (t && (*t < pick_tick || (*t == pick_tick && j->order <= pick->order)))) { /* by order */
             pick = j;
             pick_tick = t ? *t : 0;
         }
@@ -517,17 +629,17 @@ void worker(void *arg) {
             continue;
         }
         memset(&he, 0, sizeof he);
-        if (!j->claimed && hold(j, &he)) { /* its turn on the model, and the model is not to be had (S44) */
+        if (!j->claimed && hold(j, &he)) { /* its turn on the model, and the model is not to be had */
             fail_job(j, &he);
             continue;
         }
-        j->state = J_PREPARING; /* the model and the data are read; run_job says when it computes (S41) */
+        j->state = J_PREPARING; /* the model and the data are read; run_job says when it computes */
         j->started = nmzp_now();
         j->t0 = nmzp_clock();
         j->setup_s = 0;
         j->waiting[0] = '\0';
         push_state(j, "state");
-        promote(); /* its place in the queue goes to the oldest held job (S46) */
+        promote(); /* its place in the queue goes to the oldest held job */
         plat_unlock(&g_mu);
         run_job(j);
         plat_lock(&g_mu);
@@ -603,6 +715,8 @@ static void load_job(const char *file, void *ud) {
     S(type, "type");
     S(project, "project");
     S(batch_id, "batch");
+    S(tags, "tags");
+    S(as, "as");
     S(owner, "owner");
     S(model, "model");
     S(dataset, "dataset");
@@ -620,6 +734,18 @@ static void load_job(const char *file, void *ud) {
 #define N(field, key, type)                                                                                            \
     if (nmzp_json_get_num(o, key, &d)) j->field = (type)d
     N(seq, "seq", long);
+    N(order, "order", double);
+    N(ckpt_every, "checkpoint_every", int);
+    N(ckpt_epoch, "checkpoint_epoch", int);
+    N(warned, "warned", int);
+    N(wd_units, "warn_dead_units", int);
+    N(wd_relu, "warn_relu_units", int);
+    N(wd_layer, "warn_dead_layer", int);
+    N(wd_epoch, "warn_dead_epoch", int);
+    N(wc_epoch, "warn_constant_epoch", int);
+    N(wp_value, "warn_preact", double);
+    N(wp_layer, "warn_preact_layer", int);
+    N(wp_epoch, "warn_preact_epoch", int);
     N(owner_perms, "owner_perms", unsigned);
     N(model_version, "model_version", long);
     N(attempt, "attempt", long);
@@ -629,7 +755,7 @@ static void load_job(const char *file, void *ud) {
     N(epoch, "epoch", int);
     N(epochs, "epochs", int);
     N(batches, "batches", int);
-    N(batches_done, "batches_done", long);
+    N(batches_done, "batches_done", long long);
     N(prog_done, "progress_done", long long);
     N(prog_total, "progress_total", long long);
     N(setup_s, "setup_s", double);
@@ -661,6 +787,10 @@ static void load_job(const char *file, void *ud) {
         if (nmzp_json_get_bool(r, "stopped", &b)) j->res.stopped = b;
         if (nmzp_json_get_num(r, "best_epoch", &d)) j->res.best_epoch = (int)d;
         if (nmzp_json_get_bool(r, "early_stopped", &b)) j->res.early_stopped = b;
+        if (nmzp_json_get_num(r, "norm_fit_rows", &d)) j->res.norm_fit_rows = (int)d;
+        if (nmzp_json_get_num(r, "train_samples", &d)) j->res.n_train = (int)d;
+        if (nmzp_json_get_num(r, "val_samples", &d)) j->res.n_val = (int)d;
+        if (nmzp_json_get_bool(r, "val_random", &b)) j->res.val_random = b;
         if (nmzp_json_get_num(r, "target_loss", &d)) j->target_loss = d;
     }
     j->state = state_of(nmzp_json_get_str(o, "state"));
@@ -701,6 +831,7 @@ static void load_batch(const char *file, void *ud) {
     snprintf(b->label, sizeof b->label, "%s", nmzp_json_get_str(o, "label") ? nmzp_json_get_str(o, "label") : "");
     if (nmzp_json_get_num(o, "seq", &d)) b->seq = (long)d;
     if (nmzp_json_get_num(o, "created", &d)) b->created = (long long)d;
+    if (nmzp_json_get_num(o, "expected", &d)) b->expected = (long)d;
     nmzp_json_free(o);
     if (b->seq > g_bseq) g_bseq = b->seq;
     b->next = g_batches;
@@ -749,7 +880,7 @@ static int hold(job *j, api_error *e) {
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, e)) return -1;
     if (writes_model(j, storage) && !j->claimed) { /* only training writes the model */
         if (!store_model_claim(j->project, j->model, j->id, e)) j->claimed = 1;
-        else if (model_ahead(j)) memset(e, 0, sizeof *e); /* an earlier job holds it: it comes to j in turn (S44) */
+        else if (model_ahead(j)) memset(e, 0, sizeof *e); /* an earlier job holds it: it comes to j in turn */
         else return -1;
     }
     if (!j->uses_sets) {
@@ -758,7 +889,10 @@ static int hold(job *j, api_error *e) {
             for (k = 0; k < j->n_sets; k++) store_dataset_use(j->project, j->sets[k], 1, 0);
         else
             store_dataset_use(j->project, j->dataset, 1, 0);
-        if (j->validation[0]) store_dataset_use(j->project, j->validation, 1, 0);
+        if (j->n_vsets)
+            for (k = 0; k < j->n_vsets; k++) store_dataset_use(j->project, j->vsets[k], 1, 0);
+        else if (j->validation[0])
+            store_dataset_use(j->project, j->validation, 1, 0);
         if (j->norm_from[0]) store_dataset_use(j->project, j->norm_from, 1, 0);
         j->uses_sets = 1;
     }
@@ -776,8 +910,10 @@ static const char *resume_unsafe(const job *j) {
     if ((j->n_sets ? sets_sha(j->project, j->sets, j->n_sets, sha) : store_dataset_sha(j->project, j->dataset, sha)) ||
         (j->dataset_sha[0] && strcmp(sha, j->dataset_sha)))
         return j->n_sets > 1 ? "one of its datasets changed or is gone" : "its dataset changed or is gone";
-    if (j->validation[0] && (store_dataset_sha(j->project, j->validation, sha) || (j->validation_sha[0] && strcmp(sha, j->validation_sha))))
-        return "its validation dataset changed or is gone";
+    if (j->validation[0] &&
+        ((j->n_vsets ? sets_sha(j->project, j->vsets, j->n_vsets, sha) : store_dataset_sha(j->project, j->validation, sha)) ||
+         (j->validation_sha[0] && strcmp(sha, j->validation_sha))))
+        return j->n_vsets > 1 ? "one of its validation datasets changed or is gone" : "its validation dataset changed or is gone";
     return NULL;
 }
 
@@ -809,14 +945,14 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                 push_state(j, "state");
                 interrupted++;
             }
-        } else if (WAITING(j)) { /* queued, or held for room in the queue (S46): each stays as it was */
+        } else if (WAITING(j)) { /* queued, or held for room in the queue: each stays as it was */
             if (hold(j, &e)) fail_job(j, &e);
             else if (j->state == J_HELD) held++;
             else queued++;
         }
     }
     if (held) { /* room the restart left (a raised queue_size, jobs that will not run again) goes to the held jobs
-                 * now, oldest first, before any worker or request looks (S50) */
+                 * now, oldest first, before any worker or request looks */
         promote();
         for (j = g_jobs; j; j = j->next) promoted += j->state == J_HELD;
         promoted = held - promoted;
@@ -934,6 +1070,35 @@ int jobs_active_in(const char *project) {
     return n;
 }
 
+int jobs_training(const char *project, const char *model, char *id, size_t n) {
+    job *j;
+    int found = 0;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j && !found; j = j->next)
+        if (!strcmp(j->type, "train") && !strcmp(j->project, project) && !strcmp(j->model, model) &&
+            (WAITING(j) || WORKING(j))) {
+            if (id && n) snprintf(id, n, "%s", j->id);
+            found = 1;
+        }
+    plat_unlock(&g_mu);
+    return found;
+}
+
+int jobs_using_model(const char *project, const char *model, int versions, char *id, size_t n) {
+    job *j;
+    size_t len = strlen(model);
+    int found = 0;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j && !found; j = j->next)
+        if (!strcmp(j->project, project) && (WAITING(j) || WORKING(j)) &&
+            (!strcmp(j->model, model) || (versions && !strncmp(j->model, model, len) && j->model[len] == '@'))) {
+            if (id && n) snprintf(id, n, "%s", j->id);
+            found = 1;
+        }
+    plat_unlock(&g_mu);
+    return found;
+}
+
 void jobs_forget_project(const char *project) {
     job **pp;
     batch **pb;
@@ -964,12 +1129,47 @@ void jobs_forget_project(const char *project) {
 
 /* ------------------------------------------------------------ the API */
 
-/* the queue's limits for one more job of u in project (lock held): 0 = room */
-static int queue_room(const char *project, const char *owner, api_error *e) {
+/* jobs in batch b (any state), held jobs of owner (or of everyone: NULL), and the room still reserved by
+ * owner's batches created with "jobs" (or everyone's), except batch skip (lock held) */
+static long jobs_in_batch(const batch *b) {
+    const job *j;
+    long n = 0;
+    for (j = g_jobs; j; j = j->next) n += !strcmp(j->batch_id, b->id);
+    return n;
+}
+
+static long held_of(const char *owner) {
+    const job *j;
+    long n = 0;
+    for (j = g_jobs; j; j = j->next) n += j->state == J_HELD && (!owner || !strcmp(j->owner, owner));
+    return n;
+}
+
+/* a batch's announced jobs keep their room for 10 minutes after it is made: long enough to submit them, and a
+ * batch whose jobs never come does not hold the room for good */
+#define RESERVE_S 600
+static int reserving(const batch *b) { return b->expected > 0 && nmzp_now() - b->created < RESERVE_S; }
+
+static long reserved_of(const char *owner, const batch *skip) {
+    const batch *b;
+    long n = 0, in;
+    for (b = g_batches; b; b = b->next)
+        if (b != skip && reserving(b) && (!owner || !strcmp(b->owner, owner)) && (in = jobs_in_batch(b)) < b->expected)
+            n += b->expected - in;
+    return n;
+}
+
+/* the queue's limits for one more job of u in project (lock held): 0 = room. With held_too (a job outside a
+ * batch), the user's and the project's held jobs count against their max_queued_jobs too. */
+static int queue_room(const char *project, const char *owner, int held_too, api_error *e) {
     job *it;
-    int all = 0, mine = 0, here = 0;
+    int all = 0, mine = 0, here = 0, mine_held = 0, here_held = 0;
     setting_value pv, uv;
     for (it = g_jobs; it; it = it->next) {
+        if (it->state == J_HELD && held_too) {
+            mine_held += !strcmp(it->owner, owner);
+            here_held += !strcmp(it->project, project);
+        }
         if (it->state != J_QUEUED) continue;
         all++;
         mine += !strcmp(it->owner, owner);
@@ -980,32 +1180,78 @@ static int queue_room(const char *project, const char *owner, api_error *e) {
     if (all >= g_srv.cfg.queue_size)
         return api_fail(e, NMZP_E_QUEUE_FULL, "%d job%s %s waiting already (the server's queue_size); try again later", all,
                         all == 1 ? "" : "s", all == 1 ? "is" : "are");
-    if (here >= atol(pv.value))
-        return api_fail(e, NMZP_E_QUEUE_FULL, "project %s has %d job%s waiting (max_queued_jobs %s, from %s); try again later",
-                        project, here, here == 1 ? "" : "s", pv.value, pv.source);
-    if (mine >= atol(uv.value))
-        return api_fail(e, NMZP_E_QUEUE_FULL, "%s has %d job%s waiting (max_queued_jobs %s, from %s); try again later", owner,
-                        mine, mine == 1 ? "" : "s", uv.value, uv.source);
+    if (here + here_held >= atol(pv.value))
+        return api_fail(e, NMZP_E_QUEUE_FULL, "project %s has %d job%s waiting%s (max_queued_jobs %s, from %s); try again later",
+                        project, here + here_held, here + here_held == 1 ? "" : "s",
+                        here_held ? ", held batch jobs included" : "", pv.value, pv.source);
+    if (mine + mine_held >= atol(uv.value))
+        return api_fail(e, NMZP_E_QUEUE_FULL, "%s has %d job%s waiting%s (max_queued_jobs %s, from %s); try again later", owner,
+                        mine + mine_held, mine + mine_held == 1 ? "" : "s", mine_held ? ", held batch jobs included" : "",
+                        uv.value, uv.source);
     return 0;
 }
 
-/* where a new or retried job goes (lock held, S46): the queue when its limits leave room; past them a
- * batch's job is held (its reason in j->waiting) while fewer than max_held are, and joins the queue
- * in order as room frees; any other job gets queue_full, as before. Held jobs that fit now are queued
- * first, so the job never passes one. 0 = *state is J_QUEUED or J_HELD */
-static int place(job *j, int *state, api_error *e) {
+/* how many more jobs of owner in project fit now: in the queue (*queue) and held (*hold), within
+ * the queue's limits, max_held and max_held_per_user, less the room other batches reserved (lock held) */
+void jobs_room_now(const char *project, const char *owner, long *queue, long *hold) {
     job *it;
-    int held = 0;
+    long all = 0, mine = 0, here = 0, q, h, hu;
+    setting_value pv, uv;
+    int held_here = 0;
+    for (it = g_jobs; it; it = it->next) {
+        held_here |= it->state == J_HELD && !strcmp(it->owner, owner) && !strcmp(it->project, project);
+        if (it->state != J_QUEUED) continue;
+        all++;
+        mine += !strcmp(it->owner, owner);
+        here += !strcmp(it->project, project);
+    }
+    settings_of_project(project, SET_MAX_QUEUED, &pv);
+    settings_of_user(owner, SET_MAX_QUEUED, &uv);
+    q = g_srv.cfg.queue_size - all;
+    if (atol(pv.value) - here < q) q = atol(pv.value) - here;
+    if (atol(uv.value) - mine < q) q = atol(uv.value) - mine;
+    if (q < 0 || held_here) q = 0; /* held jobs go first: a new one queues only behind them */
+    h = g_srv.cfg.max_held - held_of(NULL) - reserved_of(NULL, NULL);
+    hu = g_srv.cfg.max_held_per_user - held_of(owner) - reserved_of(owner, NULL);
+    if (hu < h) h = hu;
+    if (h < 0) h = 0;
+    *queue = q; /* a reserved job takes hold room (set aside for it above), not queue room */
+    *hold = h;
+}
+
+/* where a new or retried job goes (lock held): the queue when its limits leave room; past them a
+ * batch's job is held (its reason in j->waiting) while fewer than max_held are, and fewer than
+ * max_held_per_user of its owner's (a job of a batch created with "jobs" has its room reserved),
+ * and joins the queue in order as room frees; any other job gets queue_full, as before, with the owner's
+ * held jobs counted against max_queued_jobs. Held jobs that fit now are queued first, so the job never passes
+ * one. 0 = *state is J_QUEUED or J_HELD */
+static int place(job *j, int *state, api_error *e) {
+    const batch *b = j->batch_id[0] ? find_batch(j->batch_id) : NULL;
+    long held, mine;
+    int reserved = 0;
     promote();
-    if (!queue_room(j->project, j->owner, e)) {
+    if (!queue_room(j->project, j->owner, !j->batch_id[0], e)) {
         *state = J_QUEUED;
         return 0;
     }
-    for (it = g_jobs; it; it = it->next) held += it->state == J_HELD;
     if (!j->batch_id[0] || g_srv.cfg.max_held <= 0) return -1; /* e: queue_full, from queue_room */
-    if (held >= g_srv.cfg.max_held)
-        return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %d job%s of batches %s held for it already (the "
-                        "server's max_held); try again later", held, held == 1 ? "" : "s", held == 1 ? "is" : "are");
+    if (b) { /* a job already in the list (a retry) is one of its batch's count */
+        const job *it;
+        long in = jobs_in_batch(b);
+        for (it = g_jobs; it; it = it->next) in -= it == j;
+        reserved = reserving(b) && b->expected > in;
+    }
+    if (!reserved) {
+        held = held_of(NULL) + reserved_of(NULL, b);
+        mine = held_of(j->owner) + reserved_of(j->owner, b);
+        if (held >= g_srv.cfg.max_held)
+            return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %ld job%s of batches %s held for it already (the "
+                            "server's max_held); try again later", held, held == 1 ? "" : "s", held == 1 ? "is" : "are");
+        if (mine >= g_srv.cfg.max_held_per_user)
+            return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %s has %ld job%s of batches held for it already "
+                            "(max_held_per_user %d); try again later", j->owner, mine, mine == 1 ? "" : "s",
+                            g_srv.cfg.max_held_per_user);
+    }
     held_text(j, e);
     memset(e, 0, sizeof *e);
     *state = J_HELD;
@@ -1019,9 +1265,9 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
 int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
                      api_error *e) {
     const char *model = nmzp_get_str(req, "model");
-    const char *dataset, *validation = nmzp_get_str(req, "validation"), *norm_from = nmzp_get_str(req, "normalize_from");
-    char (*sets)[65] = NULL;
-    int n_sets = 0, k, train = !strcmp(type, "train");
+    const char *dataset, *validation = NULL, *norm_from = nmzp_get_str(req, "normalize_from");
+    char (*sets)[65] = NULL, (*vsets)[65] = NULL;
+    int n_sets = 0, n_vsets = 0, k, train = !strcmp(type, "train");
     const char *device = nmzp_get_str(req, "device"), *save = nmzp_get_str(req, "save"), *bid = nmzp_get_str(req, "batch");
     char path[CFG_PATH], format[16], labels[CFG_PATH], storage[8];
     long version;
@@ -1030,58 +1276,100 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     nmzp_mw bw;
     job *j;
     long max_epochs;
+    char tags[104] = "";
+    const char *as = nmzp_get_str(req, "as");
     if (!model) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" and \"dataset\" are required");
+    if (train && strchr(model, '@'))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only; train the model itself", model);
+    if (as && (!train || !nmzp_name_valid(as) || strlen(as) > 24 || strlen(model) + 1 + strlen(as) > 64))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"as\" names the version a training job saves (a name of up to 24 "
+                        "characters; the model's name, @ and it at most 64)");
+    { /* "tags", at most 4 names (a name's rules, up to 24 characters) */
+        long long ce = -1;
+        const nmzp_val *tv = nmzp_get(req, "tags");
+        if (nmzp_get(req, "checkpoint_every") &&
+            (!train || !nmzp_get_int(req, "checkpoint_every", &ce) || ce < 0 || ce > 100000))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_every\" is for jobs.train: an int, 0..100000 epochs");
+        size_t t;
+        if (!nmzp_is_nil(tv)) {
+            if (tv->type != NMZP_ARRAY || tv->n > 4)
+                return api_fail(e, NMZP_E_BAD_REQUEST, "\"tags\" is an array of at most 4 names");
+            for (t = 0; t < tv->n; t++) {
+                const char *tg = nmzp_str(tv->items[t]);
+                if (!tg || !nmzp_name_valid(tg) || strlen(tg) > 24)
+                    return api_fail(e, NMZP_E_BAD_REQUEST, "a tag is a name of up to 24 characters (letters, digits, - _ .)");
+                snprintf(tags + strlen(tags), sizeof tags - strlen(tags), "%s%s", t ? "," : "", tg);
+            }
+        }
+    }
     if (request_sets(req, &sets, &n_sets, e)) return -1;
     if (!train && n_sets > 1) {
         free(sets);
+        free(vsets);
         return api_fail(e, NMZP_E_BAD_REQUEST, "jobs.%s takes one dataset", type);
     }
-    dataset = sets[0];
-    if (!nmzp_name_valid(model) || (validation && !nmzp_name_valid(validation)) || (norm_from && !nmzp_name_valid(norm_from))) {
+    if (request_vsets(req, &vsets, &n_vsets, e)) return free(sets), -1;
+    if (n_vsets > 1 && !train) {
         free(sets);
+        free(vsets);
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"validations\" is for jobs.train");
+    }
+    if (n_vsets) validation = vsets[0];
+    for (k = 0; k < n_vsets; k++) /* checked now; the job reads them from its request */
+        if (store_dataset_files(project, vsets[k], path, sizeof path, format, sizeof format, labels, sizeof labels, e)) {
+            free(sets);
+        free(vsets);
+            return -1;
+        }
+    dataset = sets[0];
+    if (!store_model_name_valid(model) || (validation && !nmzp_name_valid(validation)) || (norm_from && !nmzp_name_valid(norm_from))) {
+        free(sets);
+        free(vsets);
         return api_fail(e, NMZP_E_INVALID_NAME, "a model or dataset name is not valid");
     }
     if (!device) device = g_srv.cfg.backend;
     if (strcmp(device, "auto") && strcmp(device, "cpu") && strcmp(device, "cuda"))
-        return free(sets), api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
-    { /* checked now, applied by the worker (S48) */
+        return free(sets), free(vsets), api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
+    { /* checked now, applied by the worker */
         const nmzp_val *gd = nmzp_get(req, "gpu_driver");
         nmz_gpu_driver d;
         if (gd && !nmzp_is_nil(gd) && (!nmzp_get_str(req, "gpu_driver") || nmz_gpu_driver_parse(nmzp_get_str(req, "gpu_driver"), &d) != NMZ_OK))
-            return free(sets), api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn");
+            return free(sets), free(vsets), api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn");
     }
     if (!strcmp(device, "cuda") && !g_srv.cuda_usable)
-        return free(sets), api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
+        return free(sets), free(vsets), api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
     if (!save) save = g_srv.cfg.default_save;
-    if (strcmp(save, "server") && strcmp(save, "client")) return free(sets), api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
+    if (strcmp(save, "server") && strcmp(save, "client")) return free(sets), free(vsets), api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
     if (!strcmp(save, "server") ? !g_srv.cfg.allow_server : !g_srv.cfg.allow_client)
-        return free(sets), api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
+        return free(sets), free(vsets), api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
     {
         long keep;
         if (work_keep_alive(req, project, u->name, &keep, e)) {
             free(sets);
+        free(vsets);
             return -1;
         }
     }
     if (store_model_file(project, model, path, sizeof path, &version, storage, e)) {
         free(sets);
+        free(vsets);
         return -1;
     }
     for (k = 0; k < n_sets; k++)
         if (store_dataset_files(project, sets[k], path, sizeof path, format, sizeof format, labels, sizeof labels, e)) {
             free(sets);
+        free(vsets);
             return -1;
         }
-    if ((validation &&
-         store_dataset_files(project, validation, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
-        (norm_from && store_dataset_files(project, norm_from, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
+    if ((norm_from && store_dataset_files(project, norm_from, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
         (train && work_options(req, &probe, e))) { /* the options are checked now, applied by the worker */
         free(sets);
+        free(vsets);
         return -1;
     }
     max_epochs = settings_int(project, u->name, SET_MAX_EPOCHS);
     if (nmzp_get(nmzp_get(req, "options"), "epochs") && probe.max_epochs > max_epochs)
-        return free(sets), api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", probe.max_epochs,
+        return free(sets), free(vsets), api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", probe.max_epochs,
                         project, max_epochs);
     if (!strcmp(device, "cuda")) {
         long gm = settings_int(project, u->name, SET_GPU_MINUTES);
@@ -1095,7 +1383,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
             over = gpu_exhausted(&probe_job);
             plat_unlock(&g_mu);
             if (over)
-                return free(sets), api_fail(e, NMZP_E_BUDGET_EXCEEDED,
+                return free(sets), free(vsets), api_fail(e, NMZP_E_BUDGET_EXCEEDED,
                                 "today's GPU minutes (gpu_minutes_per_day %ld) are used up for %s or project %s: use device "
                                 "auto (the CPU) or wait for tomorrow (UTC)",
                                 gm, u->name, project);
@@ -1103,6 +1391,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     if (!(j = calloc(1, sizeof *j))) {
         free(sets);
+        free(vsets);
         return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
     snprintf(j->type, sizeof j->type, "%s", type);
@@ -1131,7 +1420,10 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     snprintf(j->device_req, sizeof j->device_req, "%s", device);
     snprintf(j->save, sizeof j->save, "%s", save);
     sets_sha(project, j->sets, j->n_sets, j->dataset_sha); /* a multi-file run: the hash of their hashes */
-    if (validation) store_dataset_sha(project, validation, j->validation_sha);
+    if (n_vsets) sets_sha(project, vsets, n_vsets, j->validation_sha); /* several: the hash of their hashes */
+    j->vsets = vsets;
+    j->n_vsets = n_vsets;
+    vsets = NULL;
     j->model_version = version;
     j->created = nmzp_now();
     j->attempt = 1;
@@ -1146,9 +1438,15 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         }
         snprintf(j->batch_id, sizeof j->batch_id, "%s", bid);
     }
+    snprintf(j->tags, sizeof j->tags, "%s", tags);
+    snprintf(j->as, sizeof j->as, "%s", as ? as : "");
+    {
+        long long ce;
+        j->ckpt_every = train ? (nmzp_get_int(req, "checkpoint_every", &ce) ? (int)ce : g_srv.cfg.checkpoint_every) : 0;
+    }
     {
         int state;
-        if (place(j, &state, e)) { /* the queue, or held for it (a batch's job past its limits, S46) */
+        if (place(j, &state, e)) { /* the queue, or held for it (a batch's job past its limits) */
             plat_unlock(&g_mu);
             free_job(j);
             return -1;
@@ -1156,6 +1454,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         j->state = state;
     }
     j->seq = ++g_seq;
+    j->order = (double)j->seq;
     snprintf(j->id, sizeof j->id, "j%ld", j->seq);
     if (hold(j, e)) { /* a job that will write the model claims it (one writer at a time) */
         snprintf(e->job, sizeof e->job, "%s", j->id);
@@ -1172,21 +1471,57 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     return 0;
 }
 
-int jobs_json(const char *id, const user *u, nmzp_mw *w, api_error *e) {
+int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
     int ok;
     plat_lock(&g_mu);
     j = find(id);
     ok = j && visible(j, u);
-    if (ok) job_object(j, w);
+    if (ok && history) { /* the job's object with its epochs' events, as "history" */
+        nmzp_buf b;
+        nmzp_mw o;
+        int k;
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&o, &b);
+        job_object(j, &o);
+        if (nmzp_mw_done(&o)) {
+            nmzp_buf_free(&b);
+            job_object(j, w);
+        } else {
+            nmzp_mw_map(w);
+            nmzp_mw_members(w, b.data, b.len);
+            nmzp_mw_key(w, "history");
+            nmzp_mw_arr(w);
+            for (k = 0; k < j->n_ev; k++)
+                if (!strcmp(j->ev[k].type, "epoch")) nmzp_mw_raw(w, j->ev[k].data, j->ev[k].n);
+            nmzp_mw_end_arr(w);
+            nmzp_mw_end_map(w);
+            nmzp_buf_free(&b);
+        }
+    } else if (ok) {
+        job_object(j, w);
+    }
     plat_unlock(&g_mu);
     if (!ok) snprintf(e->job, sizeof e->job, "%.23s", id);
     return ok ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no job %s (it may have been forgotten after keep_finished_hours)", id);
 }
 
 /* a page of jobs, newest first: in project (NULL = every project u sees), with state, batch, owner */
-int jobs_list_json(const char *project, const char *state, const char *batch_id, const char *owner, const char *cursor,
-                   long limit, const user *u, nmzp_mw *w, api_error *e) {
+/* tag is one of the job's tags */
+static int has_tag(const job *j, const char *tag) {
+    size_t n = strlen(tag);
+    const char *p = j->tags;
+    while (*p) {
+        const char *c = strchr(p, ',');
+        size_t len = c ? (size_t)(c - p) : strlen(p);
+        if (len == n && !strncmp(p, tag, n)) return 1;
+        p += len + (c ? 1 : 0);
+    }
+    return 0;
+}
+
+int jobs_list_json(const char *project, const char *state, const char *batch_id, const char *owner, const char *tag,
+                   const char *cursor, long limit, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
     long shown = 0, total = 0, after = 0;
     char last[24] = "";
@@ -1204,6 +1539,7 @@ int jobs_list_json(const char *project, const char *state, const char *batch_id,
         if (state && *state && strcmp(state, k_state[j->state])) continue;
         if (batch_id && strcmp(batch_id, j->batch_id)) continue;
         if (owner && strcmp(owner, j->owner)) continue;
+        if (tag && *tag && !has_tag(j, tag)) continue;
         total++;
         if (after && j->seq >= after) continue;
         if (shown == limit) {
@@ -1234,15 +1570,110 @@ int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         r = api_fail(e, NMZP_E_CONFLICT, "the job %s has already %s", id, j->state == J_INTERRUPTED ? "been interrupted" : k_state[j->state]);
     else {
         j->cancel = 1;
-        if (WAITING(j)) finish(j, J_CANCELLED); /* queued or held: it ends now, never having run (S46) */
+        if (WAITING(j)) finish(j, J_CANCELLED); /* queued or held: it ends now, never having run */
         log_line(LOG_INFO, "job", "id=%s message=%s user=%s", id, log_quote("cancel requested"), log_quote(u->name));
         job_object(j, w);
-        promote();                    /* a place in the queue may be free: the oldest held job takes it (S46) */
+        promote();                    /* a place in the queue may be free: the oldest held job takes it */
         plat_cond_broadcast(&g_work); /* (the workers may all be busy: promote here, not only when one is idle) */
     }
     plat_unlock(&g_mu);
     if (!r) e->job[0] = '\0';
     return r;
+}
+
+/* jobs.pause (1), jobs.resume (0) */
+int jobs_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *e) {
+    job *j;
+    int r = 0;
+    snprintf(e->job, sizeof e->job, "%.23s", id);
+    plat_lock(&g_mu);
+    j = find(id);
+    if (!j || !visible(j, u)) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
+    else if (!may_manage(j, u)) r = api_fail(e, NMZP_E_FORBIDDEN, "the job %s belongs to %s", id, j->owner);
+    else if (!WAITING(j))
+        r = api_fail(e, NMZP_E_CONFLICT, "the job %s is %s: only a waiting job is %s%s", id,
+                     j->state == J_INTERRUPTED ? "interrupted" : k_state[j->state], pause ? "paused" : "resumed",
+                     pause && WORKING(j) ? " (`jobs cancel` stops a running one)" : "");
+    else if (!pause && !j->paused) r = api_fail(e, NMZP_E_CONFLICT, "the job %s is not paused", id);
+    else {
+        j->paused = pause;
+        if (!pause) j->waiting[0] = '\0';
+        else snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
+        log_line(LOG_INFO, "job", "id=%s message=%s user=%s", id, log_quote(pause ? "paused" : "resumed"), log_quote(u->name));
+        push_state(j, "state");
+        job_object(j, w);
+        plat_cond_broadcast(&g_work);
+    }
+    plat_unlock(&g_mu);
+    if (!r) e->job[0] = '\0';
+    return r;
+}
+
+/* jobs.move: before the waiting job `before`, or before every waiting job (before NULL) */
+int jobs_move(const char *id, const char *before, const user *u, nmzp_mw *w, api_error *e) {
+    job *j, *b = NULL, *k;
+    int r = 0;
+    snprintf(e->job, sizeof e->job, "%.23s", id);
+    plat_lock(&g_mu);
+    j = find(id);
+    if (before) b = find(before);
+    if (!j || !visible(j, u)) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", id);
+    else if (before && (!b || !visible(b, u))) r = api_fail(e, NMZP_E_NOT_FOUND, "no job %s", before);
+    else if (!may_manage(j, u)) r = api_fail(e, NMZP_E_FORBIDDEN, "the job %s belongs to %s", id, j->owner);
+    else if (!WAITING(j)) r = api_fail(e, NMZP_E_CONFLICT, "the job %s is %s: only a waiting job moves", id, k_state[j->state]);
+    else if (b && !WAITING(b))
+        r = api_fail(e, NMZP_E_CONFLICT, "the job %s is %s: a job moves before a waiting one", before, k_state[b->state]);
+    else if (b == j) r = api_fail(e, NMZP_E_BAD_REQUEST, "a job does not move before itself");
+    else {
+        double lo = -1e300, hi = 1e300;
+        if (b) { /* between b and the waiting job just before it */
+            hi = b->order;
+            for (k = g_jobs; k; k = k->next)
+                if (k != j && WAITING(k) && k->order < hi && k->order > lo) lo = k->order;
+            j->order = lo > -1e300 ? (lo + hi) / 2 : hi - 1;
+        } else {
+            for (k = g_jobs; k; k = k->next)
+                if (k != j && WAITING(k) && k->order < hi) hi = k->order;
+            if (hi < j->order) j->order = hi - 1;
+        }
+        log_line(LOG_INFO, "job", "id=%s message=%s user=%s", id, log_quote(b ? "moved before a job" : "moved first"),
+                 log_quote(u->name));
+        push_state(j, "state");
+        job_object(j, w);
+        plat_cond_broadcast(&g_work);
+    }
+    plat_unlock(&g_mu);
+    if (!r) e->job[0] = '\0';
+    return r;
+}
+
+/* the bytes of owner's jobs' files (the job, its events, a predict job's rows); with w, each job as an item */
+long long jobs_usage(const char *owner, nmzp_mw *w) {
+    static const char *const ext[] = {".json", ".events", ".out.csv"};
+    job *j;
+    long long total = 0;
+    size_t k;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next) {
+        long long size = 0;
+        if (strcmp(j->owner, owner)) continue;
+        for (k = 0; k < sizeof ext / sizeof *ext; k++) {
+            char p[CFG_PATH];
+            long long sz;
+            if (!job_file(j->id, ext[k], p, sizeof p) && (sz = plat_file_size(p)) > 0) size += sz;
+        }
+        total += size;
+        if (w) {
+            nmzp_mw_map(w);
+            nmzp_mw_kstr(w, "kind", "job");
+            nmzp_mw_kstr(w, "project", j->project);
+            nmzp_mw_kstr(w, "name", j->id);
+            nmzp_mw_kint(w, "size", size);
+            nmzp_mw_end_map(w);
+        }
+    }
+    plat_unlock(&g_mu);
+    return total;
 }
 
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
@@ -1272,7 +1703,8 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         j->vloss = j->vacc = j->acc = NAN;
         if (!store_model_version(j->project, j->model, &version)) j->model_version = version;
         store_dataset_sha(j->project, j->dataset, j->dataset_sha);
-        if (j->validation[0]) store_dataset_sha(j->project, j->validation, j->validation_sha);
+        if (j->n_vsets) sets_sha(j->project, j->vsets, j->n_vsets, j->validation_sha);
+        else if (j->validation[0]) store_dataset_sha(j->project, j->validation, j->validation_sha);
         free_events(j); /* a new run: its events start again (a subscriber asks from "after": 0) */
         {
             char p[CFG_PATH];
@@ -1336,10 +1768,10 @@ int jobs_output_file(const char *id, const user *u, char *path, size_t n, api_er
 void jobs_sweep(long long now) {
     job **pp = &g_jobs;
     plat_lock(&g_mu);
-    promote(); /* once a minute too: a setting raised meanwhile (max_queued_jobs) lets held jobs in (S46) */
+    promote(); /* once a minute too: a setting raised meanwhile (max_queued_jobs) lets held jobs in */
     while (*pp) {
         job *j = *pp;
-        if (j->finished && !j->watchers && !WAITING(j) && !WORKING(j) &&
+        if (g_srv.cfg.keep_finished_hours > 0 && j->finished && !j->watchers && !WAITING(j) && !WORKING(j) &&
             now > j->finished + (long long)g_srv.cfg.keep_finished_hours * 3600) {
             *pp = j->next;
             remove_job_files(j->id);
@@ -1355,7 +1787,7 @@ void jobs_sweep(long long now) {
             job *k;
             int any = 0;
             for (k = g_jobs; k && !any; k = k->next) any = !strcmp(k->batch_id, b->id);
-            if (!any && now > b->created + (long long)g_srv.cfg.keep_finished_hours * 3600) {
+            if (!any && g_srv.cfg.keep_finished_hours > 0 && now > b->created + (long long)g_srv.cfg.keep_finished_hours * 3600) {
                 char p[CFG_PATH];
                 if (!job_file(b->id, ".batch.json", p, sizeof p)) plat_remove(p);
                 *pb = b->next;

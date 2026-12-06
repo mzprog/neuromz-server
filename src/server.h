@@ -23,11 +23,11 @@
 #include "plat.h"
 
 #define SERVER_NAME "neuromz-server"
-/* "2.0.0-dev" until the first release (DESIGN S23); the protocol has its
+/* "2.0.0-dev" until the first release; the protocol has its
  * own version (NMZP_VERSION) and number (NMZP_PROTOCOL_MAJOR) */
-#define SERVER_VERSION "2.0.0"
+#define SERVER_VERSION "2.1.0-dev"
 /* this build: "SHA DATE", the git short SHA of the source ("-dirty": a modified tree) and the build
- * date, UTC (S47); in --version, the start-up log, server.info and server.capabilities */
+ * date, UTC; in --version, the start-up log, server.info and server.capabilities */
 const char *server_build_id(void);
 
 /* ---------------------------------------------------------- the server */
@@ -91,7 +91,7 @@ int auth_count(void);
 /* entry i of the tokens file: its name, permissions and K (the import into accounts); 0 = ok */
 int auth_entry(int i, char *name, size_t n, unsigned *perms, unsigned char key[32]);
 
-/* ----------------------------------------------- settings (DESIGN S30) */
+/* ----------------------------------------------- settings */
 
 enum {
     SET_QUOTA_MB,
@@ -137,7 +137,7 @@ void retention_text(const retention *r, char *out, size_t n);
 /* every setting for level (0 user, 1 project, -1 system), into an open map */
 void settings_json(int level, const char *target, nmzp_mw *w);
 
-/* ----------------------------------------------- accounts (DESIGN S28, S29) */
+/* ----------------------------------------------- accounts */
 
 enum { ROLE_NONE, ROLE_READER, ROLE_TRAINER, ROLE_OWNER };
 #define DEFAULT_PROJECT "default"
@@ -168,6 +168,7 @@ void audit_line(const char *event, const char *fmt, ...)
 int accounts_create_admin(const char *name, const char *password, char *err, size_t errn);
 /* the user's role in project (ROLE_OWNER for an admin; ROLE_NONE: not a member, or no such project) */
 int accounts_role(const char *project, const user *u);
+const char *accounts_role_name(int role); /* "owner", "trainer", "reader", "none" */
 int accounts_project_exists(const char *project);
 void accounts_project_owner(const char *project, char *owner, size_t n); /* "" = none */
 /* a stored setting: level 0 = user, 1 = project; v = "" when not set */
@@ -177,7 +178,7 @@ void accounts_each_project(const user *u, void (*fn)(const char *project, void *
 
 /* -------------------------------------------------------------- store */
 
-/* Everything is in a project (DESIGN S29); "default" is the store from before projects. */
+/* Everything is in a project; "default" is the store from before projects. */
 int store_init(char *err, size_t errn); /* after accounts_init: it loads every project */
 void store_shutdown(void);
 /* models (the model object of PROTOCOL.md §13.1, into w) */
@@ -191,11 +192,22 @@ int store_model_file(const char *project, const char *name, char *path, size_t n
 void store_model_downloaded(const char *project, const char *name, long version);
 /* Store a net under name (a new model, or a new version of it).
  * replace: 0 = it must not exist, 1 = it may (owner or admin), 2 = it must
- * exist (a job's result). For a job, busy_job is the job that may write a
- * busy model. */
+ * exist (a job's result), 3 = it must exist and its current version is
+ * changed in place, no new version (models.step and models.set). For a
+ * job, busy_job is the job (or request) that may write a busy model. */
+/* upload_sha: the SHA-256 (hex) of the uploaded file the model now is, NULL when training or `new` made it */
 int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
-                    const char *busy_job, int *created, api_error *e);
-int store_delete_model(const char *project, const char *name, const user *u, api_error *e);
+                    const char *busy_job, const char *upload_sha, int *created, api_error *e);
+/* name, and with all its saved versions too; w (optional) gets the array of the names deleted */
+/* datasets.derive (derive.c): base (a CSV dataset) with the columns of cols added or replaced by name, into out;
+ * "replaced" and "added" (arrays of names) written into w's open map; *rows = the data rows */
+int derive_csv(const char *base, size_t bn, const char *cols, size_t cn, nmzp_buf *out, nmzp_mw *w, long long *rows,
+               api_error *e);
+int store_delete_model(const char *project, const char *name, const user *u, int all, nmzp_mw *w, api_error *e);
+int store_newest_version(const char *project, const char *name, char *out, size_t n, char storage[8], char upload_sha[65],
+                         char job[24], api_error *e);
+void store_model_set_job(const char *project, const char *name, const char *job);
+int store_model_name_valid(const char *s); /* NAME or NAME@VERSION */
 /* a job trains the model: 0 = marked busy; -1 = busy already (conflict) or missing */
 int store_model_claim(const char *project, const char *name, const char *job, api_error *e);
 int store_model_handover(const char *project, const char *name, const char *from, const char *to);
@@ -207,7 +219,9 @@ int store_put_dataset(const char *project, const char *name, const user *u, cons
 int store_register_dataset(const char *project, const char *name, const user *u, const char *rel_path, const char *format,
                            const char *labels, int overwrite, int *created, nmzp_mw *w, api_error *e);
 int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_error *e);
-void store_datasets_json(const char *project, const char *cursor, long limit, nmzp_mw *w);
+void store_datasets_json(const char *project, const char *sha, const char *cursor, long limit, nmzp_mw *w);
+void store_usage(const char *owner, long long *models, long long *datasets, nmzp_mw *w);
+long long jobs_usage(const char *owner, nmzp_mw *w);
 int store_delete_dataset(const char *project, const char *name, const user *u, api_error *e);
 /* the files of a dataset: path, format, and (IDX images) the labels file; marks it used */
 int store_dataset_files(const char *project, const char *name, char *path, size_t n, char *format, size_t fn,
@@ -221,13 +235,13 @@ int store_project_count(const char *project); /* models and datasets */
 int store_project_purge(const char *project, api_error *e); /* deletes them all */
 int store_dataset_sha(const char *project, const char *name, char out[65]);  /* 0 = it exists */
 int store_model_version(const char *project, const char *name, long *version); /* 0 = it exists */
-/* the model's file and its stamp: a number that changes at every write of the file, in this process (S55) */
+/* the model's file and its stamp: a number that changes at every write of the file, in this process */
 int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
                            api_error *e);
 int store_model_stamp(const char *project, const char *name, unsigned long long *stamp); /* 0 = it exists */
-/* retention (S31): ttl, downloaded, delete_after_training */
+/* retention: ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
-/* resumable uploads (S43, PROTOCOL P67): the bytes of an interrupted upload,
+/* resumable uploads: the bytes of an interrupted upload,
  * kept by project, user, dataset name, the file's SHA-256 and size */
 int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, char *out,
                  size_t n);
@@ -244,7 +258,7 @@ void partial_sweep(long long now); /* older than 24 h: gone */
 
 /* ------------------------------------------------------------- mcache */
 
-/* models kept loaded for inference (DESIGN S55) */
+/* models kept loaded for inference */
 typedef struct mcache_ref {
     void *entry; /* the cache's entry this request checked out (NULL: a net of its own) */
     char project[65], name[65], device[8];
@@ -263,21 +277,21 @@ void mcache_forget(const char *project, const char *name); /* name NULL: the who
 void mcache_idle_check(void);
 size_t mcache_release_device_begin(void);
 void mcache_release_device_end(void);
-/* private.c: the private files made private again at start-up (S60); returns how many were open */
+/* private.c: the private files made private again at start-up; returns how many were open */
 int private_files_fix(void);
-/* work.c: the datasets jobs and requests hold (S65): held from work_data_ex, freed with work_dataset_free */
-#define WORK_DATA_VALIDATION 2 /* work_data_ex's inputs_only: this is the validation dataset (val_rows, S66) */
+/* work.c: the datasets jobs and requests hold: held from work_data_ex, freed with work_dataset_free */
+#define WORK_DATA_VALIDATION 2 /* work_data_ex's inputs_only: this is the validation dataset (val_rows) */
 void work_dataset_hold(const nmz_dataset *ds);
 void work_dataset_free(nmz_dataset *ds);
 void work_datasets_json(nmzp_mw *w);
-size_t mcache_gpu_job_begin(double *freed_mb); /* a job starts on the GPU: the cached nets' device copies go (S57) */
+size_t mcache_gpu_job_begin(double *freed_mb); /* a job starts on the GPU: the cached nets' device copies go */
 void mcache_gpu_job_end(void);
 void mcache_stats(nmzp_mw *w);
 void mcache_shutdown(void);
 
 /* ------------------------------------------------------------- dcache */
 
-/* datasets parsed once (S36): a shared table by content hash; release it */
+/* datasets parsed once: a shared table by content hash; release it */
 typedef struct dcache_ref {
     void *entry;
     nmz_table *owned; /* a table not kept in memory: this caller's */
@@ -314,24 +328,30 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
 void work_describe(nmz_net *net, int full, nmzp_mw *w);
 /* select the device for this thread: "auto", "cpu", "cuda" -> the one used */
 int work_device(const char *requested, char *used, size_t n, api_error *e);
-int work_gpu_driver(const nmzp_val *req, api_error *e); /* the request's gpu_driver for this thread (S48) */
+int work_gpu_driver(const nmzp_val *req, api_error *e); /* the request's gpu_driver for this thread */
 void work_device_done(void);
-void work_gpu_note(const char *after, int always); /* the per-thread GPU states in the log (S39) */
-/* GPU idle release (S38): keep_alive of a request (seconds, -1 none given),
+void work_gpu_note(const char *after, int always); /* the per-thread GPU states in the log */
+/* GPU idle release: keep_alive of a request (seconds, -1 none given),
  * this thread's keep_alive, the periodic check, an admin release, the state */
 int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e);
 void work_device_keep(long seconds);
 void work_gpu_idle_check(void);
 int work_gpu_release(size_t *freed, size_t *held, api_error *e);
+void work_gpu_remember_cc(int major, int minor); /* the compute capability, kept across releases */
 int work_gpu_state(nmzp_mw *w, nmz_device_info *snap);
 /* the inference operations: their members (without the device) into w, an open map */
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         api_error *e); /* P78 */
+                         api_error *e);
 /* the trace as JSON lines into out; *events, *truncated */
 int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, api_error *e);
+/* models.step: one training step on the request's sample, applied to net; the trace's lines into out when
+ * "trace" is true; the step's numbers into w (a map's fields) */
+int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, nmzp_mw *w, api_error *e);
+/* models.gradcheck: the numerical gradient check of the request's sample, its fields into w */
+int work_gradcheck(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 /* training options (`options` or `args`) applied onto o; also validates */
 int work_options(const nmzp_val *req, nmz_train_opts *o, api_error *e);
 /* the program's option arguments for an `options` map ({"lr": 0.01} -> "--lr" "0.01"):
@@ -344,25 +364,33 @@ int jobs_start(char *err, size_t errn); /* loads the queue from [jobs] dir; afte
 void jobs_stop(void);                   /* running jobs are interrupted (resumed after the restart) */
 /* validate and queue in project; the job object into w */
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
-/* train, predict or importance (S37): the same queue, devices and limits */
+/* train, predict or importance: the same queue, devices and limits */
 int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
                      api_error *e);
 /* a predict job's rows, for jobs.output */
 int jobs_output_file(const char *id, const user *u, char *path, size_t n, api_error *e);
-int jobs_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 /* a page, newest first: project NULL = every project u sees; filters may be NULL */
-int jobs_list_json(const char *project, const char *state, const char *batch, const char *owner, const char *cursor,
+int jobs_list_json(const char *project, const char *state, const char *batch, const char *owner, const char *tag,
+                   const char *cursor,
                    long limit, const user *u, nmzp_mw *w, api_error *e);
 int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
-int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e); /* finished jobs (S42) */
+int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e); /* finished jobs */
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e);
+int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error *e); /* history */
+int jobs_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *e);
+int jobs_move(const char *id, const char *before, const user *u, nmzp_mw *w, api_error *e);
 /* the trained model of a job: its project, name, path to read and version */
 int jobs_model_file(const char *id, const user *u, char *project, size_t pn, char *name, size_t nn, char *path, size_t n,
                     long *version, api_error *e);
 int jobs_active_in(const char *project); /* queued or running jobs */
+/* a train job of the model queued, held or running: its id into id; 0 = none */
+int jobs_training(const char *project, const char *model, char *id, size_t n);
+/* a waiting or started job of any type on model (with versions: or on one of its saved versions), its id in id */
+int jobs_using_model(const char *project, const char *model, int versions, char *id, size_t n);
 void jobs_forget_project(const char *project);
 /* batches */
-int jobs_batch_create(const char *project, const char *label, const user *u, nmzp_mw *w, api_error *e);
+/* jobs: the number of jobs about to be submitted to it, 0 = not said; refused whole when they do not fit */
+int jobs_batch_create(const char *project, const char *label, long jobs, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batches_json(const char *project, const char *cursor, long limit, nmzp_mw *w, api_error *e);
 int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);

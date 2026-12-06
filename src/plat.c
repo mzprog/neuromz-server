@@ -1,4 +1,4 @@
-/* plat.c — the server's portability layer (DESIGN S26): threads, locks,
+/* plat.c — the server's portability layer (no platform code outside it and service.c): threads, locks,
  * files, signals and the default places of state and configuration, for
  * Windows and POSIX (the Windows service is service.c). */
 #if !defined(_WIN32)
@@ -183,8 +183,8 @@ static int narrow(const wchar_t *w, char *out, size_t n) {
 
 /* a path for the file API: one whose full form has 240 characters or more gets the extended-length prefix
  * (\\?\, or \\?\UNC\ on a share), so a deep directory does not meet MAX_PATH (260 characters, 248 for a
- * directory): an upload's partial file alone has a name of 100 and more (project+user+name+sha256+size,
- * S43). GetFullPathNameW makes the path absolute with backslashes first, as the prefix needs (it turns
+ * directory): an upload's partial file alone has a name of 100 and more (project+user+name+sha256+size).
+ * GetFullPathNameW makes the path absolute with backslashes first, as the prefix needs (it turns
  * the API's own normalisation off). Shorter paths are passed as they are. */
 static wchar_t *wpath(const char *path) {
     wchar_t *w = wide(path), *full, *out;
@@ -207,7 +207,7 @@ static wchar_t *wpath(const char *path) {
     return w;
 }
 
-/* --- private files on Windows (S60): a protected DACL with three entries, full control for the server's own
+/* --- private files on Windows: a protected DACL with three entries, full control for the server's own
  * account (the process token's user: the service's LocalSystem, or whoever runs it), SYSTEM and
  * Administrators, as `icacls PATH /inheritance:r /grant:r USER:(F) *S-1-5-18:(F) *S-1-5-32-544:(F)`. A
  * directory's entries are inherited by what is created in it. */
@@ -297,7 +297,7 @@ static int win_private(const wchar_t *wp, int is_dir, int *was_open) {
 }
 #endif
 
-/* POSIX: what the server creates is its own (S60): files 0600, directories 0700 (plat_private_init sets the
+/* POSIX: what the server creates is its own: files 0600, directories 0700 (plat_private_init sets the
  * umask, so the library's own writes of models and tables are covered too; a file opened for writing is
  * set to 0600 even when it existed with a wider mode, so a rewrite or an atomic replace keeps it private) */
 static void private_fd(FILE *f, const char *mode) {
@@ -376,7 +376,7 @@ FILE *plat_fopen(const char *path, const char *mode) {
     wchar_t *wp = wpath(path), *wm = wide(mode);
     int made = (mode[0] == 'w' || mode[0] == 'a') && wp && GetFileAttributesW(wp) == INVALID_FILE_ATTRIBUTES;
     FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
-    /* a file this open creates is the server's own (S60), as 0600 is on POSIX; one that existed keeps what it
+    /* a file this open creates is the server's own, as 0600 is on POSIX; one that existed keeps what it
      * has (the start-up's fix made it private) */
     if (f && made) (void)win_private(wp, 0, NULL);
     free(wp);
@@ -392,8 +392,8 @@ FILE *plat_fopen(const char *path, const char *mode) {
 /* plat_fopen for a file that another thread may delete or replace while this one holds it open
  * ("wb", "r+b" or "rb"). POSIX allows that anyway; Windows refuses to delete a file that any
  * handle opened without FILE_SHARE_DELETE (as _wfopen opens every file), so a resumed upload
- * that took a partial file over from a connection still open could not remove it at its end
- * (S43). Opened here, a file can be deleted while held: its name goes (at once on NTFS since
+ * that took a partial file over from a connection still open could not remove it
+ * at its end. Opened here, a file can be deleted while held: its name goes (at once on NTFS since
  * Windows 10 1809, else when the last handle closes) and its bytes when the last handle closes. */
 FILE *plat_fopen_shared(const char *path, const char *mode) {
 #if defined(_WIN32)
@@ -405,7 +405,7 @@ FILE *plat_fopen_shared(const char *path, const char *mode) {
     h = CreateFileW(wp, wr ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                     mode[0] == 'w' ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    /* created now (not an existing file overwritten): the server's own (S60) */
+    /* created now (not an existing file overwritten): the server's own */
     if (h != INVALID_HANDLE_VALUE && mode[0] == 'w' && GetLastError() != ERROR_ALREADY_EXISTS)
         (void)win_private(wp, 0, NULL);
     free(wp);
@@ -483,12 +483,12 @@ static int mkdir1(const char *path) {
     wchar_t *wp = wpath(path);
     BOOL ok = wp ? CreateDirectoryW(wp, NULL) : FALSE;
     DWORD e = GetLastError();
-    /* the server's own (S60), as 0700 is on POSIX: what is made in it inherits the three entries */
+    /* the server's own, as 0700 is on POSIX: what is made in it inherits the three entries */
     if (ok) (void)win_private(wp, 1, NULL);
     free(wp);
     return ok || e == ERROR_ALREADY_EXISTS ? 0 : -1;
 #else
-    return mkdir(path, 0700) == 0 || errno == EEXIST ? 0 : -1; /* the server's own (S60) */
+    return mkdir(path, 0700) == 0 || errno == EEXIST ? 0 : -1; /* the server's own */
 #endif
 }
 
@@ -626,7 +626,7 @@ int plat_write_file(const char *path, const void *p, size_t n) {
 #endif
     if (!(f = plat_fopen(tmp, "wb"))) return -1;
 #if defined(_WIN32)
-    { /* the replacement is as private as the directory makes it, and no less (S60: tokens, accounts) */
+    { /* the replacement is as private as the directory makes it, and no less (tokens, accounts) */
         wchar_t *wt = wpath(tmp);
         if (wt) (void)win_private(wt, 0, NULL);
         free(wt);
