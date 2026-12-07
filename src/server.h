@@ -306,7 +306,9 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
 void dcache_release(dcache_ref *ref);
 void dcache_forget(const char *sha);
 void dcache_stats(dcache_stats_t *st);
-const char *dcache_last_source(void); /* this thread's last table: memory, disk (the .nmzd copy), parsed, nmzd */
+const char *dcache_last_source(void); /* this thread's last table: memory, disk (the .nmzd copy), parsed, nmzd,
+                                         * or prepared (the dataset made ahead: work_data_prepare) */
+void dcache_note_source(const char *source);
 void dcache_shutdown(void);
 
 /* --------------------------------------------------------------- work */
@@ -323,6 +325,17 @@ int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_
  * targets, window: PROTOCOL §12.3) and inputs_only for predictions */
 int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *sel,
                  int inputs_only, nmz_dataset **out, api_error *e);
+/* A job's table dataset made ahead by another thread (a plan's next stage, while the stage before trains), as the
+ * job's work_data_ex will make it, a lazy dataset's window scales computed too, and held: added to *list, unless it
+ * would bring *bytes past max_bytes. n_inputs: the model's (when the request chooses no columns). 0 = added. */
+typedef struct work_prepared work_prepared;
+int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, const char *project, int n_inputs,
+                      const char *dataset, int limit, int header, const nmzp_val *req, int inputs_only);
+void work_prepared_free(work_prepared *list);
+/* this thread runs job_id next: its work_data_ex takes the datasets of list (this thread's now) that match */
+void work_prepared_use(work_prepared *list, const char *job_id);
+/* a job starts on this thread: the datasets made for another go; after its setup (job_id NULL): those not taken */
+void work_prepared_start(const char *job_id);
 /* the model's description: the members of the model object that come
  * from the net (params, layers, config, ...), written into w */
 void work_describe(nmz_net *net, int full, nmzp_mw *w);

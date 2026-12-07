@@ -40,6 +40,7 @@ static long g_hits, g_disk_hits, g_parses;
 static NMZS_TLS const char *t_source = ""; /* where this thread's last table came from (the job's timing line) */
 
 const char *dcache_last_source(void) { return t_source; }
+void dcache_note_source(const char *source) { t_source = source; }
 
 static int cache_dir(char *out, size_t n) {
     if (g_srv.cfg.cache_dir[0]) return snprintf(out, n, "%s", g_srv.cfg.cache_dir) >= (int)n ? -1 : 0;

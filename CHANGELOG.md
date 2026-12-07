@@ -7,6 +7,19 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **The next training stage's data are made while a stage trains:** besides
+  parsing the next job's tables into the dataset cache, the thread that looks
+  ahead makes its datasets as the job will make them, with a windowed
+  dataset's per-window scales (the library's `nmz_dataset_window_scales`),
+  within `max_dataset_memory_mb`; the worker that runs the job next takes
+  them (timing `data=prepared`). Between the stages of a windowed forecaster
+  (864,000 windows a stage) on a GTX 1660 Ti, the GPU's idle stretches went
+  from 221 ms and 156 ms to 34 ms each; the weights are those of stages run
+  one at a time.
+- **Training on the GPU waits less for the device** (the library's queued
+  steps and evaluation and prediction graphs): an epoch of the forecaster
+  above over 60 monthly series in 2.38 s instead of 3.31 s, a predicted
+  window in 0.31 µs instead of 0.48 µs, the same numbers.
 - **Training stages follow each other without an idle GPU:** when training
   jobs are queued on one model (`train --stages`), the next stage starts from
   the net the stage before left in memory, still on the GPU, instead of

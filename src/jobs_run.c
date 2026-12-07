@@ -382,15 +382,21 @@ static void keep_for_next(job *j, nmz_net **net) {
     plat_unlock(&g_mu);
 }
 
-/* The next training job's datasets, parsed into the dataset cache while this one trains (as its own read would
- * parse them), so the GPU does not wait for them between the stages. Tables only: text and images are read by
- * the job. Joined at the end of the job. */
+/* The next training job's datasets, made while this one trains, so the GPU does not wait for them between the
+ * stages: each table parsed into the dataset cache (as the job's own read would parse it), then the dataset made
+ * from it as the job will make it, with a lazy dataset's window scales (work_data_prepare), within
+ * max_dataset_memory_mb. Tables only: text and images are read by the job. Joined at the end of the job; the
+ * datasets made go to this worker when it runs that job next (a kept net's stage), else they go. */
 typedef struct prefetch {
     plat_thread th;
-    int started, n;
+    int started, n, n_inputs;
     double looked; /* when the model's queue was last looked at */
-    char project[65];
+    char project[65], job[24];
     char (*names)[65];
+    int *kinds;          /* each name's: 0 a training dataset, WORK_DATA_VALIDATION, or 1 normalize_from */
+    unsigned char *body; /* the job's request */
+    size_t body_n;
+    work_prepared *made;
 } prefetch;
 
 /* time to look again: not found yet, and half a second since the last look */
@@ -398,7 +404,13 @@ static int prefetch_due(const prefetch *p, double now) { return !p->started && n
 
 static void prefetch_run(void *arg) {
     prefetch *p = (prefetch *)arg;
-    int k;
+    nmzp_val *req = nmzp_decode(p->body, p->body_n, NULL, 0);
+    size_t bytes = 0, max = (size_t)g_srv.cfg.max_dataset_memory_mb << 20;
+    long limit = 0;
+    int k, header = -1, hb;
+    long long lv;
+    if (req && nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv; /* as run_job */
+    if (req && nmzp_get_bool(req, "header", &hb)) header = hb;
     for (k = 0; k < p->n; k++) {
         char path[CFG_PATH], labels[CFG_PATH], format[16], sha[65] = "";
         const nmz_table *t = NULL;
@@ -411,10 +423,17 @@ static void prefetch_run(void *arg) {
         store_dataset_sha(p->project, p->names[k], sha);
         if (sha[0] && !dcache_get(sha, path, p->names[k], !strcmp(format, "nmzd"), &t, &ref, &e)) dcache_release(&ref);
     }
+    for (k = 0; req && k < p->n; k++) /* then the datasets, as the job makes them (normalize_from: no limit) */
+        (void)work_data_prepare(&p->made, &bytes, max, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : (int)limit,
+                                header, req, p->kinds[k] == WORK_DATA_VALIDATION ? WORK_DATA_VALIDATION : 0);
+    nmzp_val_free(req);
 }
 
-static void add_name(prefetch *p, const char *name) {
-    if (name && name[0]) snprintf(p->names[p->n++], sizeof p->names[0], "%s", name);
+static void add_name(prefetch *p, const char *name, int kind) {
+    if (name && name[0]) {
+        p->kinds[p->n] = kind;
+        snprintf(p->names[p->n++], sizeof p->names[0], "%s", name);
+    }
 }
 
 /* the model's next job, when it is a training job: its training and validation datasets and normalize_from, once */
@@ -426,30 +445,44 @@ static void prefetch_next(job *j, prefetch *p) {
     plat_lock(&g_mu);
     n = model_next(j);
     if (n && !g_stopping && !strcmp(n->type[0] ? n->type : "train", "train") &&
-        (p->names = calloc((size_t)(n->n_sets + n->n_vsets + 3), sizeof *p->names)) != NULL) {
+        (p->names = calloc((size_t)(n->n_sets + n->n_vsets + 3), sizeof *p->names)) != NULL &&
+        (p->kinds = calloc((size_t)(n->n_sets + n->n_vsets + 3), sizeof *p->kinds)) != NULL &&
+        (p->body = malloc(n->body_n + 1)) != NULL) {
         snprintf(p->project, sizeof p->project, "%s", n->project);
+        snprintf(p->job, sizeof p->job, "%s", n->id);
+        memcpy(p->body, n->body, n->body_n);
+        p->body_n = n->body_n;
         if (n->n_sets)
-            for (k = 0; k < n->n_sets; k++) add_name(p, n->sets[k]);
+            for (k = 0; k < n->n_sets; k++) add_name(p, n->sets[k], 0);
         else
-            add_name(p, n->dataset);
+            add_name(p, n->dataset, 0);
         if (n->n_vsets)
-            for (k = 0; k < n->n_vsets; k++) add_name(p, n->vsets[k]);
+            for (k = 0; k < n->n_vsets; k++) add_name(p, n->vsets[k], WORK_DATA_VALIDATION);
         else
-            add_name(p, n->validation);
-        add_name(p, n->norm_from);
+            add_name(p, n->validation, WORK_DATA_VALIDATION);
+        add_name(p, n->norm_from, 1);
     }
     plat_unlock(&g_mu);
     if (p->n && !plat_thread_start(&p->th, prefetch_run, p)) p->started = 1;
     if (!p->started) { /* none yet: looked for again during the run */
         free(p->names);
+        free(p->kinds);
+        free(p->body);
         p->names = NULL;
+        p->kinds = NULL;
+        p->body = NULL;
         p->n = 0;
     }
 }
 
+/* the prefetch joined; its datasets to this worker when it runs their job next (keep_for_next), else freed */
 static void prefetch_end(prefetch *p) {
     if (p->started) plat_thread_join(&p->th);
+    if (p->made && t_kept && !strcmp(t_kept_for, p->job)) work_prepared_use(p->made, p->job);
+    else work_prepared_free(p->made);
     free(p->names);
+    free(p->kinds);
+    free(p->body);
     memset(p, 0, sizeof *p);
 }
 
@@ -495,6 +528,7 @@ void run_job(job *j) {
         t_kept = NULL;
     }
     run_kept_drop(NULL);
+    work_prepared_start(j->id); /* the datasets made for this job ahead, if any (others go) */
     snprintf(owner.name, sizeof owner.name, "%s", j->owner);
     owner.perms = j->owner_perms;
     owner.legacy = j->owner_legacy;
@@ -679,6 +713,8 @@ void run_job(job *j) {
         }
     }
     tm_data = nmzp_clock();
+    work_prepared_start(NULL); /* those made ahead and not taken */
+    pf.n_inputs = nmz_net_input_size(net);
     if (!nmz_net_is_sequence(net)) prefetch_next(j, &pf); /* a text model's data are not tables */
     {
         char cfg[600];

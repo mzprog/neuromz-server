@@ -251,21 +251,139 @@ void work_datasets_json(nmzp_mw *w) {
     plat_unlock(&g_dsmu);
 }
 
+/* the request's columns and windows for a dataset (flags: work_data_ex's inputs_only): 1 = chosen, 0 = not, -1 = bad */
+static int data_selection(const nmzp_val *req, int flags, nmz_select *sel, nmz_window_opts *win, int *windowed,
+                          api_error *e) {
+    int chosen = selection(req, sel, win, windowed, e);
+    if (chosen >= 0 && (flags & WORK_DATA_VALIDATION) && *windowed) { /* the validation file's own column of window ends */
+        const nmzp_val *wv = nmzp_get(req, "window");
+        const char *vr = wv ? nmzp_get_str(wv, "val_rows") : NULL;
+        if (vr) win->rows = vr;
+    }
+    return chosen;
+}
+
+/* a csv or nmzd dataset from its parsed table (kept in the dataset cache): the request's rows or windows, a lazy
+ * dataset's series (one copy; each batch's windows cut when needed) */
+static int table_data(const char *dataset, const char *path, int binary, const char *sha, int n_inputs, int chosen,
+                      nmz_select *sel, nmz_window_opts *win, int windowed, int limit, int header, int inputs_only,
+                      nmz_dataset **out, api_error *e) {
+    const nmz_table *t = NULL;
+    dcache_ref ref;
+    nmz_status s;
+    if (dcache_get(sha, path, dataset, binary, &t, &ref, e)) return -1;
+    sel->header = header;
+    sel->name = dataset; /* messages name the dataset, not the server's file */
+    sel->inputs_only = inputs_only;
+    if (!chosen) sel->n_inputs = n_inputs;
+    win->max_bytes = (size_t)g_srv.cfg.max_dataset_memory_mb << 20; /* the series and the targets */
+    win->lazy = 1;
+    s = windowed ? nmz_table_windows(t, sel, win, out) : nmz_table_dataset(t, sel, out);
+    dcache_release(&ref);
+    if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
+    if (limit > 0 && limit < (*out)->n_samples) nmz_dataset_truncate(*out, limit);
+    return 0;
+}
+
+/* ------------------------------------------------------ made ahead */
+
+/* A job's table datasets made ahead (work_data_prepare): the worker that runs the job next has them
+ * (work_prepared_use) and its work_data_ex takes each by what made it: the dataset, its file's content (sha), the
+ * limit, the header and the flags (the request is the job's own). Those not taken go after the job's setup. */
+struct work_prepared {
+    char dataset[65], sha[65];
+    int limit, header, flags;
+    nmz_dataset *ds;
+    struct work_prepared *next;
+};
+static NMZS_TLS work_prepared *t_prep;
+static NMZS_TLS char t_prep_for[24];
+
+int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, const char *project, int n_inputs,
+                      const char *dataset, int limit, int header, const nmzp_val *req, int inputs_only) {
+    char path[CFG_PATH], labels[CFG_PATH], format[16], sha[65] = "";
+    nmz_select sel = nmz_select_defaults();
+    nmz_window_opts win = nmz_window_defaults();
+    nmz_dataset *ds = NULL;
+    work_prepared *p;
+    api_error e;
+    int windowed = 0, chosen;
+    size_t b;
+    memset(&e, 0, sizeof e);
+    if (!dataset || !*dataset || (chosen = data_selection(req, inputs_only, &sel, &win, &windowed, &e)) < 0) return -1;
+    if (store_dataset_files(project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, &e) ||
+        (strcmp(format, "csv") && strcmp(format, "nmzd")))
+        return -1; /* (the job says what is wrong) */
+    store_dataset_sha(project, dataset, sha);
+    if (!sha[0] || table_data(dataset, path, !strcmp(format, "nmzd"), sha, n_inputs, chosen, &sel, &win, windowed, limit,
+                              header, inputs_only & 1, &ds, &e))
+        return -1;
+    if (nmz_dataset_window_scales(ds) != NMZ_OK || (b = nmz_dataset_bytes(ds)) + *bytes > max_bytes ||
+        !(p = calloc(1, sizeof *p))) {
+        nmz_dataset_free(ds);
+        return -1;
+    }
+    snprintf(p->dataset, sizeof p->dataset, "%s", dataset);
+    snprintf(p->sha, sizeof p->sha, "%s", sha);
+    p->limit = limit;
+    p->header = header;
+    p->flags = inputs_only;
+    p->ds = ds;
+    p->next = *list;
+    *list = p;
+    *bytes += b;
+    work_dataset_hold(ds);
+    return 0;
+}
+
+void work_prepared_free(work_prepared *list) {
+    while (list) {
+        work_prepared *n = list->next;
+        work_dataset_free(list->ds);
+        free(list);
+        list = n;
+    }
+}
+
+void work_prepared_use(work_prepared *list, const char *job_id) {
+    work_prepared_free(t_prep);
+    t_prep = list;
+    snprintf(t_prep_for, sizeof t_prep_for, "%s", job_id);
+}
+
+void work_prepared_start(const char *job_id) {
+    if (job_id && !strcmp(job_id, t_prep_for)) return;
+    work_prepared_free(t_prep);
+    t_prep = NULL;
+    t_prep_for[0] = '\0';
+}
+
+/* the dataset made ahead for this, taken (and still held): 1; none: 0 */
+static int prepared_take(const char *dataset, const char *sha, int limit, int header, int flags, nmz_dataset **out) {
+    work_prepared **pp;
+    for (pp = &t_prep; *pp; pp = &(*pp)->next) {
+        work_prepared *p = *pp;
+        if (strcmp(p->dataset, dataset) || strcmp(p->sha, sha) || p->limit != limit || p->header != header ||
+            p->flags != flags)
+            continue;
+        *out = p->ds;
+        *pp = p->next;
+        free(p);
+        return 1;
+    }
+    return 0;
+}
+
 int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *req,
                  int inputs_only, nmz_dataset **out, api_error *e) {
     char path[CFG_PATH], labels[CFG_PATH], format[16];
     nmz_status s;
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts win = nmz_window_defaults();
-    int windowed = 0, chosen, validation = (inputs_only & WORK_DATA_VALIDATION) != 0;
+    int windowed = 0, chosen, flags = inputs_only, held = 0;
     *out = NULL;
     inputs_only &= 1;
-    if ((chosen = selection(req, &sel, &win, &windowed, e)) < 0) return -1;
-    if (validation && windowed) { /* the validation file's own column of window ends */
-        const nmzp_val *wv = nmzp_get(req, "window");
-        const char *vr = wv ? nmzp_get_str(wv, "val_rows") : NULL;
-        if (vr) win.rows = vr;
-    }
+    if ((chosen = data_selection(req, flags, &sel, &win, &windowed, e)) < 0) return -1;
     if (!dataset || !*dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "a dataset is needed");
     if (store_dataset_files(t_project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
     if (nmz_net_is_sequence(net)) {
@@ -298,24 +416,18 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
         if (chosen) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "inputs, targets and window are for csv and nmzd datasets");
         s = nmz_dataset_load_idx(out, path, labels, limit);
         if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
-    } else { /* csv, nmzd: the parsed table, kept; the dataset is this job's */
-        const nmz_table *t = NULL;
-        dcache_ref ref;
+    } else { /* csv, nmzd: the parsed table, kept; the dataset is this job's (or made for it ahead) */
         char sha[65] = "";
         store_dataset_sha(t_project, dataset, sha);
-        if (dcache_get(sha, path, dataset, !strcmp(format, "nmzd"), &t, &ref, e)) return -1;
-        sel.header = header;
-        sel.name = dataset; /* messages name the dataset, not the server's file */
-        sel.inputs_only = inputs_only;
-        if (!chosen) sel.n_inputs = nmz_net_input_size(net);
-        win.max_bytes = (size_t)g_srv.cfg.max_dataset_memory_mb << 20; /* the series and the targets */
-        win.lazy = 1; /* one copy of the series; each batch's windows cut when needed */
-        s = windowed ? nmz_table_windows(t, &sel, &win, out) : nmz_table_dataset(t, &sel, out);
-        dcache_release(&ref);
-        if (s != NMZ_OK) return api_lib_fail(e, s, "reading the data");
-        if (limit > 0 && limit < (*out)->n_samples) nmz_dataset_truncate(*out, limit);
+        if (sha[0] && prepared_take(dataset, sha, limit, header, flags, out)) {
+            held = 1;
+            dcache_note_source("prepared");
+        } else if (table_data(dataset, path, !strcmp(format, "nmzd"), sha, nmz_net_input_size(net), chosen, &sel, &win,
+                              windowed, limit, header, inputs_only, out, e)) {
+            return -1;
+        }
     }
-    work_dataset_hold(*out);
+    if (!held) work_dataset_hold(*out);
     if ((*out)->n_inputs != nmz_net_input_size(net) ||
         (!(inputs_only && (*out)->n_outputs == 0) && (*out)->n_outputs != nmz_net_target_size(net))) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT,

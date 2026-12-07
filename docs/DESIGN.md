@@ -338,10 +338,15 @@ sharing `jobs_internal.h`.
   The net is the one the file holds (weights, the optimizer's state, the random state), so the
   result is that of stages run one at a time. While a job trains, the next training job's tables
   (CSV or `.nmzd`: datasets, validations, the normalization source) are read into the dataset cache
-  on a thread of its own, looked for again every 0.5 s while the job trains, so the next stage
-  starts with its data in memory. Between three stages of a windowed forecaster on a GTX 1660 Ti
-  the GPU's idle time went from about 1.3 s to 0.14–0.22 s; what is left is the per-window scales,
-  computed on the CPU, and the device's buffers.
+  on a thread of its own, looked for again every 0.5 s while the job trains; then that thread makes
+  the job's datasets from them, as the job's own read would (its request: columns, windows, limit,
+  header), with a windowed dataset's per-window scales (`nmz_dataset_window_scales`), held and
+  counted like a job's, at most `max_dataset_memory_mb` of them. When the job ends, they go to its
+  worker if it runs the next job (a kept net's stage), else they are freed; that job's reads take
+  them by dataset, content hash, limit, header and kind (timing `data=prepared`), and the rest are
+  freed after its setup. Between three stages of a windowed forecaster on a GTX 1660 Ti the GPU's
+  idle time went from about 1.3 s to 0.14–0.22 s with the tables read ahead, then to 34 ms with the
+  datasets made ahead (the series' upload and the job's setup).
 - **Order and pause:** a waiting job's place is `order`, its sequence number until `jobs.move` puts
   it halfway between the job it goes before and the one ahead (or below all for `first`), so ids,
   listings and files keep creation order. The model queue, the fair turn's tie-break and the cascade
@@ -496,7 +501,8 @@ sharing `jobs_internal.h`.
 - **Timing:** one line per training job, `event=job message=timing model_s model=... data_s
   data=... train_s save_s cleanup_s`, `model` saying where the net came from (`file`, or `memory`:
   left by the stage before), `data` naming the first table's source (`memory`, `disk` = parsed
-  copy, `parsed`, `nmzd` = uploaded), so with the program's `NEUROMZ_TIMING=1` a slow call splits
+  copy, `parsed`, `nmzd` = uploaded, `prepared` = the dataset made while the stage before trained),
+  so with the program's `NEUROMZ_TIMING=1` a slow call splits
   end to end without a profiler.
 - **Audit:** logins (ok, failed, locked) and admin actions go to `audit_file` and the log.
 - **Build id** in every version line: `cmake/build_id.cmake` writes a header only when the id
@@ -532,8 +538,9 @@ cancellation, restarts, the log, private files, the queue, held jobs, uploads, g
 cache; the accounts test covers migration, logins and lockout, roles, quotas, audit and recovery;
 the GPU test (`server_it --gpu`, label `gpu`, skipped without a GPU) covers GPU jobs, bounded
 per-thread state under many requests, the idle release and the cache's give-back, and training
-stages queued on one model (the next one starts from the net left on the GPU, with the weights of
-stages run one at a time). CI runs them under ASan + UBSan with a longer fuzz phase, and the
+stages queued on one model (the next one starts from the net left on the GPU and the datasets
+made while the stage before trained, rows and windows, with the weights of stages run one at a
+time). CI runs them under ASan + UBSan with a longer fuzz phase, and the
 protocol's CI runs its conformance suite against this server. Each test keeps its accounts, jobs and
 audit files in its own directory, never in the state directory.
 

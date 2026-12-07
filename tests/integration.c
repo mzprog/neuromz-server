@@ -3536,14 +3536,24 @@ static void t_text_rows(void) {
 
 /* ------------------------- training stages of one model, one after the other on the GPU */
 
-/* a training job of MODEL on DATASET on the GPU (Adam, batch 64): its id into id ("" when refused) */
-static void stage_job(const char *model, const char *dataset, long long epochs, char *id, size_t n) {
+/* a training job of MODEL on DATASET on the GPU (Adam, batch 64): its id into id ("" when refused); win: on
+ * windows of 4 rows of f0..f7, each scaled by its own mean and deviation */
+static void stage_job(const char *model, const char *dataset, long long epochs, int win, char *id, size_t n) {
     req r;
     nmzp_val *v = NULL;
     begin(&r, "jobs.train");
     nmzp_mw_kstr(&r.w, "model", model);
     nmzp_mw_kstr(&r.w, "dataset", dataset);
     nmzp_mw_kstr(&r.w, "device", "cuda");
+    if (win) {
+        nmzp_mw_kstr(&r.w, "inputs", "f0..f7");
+        nmzp_mw_kstr(&r.w, "targets", "y");
+        nmzp_mw_key(&r.w, "window");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "size", 4);
+        nmzp_mw_kstr(&r.w, "scale", "zscore");
+        nmzp_mw_end_map(&r.w);
+    }
     nmzp_mw_key(&r.w, "options");
     nmzp_mw_map(&r.w);
     nmzp_mw_kint(&r.w, "epochs", epochs);
@@ -3591,30 +3601,43 @@ static double param_diff(nmz_net *a, nmz_net *b) {
 }
 
 /* three stages of MODEL (models.reinit 7 first): queued at once (together) or each after the one before
- * ended; their ids into ids */
-static int stages_of(const char *model, int together, char ids[3][24]) {
+ * ended (win: on windows); their ids into ids */
+static int stages_of(const char *model, int together, int win, char ids[3][24]) {
     static const char *const data[3] = {"it-flat-data", "it-stage-b", "it-flat-data"};
     static const long long epochs[3] = {200, 3, 3}; /* the first long enough to read the second's data meanwhile */
     int k, ok = 1;
     CHECK(!strcmp(reinit(model, 7), "ok"), "models.reinit %s", model);
     for (k = 0; k < 3; k++) {
-        stage_job(model, data[k], epochs[k], ids[k], sizeof ids[k]);
+        stage_job(model, data[k], epochs[k], win, ids[k], sizeof ids[k]);
         if (!together) ok &= stage_done(ids[k]);
     }
     for (k = 0; together && k < 3; k++) ok &= stage_done(ids[k]);
     return ok;
 }
 
+/* the stages together (tg) give the weights of the same stages apart (ap; ap2 again: the GPU's own run-to-run
+ * difference) */
+static void stages_same(const char *tg, const char *ap, const char *ap2, const char *what) {
+    nmz_net *n_tg = download_net(tg), *n_ap = download_net(ap), *n_ap2 = download_net(ap2);
+    double d = param_diff(n_tg, n_ap), d_gpu = param_diff(n_ap, n_ap2);
+    CHECK(d >= 0 && d_gpu >= 0 && d <= d_gpu, "%s: the stages together give the weights of the stages apart: %.3g apart, "
+                                               "the GPU's own run-to-run difference %.3g",
+          what, d, d_gpu);
+    printf("gpu stages (%s): weights after the stages together vs apart differ by at most %.3g (run to run: %.3g)\n",
+           what, d, d_gpu);
+    nmz_net_free(n_tg);
+    nmz_net_free(n_ap);
+    nmz_net_free(n_ap2);
+}
+
 /* Training stages queued on one model (train --stages) run one after the other. The job after a stage starts
  * from the net that stage left in memory, still on the GPU, not from the file it saved, and its datasets are
- * read while the stage trains: no idle GPU between the stages. The result is that of the same stages each
- * submitted after the one before ended, so each read from its file (the GPU's own run-to-run difference, if
- * any, measured on a second such chain). */
+ * made while the stage trains (windows with their scales): no idle GPU between the stages. The result is that
+ * of the same stages each submitted after the one before ended, so each read from its file (the GPU's own
+ * run-to-run difference, if any, measured on a second such chain); with rows and with windows. */
 static void t_gpu_stages(void) {
     static char csv[1 << 20];
     char tg[3][24], ap[3][24], ap2[3][24], a[200], b[200];
-    nmz_net *n_tg, *n_ap, *n_ap2;
-    double d, d_gpu;
     size_t w = 0;
     unsigned x = 777u;
     int i, k, ok;
@@ -3635,7 +3658,7 @@ static void t_gpu_stages(void) {
     mc_create("it-stages", "128", "256", "64", "1:linear");
     mc_create("it-stages-apart", "128", "256", "64", "1:linear");
     mc_create("it-stages-apart2", "128", "256", "64", "1:linear");
-    ok = stages_of("it-stages", 1, tg);
+    ok = stages_of("it-stages", 1, 0, tg);
     CHECK(ok, "three stages queued at once: %s %s %s succeeded", tg[0], tg[1], tg[2]);
     snprintf(a, sizeof a, "id=%s message=timing", tg[0]);
     CHECK(log_has(a, "model=file"), "the first stage read the model from its file");
@@ -3646,27 +3669,32 @@ static void t_gpu_stages(void) {
         snprintf(a, sizeof a, "id=%s message=timing", tg[k]);
         CHECK(log_has(a, "model=memory"), "its timing line says model=memory");
     }
-    snprintf(a, sizeof a, "id=%s message=timing", tg[1]);
-    CHECK(log_has(a, "data=memory"), "the second stage's dataset (new to the server) was read during the first stage");
-    ok = stages_of("it-stages-apart", 0, ap);
+    for (k = 1; k < 3; k++) {
+        snprintf(a, sizeof a, "id=%s message=timing", tg[k]);
+        CHECK(log_has(a, "data=prepared"), "stage %d's dataset (the second's new to the server) was made during stage %d",
+              k + 1, k);
+    }
+    ok = stages_of("it-stages-apart", 0, 0, ap);
     CHECK(ok, "the same three stages, each after the one before ended: succeeded");
     for (k = 0; k < 3; k++) {
         snprintf(a, sizeof a, "id=%s message=timing", ap[k]);
         CHECK(log_has(a, "model=file"), "stage %d alone read the model from its file", k + 1);
     }
-    CHECK(stages_of("it-stages-apart2", 0, ap2), "and once more (the GPU's own run-to-run difference)");
-    n_tg = download_net("it-stages");
-    n_ap = download_net("it-stages-apart");
-    n_ap2 = download_net("it-stages-apart2");
-    d = param_diff(n_tg, n_ap);
-    d_gpu = param_diff(n_ap, n_ap2);
-    CHECK(d >= 0 && d_gpu >= 0 && d <= d_gpu, "the stages together give the weights of the stages apart: %.3g apart, the "
-                                               "GPU's own run-to-run difference %.3g",
-          d, d_gpu);
-    printf("gpu stages: weights after the stages together vs apart differ by at most %.3g (run to run: %.3g)\n", d, d_gpu);
-    nmz_net_free(n_tg);
-    nmz_net_free(n_ap);
-    nmz_net_free(n_ap2);
+    CHECK(stages_of("it-stages-apart2", 0, 0, ap2), "and once more (the GPU's own run-to-run difference)");
+    stages_same("it-stages", "it-stages-apart", "it-stages-apart2", "rows");
+    /* on windows: the next stage's lazy windows made ahead, with their scales */
+    mc_create("it-stw", "32", "64", "16", "1:linear");
+    mc_create("it-stw-apart", "32", "64", "16", "1:linear");
+    mc_create("it-stw-apart2", "32", "64", "16", "1:linear");
+    CHECK(stages_of("it-stw", 1, 1, tg), "three stages on windows queued at once: %s %s %s succeeded", tg[0], tg[1], tg[2]);
+    for (k = 1; k < 3; k++) {
+        snprintf(a, sizeof a, "id=%s message=timing", tg[k]);
+        CHECK(log_has(a, "model=memory") && log_has(a, "data=prepared"),
+              "stage %d on windows: the net in memory, its windows made during stage %d", k + 1, k);
+    }
+    CHECK(stages_of("it-stw-apart", 0, 1, ap) && stages_of("it-stw-apart2", 0, 1, ap2),
+          "the same stages on windows, each after the one before ended, twice");
+    stages_same("it-stw", "it-stw-apart", "it-stw-apart2", "windows");
 }
 
 int main(int argc, char **argv) {
