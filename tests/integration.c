@@ -3060,6 +3060,11 @@ static void t_gpu_released(void) {
     CHECK(rel && live && nmzp_get_int(live, "cudnn_convs", &convs_live) && nmzp_get_int(rel, "cudnn_convs", &convs_rel) &&
               convs_live == convs_rel,
           "released: cudnn_convs %lld, as live (%lld)", convs_rel, convs_live);
+    CHECK(rel && live && nmzp_get_str(live, "compute_capability") &&
+              same_str(nmzp_get_str(rel, "compute_capability"), nmzp_get_str(live, "compute_capability")),
+          "released: compute capability %s, as live (%s)",
+          rel && nmzp_get_str(rel, "compute_capability") ? nmzp_get_str(rel, "compute_capability") : "(not there)",
+          live && nmzp_get_str(live, "compute_capability") ? nmzp_get_str(live, "compute_capability") : "(not there)");
     again = cuda_item(&again_all); /* answering did not start the GPU again */
     CHECK(again && nmzp_get_bool(nmzp_get(again, "holding"), "released", &released2) && released2 &&
               nmzp_is_nil(nmzp_get(again, "memory_free_mb")) &&
