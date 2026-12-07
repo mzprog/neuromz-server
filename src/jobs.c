@@ -378,7 +378,7 @@ static job *model_ahead(const job *j) {
 static int after(const job *k, const job *j) { return j->started || k->order > j->order; }
 
 /* the next job in j's model's queue: the earliest waiting one after j, queued or held (lock held) */
-static job *model_next(const job *j) {
+job *model_next(const job *j) {
     job *k, *best = NULL;
     for (k = g_jobs; k; k = k->next)
         if (k != j && after(k, j) && WAITING(k) && !strcmp(k->project, j->project) &&
@@ -563,7 +563,14 @@ void promote(void) {
     }
 }
 
-/* the next job to run: round robin between users, each user's oldest first (lock held) */
+static NMZS_TLS int t_worker; /* this worker's number, 1 ... (0: not a worker) */
+static int g_worker_seq;
+
+int jobs_worker(void) { return t_worker; }
+
+/* the next job to run: round robin between users, each user's oldest first (lock held). A training job whose
+ * model another worker keeps in memory for it waits for that worker; this worker's own such reservations end
+ * here, whatever it picks */
 static job *next_job(void) {
     job *j, *pick = NULL;
     long pick_tick = 0;
@@ -585,6 +592,10 @@ static job *next_job(void) {
                          a->paused ? ", paused" : "");
                 continue;
             }
+        }
+        if (j->reserved_by && j->reserved_by != t_worker) { /* for an instant: that worker starts it next */
+            snprintf(j->waiting, sizeof j->waiting, "for its model, kept in memory by the worker of the job before it");
+            continue;
         }
         if (j->retry_alone && g_running_gpu > 0) {
             snprintf(j->waiting, sizeof j->waiting, "for the GPU to be free (it ran out of memory beside other jobs)");
@@ -609,6 +620,11 @@ static job *next_job(void) {
         }
     }
     free(cache);
+    for (j = g_jobs; j; j = j->next)
+        if (j->reserved_by && j->reserved_by == t_worker) {
+            j->reserved_by = 0;
+            if (j != pick) plat_cond_broadcast(&g_work); /* not its turn here: another worker may start it */
+        }
     if (pick) {
         long *t = rr_tick(pick->owner);
         if (t) *t = ++g_rr_tick;
@@ -621,9 +637,11 @@ static int hold(job *j, api_error *e);
 void worker(void *arg) {
     (void)arg;
     plat_lock(&g_mu);
+    t_worker = ++g_worker_seq;
     while (!g_stopping) {
         job *j = next_job();
         api_error he;
+        run_kept_drop(j ? j->id : NULL); /* a trained net kept for a job that does not start now goes */
         if (!j) {
             plat_cond_wait(&g_work, &g_mu, 1000);
             continue;
@@ -644,6 +662,7 @@ void worker(void *arg) {
         run_job(j);
         plat_lock(&g_mu);
     }
+    run_kept_drop(NULL);
     plat_unlock(&g_mu);
 }
 

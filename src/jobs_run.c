@@ -10,6 +10,9 @@
 
 /* ---------------------------------------------------------- callbacks */
 
+static void prefetch_next(job *j, struct prefetch *p);
+static int prefetch_due(const struct prefetch *p, double now);
+
 /* the program's collapse checks (the library's nmz_net_health) after the first epoch and every tenth of the run, on
  * the first rows of the training data; the warnings found now (bits), each once a run. Outside the lock: the
  * net is the training thread's own between epochs. */
@@ -114,6 +117,8 @@ static int on_batch(const nmz_batch_info *info, void *ud) {
     stop = j->cancel || j->interrupt || g_stopping;
     plat_unlock(&g_mu);
     if (j->batch_seq % 8 == 0) plat_cond_broadcast(&g_events); /* live batch events: a few per second at most */
+    if (!stop && j->run_pf && prefetch_due(j->run_pf, nmzp_clock())) /* the next stage, submitted since */
+        prefetch_next(j, j->run_pf);
     return stop;
 }
 
@@ -339,6 +344,120 @@ out:
 }
 
 /* the server stops while j works: interrupted, to run again after the restart when that is safe (lock held) */
+/* ------------------------------------------------- training stages */
+
+/* A training job's trained net, kept by its worker for the next job on the model when that is a training job on the
+ * same device (a plan's next stage): the worker starts it next, and it takes the net instead of reading the file
+ * just written, when the file is still that version. A saved net read again is the same net (weights, optimizer
+ * state, PRNG, step counter: FORMATS.md), so the stage trains as it would from the file, and the GPU does not wait
+ * for the read and the upload. Anything else the worker starts, or none, and the net goes. */
+static NMZS_TLS nmz_net *t_kept;
+static NMZS_TLS long t_kept_version;
+static NMZS_TLS char t_kept_for[24], t_kept_from[24];
+
+void run_kept_drop(const char *unless) {
+    if (t_kept && (!unless || strcmp(unless, t_kept_for))) {
+        nmz_net_free(t_kept);
+        t_kept = NULL;
+    }
+}
+
+/* after j saved its net as the model's file: kept for the model's next job, a training job on the same device, which
+ * this worker then starts (*net is NULL then; the lock is not held) */
+static void keep_for_next(job *j, nmz_net **net) {
+    char path[CFG_PATH], storage[8];
+    long version;
+    api_error e;
+    job *n;
+    memset(&e, 0, sizeof e);
+    if (j->cancel || j->interrupt || store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e))
+        return;
+    plat_lock(&g_mu);
+    n = model_next(j);
+    if (n && !g_stopping && !n->paused && !n->retry_alone && !n->reserved_by && !strcmp(n->type[0] ? n->type : "train", "train") &&
+        !strcmp(n->device_req, j->device_req) && jobs_worker() > 0) {
+        run_kept_drop(NULL);
+        n->reserved_by = jobs_worker();
+        t_kept = *net;
+        t_kept_version = version;
+        snprintf(t_kept_for, sizeof t_kept_for, "%s", n->id);
+        snprintf(t_kept_from, sizeof t_kept_from, "%s", j->id);
+        *net = NULL;
+    }
+    plat_unlock(&g_mu);
+}
+
+/* The next training job's datasets, parsed into the dataset cache while this one trains (as its own read would
+ * parse them), so the GPU does not wait for them between the stages. Tables only: text and images are read by
+ * the job. Joined at the end of the job. */
+typedef struct prefetch {
+    plat_thread th;
+    int started, n;
+    double looked; /* when the model's queue was last looked at */
+    char project[65];
+    char (*names)[65];
+} prefetch;
+
+/* time to look again: not found yet, and half a second since the last look */
+static int prefetch_due(const prefetch *p, double now) { return !p->started && now - p->looked >= 0.5; }
+
+static void prefetch_run(void *arg) {
+    prefetch *p = (prefetch *)arg;
+    int k;
+    for (k = 0; k < p->n; k++) {
+        char path[CFG_PATH], labels[CFG_PATH], format[16], sha[65] = "";
+        const nmz_table *t = NULL;
+        dcache_ref ref;
+        api_error e;
+        memset(&e, 0, sizeof e);
+        if (store_dataset_files(p->project, p->names[k], path, sizeof path, format, sizeof format, labels, sizeof labels, &e))
+            continue; /* the job says what is wrong */
+        if (strcmp(format, "csv") && strcmp(format, "nmzd")) continue;
+        store_dataset_sha(p->project, p->names[k], sha);
+        if (sha[0] && !dcache_get(sha, path, p->names[k], !strcmp(format, "nmzd"), &t, &ref, &e)) dcache_release(&ref);
+    }
+}
+
+static void add_name(prefetch *p, const char *name) {
+    if (name && name[0]) snprintf(p->names[p->n++], sizeof p->names[0], "%s", name);
+}
+
+/* the model's next job, when it is a training job: its training and validation datasets and normalize_from, once */
+static void prefetch_next(job *j, prefetch *p) {
+    job *n;
+    int k;
+    if (p->started) return;
+    p->looked = nmzp_clock();
+    plat_lock(&g_mu);
+    n = model_next(j);
+    if (n && !g_stopping && !strcmp(n->type[0] ? n->type : "train", "train") &&
+        (p->names = calloc((size_t)(n->n_sets + n->n_vsets + 3), sizeof *p->names)) != NULL) {
+        snprintf(p->project, sizeof p->project, "%s", n->project);
+        if (n->n_sets)
+            for (k = 0; k < n->n_sets; k++) add_name(p, n->sets[k]);
+        else
+            add_name(p, n->dataset);
+        if (n->n_vsets)
+            for (k = 0; k < n->n_vsets; k++) add_name(p, n->vsets[k]);
+        else
+            add_name(p, n->validation);
+        add_name(p, n->norm_from);
+    }
+    plat_unlock(&g_mu);
+    if (p->n && !plat_thread_start(&p->th, prefetch_run, p)) p->started = 1;
+    if (!p->started) { /* none yet: looked for again during the run */
+        free(p->names);
+        p->names = NULL;
+        p->n = 0;
+    }
+}
+
+static void prefetch_end(prefetch *p) {
+    if (p->started) plat_thread_join(&p->th);
+    free(p->names);
+    memset(p, 0, sizeof *p);
+}
+
 static void stopped_by_server(job *j) {
     j->state = J_INTERRUPTED;
     j->pending_resume = 1;
@@ -353,9 +472,12 @@ static void stopped_by_server(job *j) {
 
 void run_job(job *j) {
     api_error e;
-    nmz_net *net = NULL;
+    nmz_net *net = NULL, *kept = NULL;
     nmz_dataset *ds = NULL, *vds = NULL, **parts = NULL;
-    int n_parts = 0, k;
+    int n_parts = 0, k, saved_model = 0, from_memory = 0;
+    long kept_version = 0;
+    char kept_from[24] = "";
+    prefetch pf;
     nmz_parts_opts po;
     nmz_train_opts o;
     nmz_train_result res;
@@ -370,6 +492,14 @@ void run_job(job *j) {
     memset(&e, 0, sizeof e);
     memset(&res, 0, sizeof res);
     memset(&owner, 0, sizeof owner);
+    memset(&pf, 0, sizeof pf);
+    if (t_kept && !strcmp(t_kept_for, j->id)) { /* the model's net as the job before it left it */
+        kept = t_kept;
+        kept_version = t_kept_version;
+        snprintf(kept_from, sizeof kept_from, "%s", t_kept_from);
+        t_kept = NULL;
+    }
+    run_kept_drop(NULL);
     snprintf(owner.name, sizeof owner.name, "%s", j->owner);
     owner.perms = j->owner_perms;
     owner.legacy = j->owner_legacy;
@@ -406,8 +536,20 @@ void run_job(job *j) {
         }
         nmz_backend_thread_peak_reset(); /* the job's GPU memory peak counts from here */
     }
-    if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
+    if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
+    if (kept && kept_version == version && !strcmp(j->type, "train")) { /* the file is still the net it saved */
+        char msg[160];
+        net = kept;
+        kept = NULL;
+        from_memory = 1;
+        snprintf(msg, sizeof msg, "the model as job %s left it, still in memory%s: not read from its file", kept_from,
+                 on_gpu ? " (on the GPU)" : "");
+        log_line(LOG_INFO, "job", "id=%s message=%s", j->id, log_quote(msg));
+    } else if (work_load(path, &net, &e)) {
         goto failed;
+    }
+    nmz_net_free(kept); /* not this version's: the file was replaced since */
+    kept = NULL;
     tm_model = nmzp_clock();
     if (j->cancel) { /* a cancel during the setup ends it here, not after the data are read */
         api_fail(&e, NMZP_E_CANCELLED, "cancelled");
@@ -542,6 +684,7 @@ void run_job(job *j) {
         }
     }
     tm_data = nmzp_clock();
+    if (!nmz_net_is_sequence(net)) prefetch_next(j, &pf); /* a text model's data are not tables */
     {
         char cfg[600];
         int k2, per_epoch = 0;
@@ -568,6 +711,7 @@ void run_job(job *j) {
     o.output_metrics = 1; /* each epoch's AUC of the bce outputs, when there is a validation split */
     plat_lock(&g_mu);
     j->run_net = net; /* for the checkpoints */
+    j->run_pf = &pf;
     j->run_owner = &owner;
     j->run_ds = parts ? parts[0] : ds; /* the health checks' rows, as the program takes them */
     j->health_rows = o.batch_size > 0 && o.batch_size < 256 ? o.batch_size : 256;
@@ -581,6 +725,7 @@ void run_job(job *j) {
     tm_train = nmzp_clock();
     plat_lock(&g_mu);
     j->run_net = NULL;
+    j->run_pf = NULL;
     j->run_owner = NULL;
     j->run_ds = NULL;
     plat_unlock(&g_mu);
@@ -617,6 +762,7 @@ void run_job(job *j) {
         } else {
             if (store_put_model(j->project, j->model, &owner, j->save, net, 2, j->id, NULL, &created, &e)) goto failed;
             snprintf(j->output_model, sizeof j->output_model, "%s", j->model);
+            saved_model = 1; /* the model's file is this net now */
         }
         if (j->as[0]) { /* also a read-only saved version MODEL@as (replaced when the same version is saved again) */
             char ver[100];
@@ -628,6 +774,7 @@ void run_job(job *j) {
     }
     tm_save = nmzp_clock();
     timed = 1;
+    if (saved_model) keep_for_next(j, &net);
     plat_lock(&g_mu);
     j->res = res;
     j->has_result = 1;
@@ -669,6 +816,8 @@ done:
         mcache_gpu_job_end();
     }
     work_device_done();
+    prefetch_end(&pf);
+    nmz_net_free(kept);
     for (k = 0; parts && k < n_parts; k++) work_dataset_free(parts[k]);
     free(parts);
     work_dataset_free(vds);
@@ -677,7 +826,8 @@ done:
     if (on_gpu) work_gpu_note(j->id, 1); /* what the GPU holds after the job: flat from job to job */
     if (timed) /* where a training job's time went: the setup beside the training */
         log_line(LOG_INFO, "job",
-                 "id=%s message=timing model_s=%.4f data_s=%.4f data=%s train_s=%.4f save_s=%.4f cleanup_s=%.4f", j->id,
-                 tm_model - tm_start, tm_data - tm_model, data_src[0] ? data_src : "other", tm_train - tm_data,
+                 "id=%s message=timing model_s=%.4f model=%s data_s=%.4f data=%s train_s=%.4f save_s=%.4f "
+                 "cleanup_s=%.4f", j->id, tm_model - tm_start, from_memory ? "memory" : "file",
+                 tm_data - tm_model, data_src[0] ? data_src : "other", tm_train - tm_data,
                  tm_save - tm_train, nmzp_clock() - tm_save);
 }

@@ -3529,6 +3529,141 @@ static void t_text_rows(void) {
     nmzp_val_free(v);
 }
 
+/* ------------------------- training stages of one model, one after the other on the GPU */
+
+/* a training job of MODEL on DATASET on the GPU (Adam, batch 64): its id into id ("" when refused) */
+static void stage_job(const char *model, const char *dataset, long long epochs, char *id, size_t n) {
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", dataset);
+    nmzp_mw_kstr(&r.w, "device", "cuda");
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", epochs);
+    nmzp_mw_kint(&r.w, "batch", 64);
+    nmzp_mw_kint(&r.w, "target_loss", 0);
+    nmzp_mw_kint(&r.w, "patience", 0);
+    nmzp_mw_kstr(&r.w, "optimizer", "adam");
+    nmzp_mw_end_map(&r.w);
+    id[0] = '\0';
+    if (call(g_admin, &r, &v, NULL) == 0 && nmzp_get_str(v, "id")) snprintf(id, n, "%.23s", nmzp_get_str(v, "id"));
+    nmzp_val_free(v);
+}
+
+/* the job's end, waited for up to 120 s: 1 = it succeeded */
+static int stage_done(const char *id) {
+    char st[24] = "";
+    int k;
+    for (k = 0; k < 2400 && id[0]; k++) {
+        job_state(id, st, sizeof st);
+        if (!not_ended(st)) break;
+        nmzp_sleep_ms(50);
+    }
+    return !strcmp(st, "succeeded");
+}
+
+/* the largest difference between two nets' parameters (-1: missing, or not the same shapes) */
+static double param_diff(nmz_net *a, nmz_net *b) {
+    double d = 0;
+    int i, j;
+    size_t k;
+    if (!a || !b || nmz_net_layer_count(a) != nmz_net_layer_count(b)) return -1;
+    for (i = 0; i < nmz_net_layer_count(a); i++) {
+        if (nmz_layer_param_count(nmz_net_layer(a, i)) != nmz_layer_param_count(nmz_net_layer(b, i))) return -1;
+        for (j = 0; j < nmz_layer_param_count(nmz_net_layer(a, i)); j++) {
+            const nmz_tensor *ta = nmz_layer_param_value(nmz_net_layer(a, i), j);
+            const nmz_tensor *tb = nmz_layer_param_value(nmz_net_layer(b, i), j);
+            if (ta->size != tb->size) return -1;
+            for (k = 0; k < ta->size; k++) {
+                double x = fabs((double)ta->data[k] - (double)tb->data[k]);
+                if (x > d) d = x;
+            }
+        }
+    }
+    return d;
+}
+
+/* three stages of MODEL (models.reinit 7 first): queued at once (together) or each after the one before
+ * ended; their ids into ids */
+static int stages_of(const char *model, int together, char ids[3][24]) {
+    static const char *const data[3] = {"it-flat-data", "it-stage-b", "it-flat-data"};
+    static const long long epochs[3] = {200, 3, 3}; /* the first long enough to read the second's data meanwhile */
+    int k, ok = 1;
+    CHECK(!strcmp(reinit(model, 7), "ok"), "models.reinit %s", model);
+    for (k = 0; k < 3; k++) {
+        stage_job(model, data[k], epochs[k], ids[k], sizeof ids[k]);
+        if (!together) ok &= stage_done(ids[k]);
+    }
+    for (k = 0; together && k < 3; k++) ok &= stage_done(ids[k]);
+    return ok;
+}
+
+/* Training stages queued on one model (train --stages) run one after the other. The job after a stage starts
+ * from the net that stage left in memory, still on the GPU, not from the file it saved, and its datasets are
+ * read while the stage trains: no idle GPU between the stages. The result is that of the same stages each
+ * submitted after the one before ended, so each read from its file (the GPU's own run-to-run difference, if
+ * any, measured on a second such chain). */
+static void t_gpu_stages(void) {
+    static char csv[1 << 20];
+    char tg[3][24], ap[3][24], ap2[3][24], a[200], b[200];
+    nmz_net *n_tg, *n_ap, *n_ap2;
+    double d, d_gpu;
+    size_t w = 0;
+    unsigned x = 777u;
+    int i, k, ok;
+    for (k = 0; k < 128; k++) w += (size_t)snprintf(csv + w, sizeof csv - w, "f%d,", k);
+    w += (size_t)snprintf(csv + w, sizeof csv - w, "y\n");
+    for (i = 0; i < 1024; i++) { /* it-flat-data's columns, another target */
+        double s = 0;
+        for (k = 0; k < 128; k++) {
+            double v;
+            x = x * 1664525u + 1013904223u;
+            v = (double)(x >> 8) / 16777216.0 - 0.5;
+            if (k >= 120) s += v;
+            w += (size_t)snprintf(csv + w, sizeof csv - w, "%.4f,", v);
+        }
+        w += (size_t)snprintf(csv + w, sizeof csv - w, "%.4f\n", s / 4);
+    }
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-stage-b", "csv", csv, w, NULL), "ok"), "upload it-stage-b");
+    mc_create("it-stages", "128", "256", "64", "1:linear");
+    mc_create("it-stages-apart", "128", "256", "64", "1:linear");
+    mc_create("it-stages-apart2", "128", "256", "64", "1:linear");
+    ok = stages_of("it-stages", 1, tg);
+    CHECK(ok, "three stages queued at once: %s %s %s succeeded", tg[0], tg[1], tg[2]);
+    snprintf(a, sizeof a, "id=%s message=timing", tg[0]);
+    CHECK(log_has(a, "model=file"), "the first stage read the model from its file");
+    for (k = 1; k < 3; k++) {
+        snprintf(a, sizeof a, "the model as job %s left it, still in memory (on the GPU)", tg[k - 1]);
+        snprintf(b, sizeof b, "id=%s ", tg[k]);
+        CHECK(log_has(a, b), "stage %d started from the net stage %d left on the GPU (%s)", k + 1, k, tg[k]);
+        snprintf(a, sizeof a, "id=%s message=timing", tg[k]);
+        CHECK(log_has(a, "model=memory"), "its timing line says model=memory");
+    }
+    snprintf(a, sizeof a, "id=%s message=timing", tg[1]);
+    CHECK(log_has(a, "data=memory"), "the second stage's dataset (new to the server) was read during the first stage");
+    ok = stages_of("it-stages-apart", 0, ap);
+    CHECK(ok, "the same three stages, each after the one before ended: succeeded");
+    for (k = 0; k < 3; k++) {
+        snprintf(a, sizeof a, "id=%s message=timing", ap[k]);
+        CHECK(log_has(a, "model=file"), "stage %d alone read the model from its file", k + 1);
+    }
+    CHECK(stages_of("it-stages-apart2", 0, ap2), "and once more (the GPU's own run-to-run difference)");
+    n_tg = download_net("it-stages");
+    n_ap = download_net("it-stages-apart");
+    n_ap2 = download_net("it-stages-apart2");
+    d = param_diff(n_tg, n_ap);
+    d_gpu = param_diff(n_ap, n_ap2);
+    CHECK(d >= 0 && d_gpu >= 0 && d <= d_gpu, "the stages together give the weights of the stages apart: %.3g apart, the "
+                                               "GPU's own run-to-run difference %.3g",
+          d, d_gpu);
+    printf("gpu stages: weights after the stages together vs apart differ by at most %.3g (run to run: %.3g)\n", d, d_gpu);
+    nmz_net_free(n_tg);
+    nmz_net_free(n_ap);
+    nmz_net_free(n_ap2);
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     char tokens[1100];
@@ -3607,6 +3742,7 @@ int main(int argc, char **argv) {
             t_gpu_flat();
             t_gpu_cache();
             t_gpu_job_peaks();
+            t_gpu_stages();
             t_gpu_released();
         }
         proc_stop(&g_proc);

@@ -21,15 +21,20 @@ typedef struct jevent {
     size_t n;
 } jevent;
 
+struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while this one trains */
+
 typedef struct job {
     char id[24], project[65], batch_id[24], owner[65], model[65], dataset[65], validation[65];
     char tags[104]; /* the job's tags, comma-separated (at most 4 names) */
     char as[32];    /* the version a training job saves as MODEL@as, "" = none */
     double order;   /* waiting jobs start in this order (seq until jobs.move) */
     int paused;     /* a waiting job held back by jobs.pause */
+    int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
+                      * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
     nmz_net *run_net;           /* the net a training job trains (while it runs; not kept) */
     const nmz_dataset *run_ds;  /* the rows the health checks run on (while it runs; not kept) */
+    struct prefetch *run_pf;    /* the model's next training job's datasets, parsed meanwhile (while it runs) */
     int health_rows, health_every;
     /* the collapse warnings found, each once (bits 1 dead units, 2 a constant output, 4 a huge
      * pre-activation), with their numbers; kept in the job's file */
@@ -124,6 +129,9 @@ void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] o
 void push_event(job *j, const char *type, const void *data, size_t n);
 void push_state(job *j, const char *type);
 job *find(const char *id);
+job *model_next(const job *j); /* the next waiting job on j's model (lock held) */
+int jobs_worker(void);         /* this worker's number (1 ...), 0 outside the workers */
+void run_kept_drop(const char *unless); /* the net this worker kept goes, unless it is for job `unless` */
 batch *find_batch(const char *id);
 void free_job(job *j);
 void finish(job *j, int state);

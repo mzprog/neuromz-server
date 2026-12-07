@@ -7,6 +7,15 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Training stages follow each other without an idle GPU:** when training
+  jobs are queued on one model (`train --stages`), the next stage starts from
+  the net the stage before left in memory, still on the GPU, instead of
+  reading the file it saved and uploading the weights again, and its datasets
+  are read into the dataset cache while the stage before trains. The result is
+  the same as stages run one at a time. Between three stages of a windowed
+  forecaster on a GTX 1660 Ti the GPU's idle time went from about 1.3 s to
+  0.14–0.22 s. The timing line says where the net came from (`model=file` or
+  `model=memory`).
 - **A text model's length, temperature and end text** are stored with it
   (`models.create`, `models.set`) and used by `models.generate`, whose own
   fields apply to one request; a request with no length for a model with none

@@ -328,6 +328,20 @@ sharing `jobs_internal.h`.
   claims it or fails with the reason. A failed or cancelled training job cancels the model's next
   waiting training job ("job jN, ahead of it on model M, failed: ..."), and so on down the queue: a
   curriculum's next stage depends on it. Predict, test and importance jobs only read and still run.
+- **Stages back to back** (`train --stages`, or any training jobs queued on one model): a training
+  job that saved its model keeps the net, on the GPU with its device copies, for the model's next
+  waiting job when that is a training job for the same device, not paused and not to run alone. Its
+  worker reserves that job (other workers pass it by) and takes it next; if the model's current
+  version is still the one saved, the job starts from the kept net without reading the file or
+  uploading the weights again (logged `the model as job jN left it, still in memory`, timing
+  `model=memory`). Anything else (a version saved since, another job taken first, a stop) frees it.
+  The net is the one the file holds (weights, the optimizer's state, the random state), so the
+  result is that of stages run one at a time. While a job trains, the next training job's tables
+  (CSV or `.nmzd`: datasets, validations, the normalization source) are read into the dataset cache
+  on a thread of its own, looked for again every 0.5 s while the job trains, so the next stage
+  starts with its data in memory. Between three stages of a windowed forecaster on a GTX 1660 Ti
+  the GPU's idle time went from about 1.3 s to 0.14–0.22 s; what is left is the per-window scales,
+  computed on the CPU, and the device's buffers.
 - **Order and pause:** a waiting job's place is `order`, its sequence number until `jobs.move` puts
   it halfway between the job it goes before and the one ahead (or below all for `first`), so ids,
   listings and files keep creation order. The model queue, the fair turn's tie-break and the cascade
@@ -479,10 +493,11 @@ sharing `jobs_internal.h`.
   peer, user, permissions, client, and why a refused one ended. Requests: session, request id, user,
   operation, result (`ok` or the error), bytes, time. Jobs: every state change with model, dataset,
   device, save and user. Tokens never appear (they never arrive).
-- **Timing:** one line per training job, `event=job message=timing model_s data_s data=... train_s
-  save_s cleanup_s`, `data` naming the first table's source (`memory`, `disk` = parsed copy,
-  `parsed`, `nmzd` = uploaded), so with the program's `NEUROMZ_TIMING=1` a slow call splits end to
-  end without a profiler.
+- **Timing:** one line per training job, `event=job message=timing model_s model=... data_s
+  data=... train_s save_s cleanup_s`, `model` saying where the net came from (`file`, or `memory`:
+  left by the stage before), `data` naming the first table's source (`memory`, `disk` = parsed
+  copy, `parsed`, `nmzd` = uploaded), so with the program's `NEUROMZ_TIMING=1` a slow call splits
+  end to end without a profiler.
 - **Audit:** logins (ok, failed, locked) and admin actions go to `audit_file` and the log.
 - **Build id** in every version line: `cmake/build_id.cmake` writes a header only when the id
   changes: git short SHA, `-dirty`, UTC build date (`SOURCE_DATE_EPOCH` for reproducible builds);
@@ -509,17 +524,18 @@ sharing `jobs_internal.h`.
 
 ## Tests
 
-The tests (in `tests/`) drive the real program. Unit tests cover configuration, tokens and
-proofs, names and paths, settings, retention, quotas, the queue's state machine across a restart,
-private file modes and long Windows paths. The integration test runs the protocol's conformance
-suite against a server on a random port, then malformed and fuzzed input, limits, concurrency,
+The tests (in `tests/`) drive the real program. Unit tests cover configuration, tokens and proofs,
+names and paths, settings, retention, quotas, the queue's state machine across a restart, private
+file modes and long Windows paths. The integration test runs the protocol's conformance suite
+against a server on a random port, then malformed and fuzzed input, limits, concurrency,
 cancellation, restarts, the log, private files, the queue, held jobs, uploads, generation and the
 cache; the accounts test covers migration, logins and lockout, roles, quotas, audit and recovery;
 the GPU test (`server_it --gpu`, label `gpu`, skipped without a GPU) covers GPU jobs, bounded
-per-thread state under many requests, the idle release and the cache's give-back. CI runs them
-under ASan + UBSan with a longer fuzz phase, and the protocol's CI runs its conformance suite
-against this server. Each test keeps its accounts, jobs and audit files in its own directory,
-never in the state directory.
+per-thread state under many requests, the idle release and the cache's give-back, and training
+stages queued on one model (the next one starts from the net left on the GPU, with the weights of
+stages run one at a time). CI runs them under ASan + UBSan with a longer fuzz phase, and the
+protocol's CI runs its conformance suite against this server. Each test keeps its accounts, jobs and
+audit files in its own directory, never in the state directory.
 
 ## Versions, branches, pins and checks
 
