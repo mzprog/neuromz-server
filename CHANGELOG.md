@@ -7,6 +7,9 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **New models start from random weights:** `models.create` without `seed`
+  gives each model a seed of its own (the library's default now), and
+  `models.reinit` without `seed` draws one and returns it (it used 42).
 - **Docs: `.nmzd` for large series:** the README recommends uploading large
   series as `.nmzd` (`neuromz pack --f64-columns auto`), which the server
   reads without parsing: 864,000 rows of six price columns, 45 MB of CSV

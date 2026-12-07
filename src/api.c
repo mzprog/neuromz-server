@@ -1128,7 +1128,7 @@ static int op_reinit(request *rq, nmzp_mw *w, api_error *e) {
     char path[CFG_PATH], proj[65], storage[8], claim[48];
     nmz_net *net = NULL;
     const char *name;
-    long long seed = 42;
+    long long seed = (long long)nmz_random_seed(); /* without "seed": new weights each time */
     int r = -1;
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         store_model_file(proj, name, path, sizeof path, NULL, storage, e))
