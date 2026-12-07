@@ -386,9 +386,9 @@ sharing `jobs_internal.h`.
   copies the stored epoch events.
 - **Counts are real:** an epoch's mini-batches are counted before the run (`0/N`, not `0/?`);
   `batches_done` and totals are 64-bit (a 32-bit `long` overflows on Windows); a batch's total
-  includes predict and importance. Predict runs 16,384-row chunks (whole library chunks of 256, so
-  numbers match one call), reports rows (`unit` `rows`) and checks for cancel between chunks;
-  importance reports passes.
+  includes predict and importance. Predict is the library's `nmz_net_predict_dataset` (passes of
+  256 rows, so numbers match one call; on a GPU the inputs stay there), reports rows (`unit` `rows`)
+  and checks for cancel and stop every 16,384 rows; importance reports passes.
 - **A training result** has `early_stopped`, `target_loss`, `norm_fit_rows`, `train_samples`,
   `val_samples` (lazy windows too) and `val_random` (item validation rows are random).
 - **Checkpoints:** every `checkpoint_every` epochs (the request's, else `[jobs]`, default 0) the

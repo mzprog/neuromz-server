@@ -16,6 +16,11 @@ speaks has its own number (protocol 1,
   forecaster on a GTX 1660 Ti the GPU's idle time went from about 1.3 s to
   0.14–0.22 s. The timing line says where the net came from (`model=file` or
   `model=memory`).
+- **Predict jobs keep their inputs on the GPU:** they run the library's
+  `nmz_net_predict_dataset`, which cuts a windowed dataset's windows on the
+  device and waits for it once per 16,384 rows, with the same numbers as
+  before. 863,951 windows of a small forecaster on a GTX 1660 Ti: 0.80 s a
+  job instead of 1.27 s (the output file included).
 - **A text model's length, temperature and end text** are stored with it
   (`models.create`, `models.set`) and used by `models.generate`, whose own
   fields apply to one request; a request with no length for a model with none

@@ -156,13 +156,20 @@ static void set_progress(job *j, long long done, long long total) {
     plat_cond_broadcast(&g_events);
 }
 
+/* a predict job's rows done; non-zero stops it (a cancel, or the server's stop) */
+static int predict_rows(int done, int total, void *ud) {
+    job *j = (job *)ud;
+    set_progress(j, done, total);
+    return j->cancel || j->interrupt;
+}
+
 /* predict: every row's predictions (and with_targets, the targets) as CSV
  * in the job's .out.csv, downloaded with jobs.output (PROTOCOL §12.4) */
 static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, int on_gpu, double *gpu_t0,
                        nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
-    float *y = NULL, *xb = NULL;
-    int with_t = 0, n_out = nmz_net_output_size(net), r, k, rc = -1;
+    float *y = NULL;
+    int with_t = 0, n_out = nmz_net_output_size(net), r, k, rc = -1, done = 0;
     char path[CFG_PATH], nm[96];
     FILE *f = NULL;
     double loss = NAN, acc = NAN;
@@ -178,27 +185,16 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
         goto out;
     }
     begin_compute(j, on_gpu, gpu_t0);
-    { /* in chunks of whole library chunks (256 rows): the same numbers, and progress in rows */
-        int at, chunk = 256 * 64;
-        set_progress(j, 0, ds->n_samples);
-        for (at = 0; at < ds->n_samples; at += chunk) {
-            int b = ds->n_samples - at < chunk ? ds->n_samples - at : chunk;
-            if (j->cancel || j->interrupt) {
-                api_fail(e, NMZP_E_CANCELLED, "cancelled after %d of %d row%s", at, ds->n_samples, ds->n_samples == 1 ? "" : "s");
-                goto out;
-            }
-            if (!xb && !(xb = malloc((size_t)chunk * (size_t)ds->n_inputs * sizeof *xb + 1))) {
-                api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for a chunk of %d rows", chunk);
-                goto out;
-            }
-            /* the chunk's inputs: copied, or cut now from a lazy series */
-            if (nmz_dataset_inputs(ds, NULL, at, b, xb) != NMZ_OK ||
-                nmz_net_predict_batch(net, xb, b, y + (size_t)at * n_out) != NMZ_OK) {
-                api_lib_fail(e, NMZ_ERR_ARG, "predicting");
-                goto out;
-            }
-            set_progress(j, at + b, ds->n_samples);
-        }
+    /* the library's chunks of 256 rows (the numbers of one call); on a GPU the inputs stay there (a lazy dataset's
+     * windows are cut there); progress, cancel and stop between blocks of 16,384 rows */
+    set_progress(j, 0, ds->n_samples);
+    if (nmz_net_predict_dataset(net, ds, y, predict_rows, j, &done) != NMZ_OK) {
+        api_lib_fail(e, NMZ_ERR_ARG, "predicting");
+        goto out;
+    }
+    if (done < ds->n_samples) {
+        api_fail(e, NMZP_E_CANCELLED, "cancelled after %d of %d row%s", done, ds->n_samples, ds->n_samples == 1 ? "" : "s");
+        goto out;
     }
     if (with_t && ds->n_outputs > 0 && nmz_net_evaluate(net, ds, &loss, &acc) != NMZ_OK) {
         api_lib_fail(e, NMZ_ERR_ARG, "evaluating");
@@ -241,7 +237,6 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
 out:
     if (f) fclose(f);
     free(y);
-    free(xb);
     work_dataset_free(ds);
     return rc;
 }
