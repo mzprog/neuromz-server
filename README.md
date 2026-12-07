@@ -28,7 +28,8 @@ protocol, its C library `nmzp`, the test vectors and the conformance suite)
 library, through which a web application will use this server).
 
 * **Models**: built from the program's own description (`new 2 4 1`,
-  `--preset char-gpt`, …) with the explanation of every default; uploaded
+  `new text 128 embed:32 32:heads=4 32:heads=4 75:out`, …; a program sends
+  a preset's arguments) with the explanation of every default; uploaded
   and downloaded as `.nmz` files (in chunks, with their SHA-256); stored on
   disk and kept across restarts.
 * **Datasets**: CSV, text and MNIST IDX files, uploaded once (by content

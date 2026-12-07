@@ -335,7 +335,6 @@ static void backend_mp(nmzp_mw *w, const char *name) {
 }
 
 static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
-    int i;
     (void)e;
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "protocol", NMZP_PROTOCOL);
@@ -365,16 +364,6 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kstr(w, "default_device", g_srv.default_device);
     nmzp_mw_key(w, "model_cache"); /* counts and MiB only, no names (they may be other projects') */
     mcache_stats(w);
-    nmzp_mw_key(w, "presets");
-    nmzp_mw_arr(w);
-    for (i = 0; i < nmz_preset_count(); i++) {
-        nmzp_mw_map(w);
-        nmzp_mw_kstr(w, "name", nmz_preset_name(i));
-        nmzp_mw_kstr(w, "summary", nmz_preset_summary(i));
-        nmzp_mw_kstr(w, "input", nmz_preset_input(i));
-        nmzp_mw_end_map(w);
-    }
-    nmzp_mw_end_arr(w);
     nmzp_mw_key(w, "save");
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "default", g_srv.cfg.default_save);
@@ -470,19 +459,26 @@ static int pair(char **av, int *ac, const char *flag, const nmzp_val *j, const c
 /* the arguments of `new` from a models.create request */
 static int create_args(const nmzp_val *j, char **av, int *ac, api_error *e) {
     const nmzp_val *args = nmzp_get(j, "args"), *layers = nmzp_get(j, "layers");
-    const char *keys[] = {"preset", "input", "layers", "dataset", "loss", "normalize", "seed", "items",
+    const char *keys[] = {"input", "layers", "dataset", "loss", "normalize", "seed", "items",
                           "strip_diacritics", "unify_alef", "options", "length", "temperature", "end", NULL};
     int k, structured = 0, bv;
     for (k = 0; keys[k]; k++) structured |= !nmzp_is_nil(nmzp_get(j, keys[k]));
+    if (!nmzp_is_nil(nmzp_get(j, "preset")))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "presets are files of the program, not the server's: send the preset's "
+                                               "arguments (\"args\", or \"input\" and \"layers\")");
+    for (k = 0; args && k < (int)args->n; k++) /* an older program sends --preset NAME as it was typed */
+        if (nmzp_str(args->items[k]) && !strcmp(nmzp_str(args->items[k]), "--preset"))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "presets are files of the program, not the server's: a program "
+                                                   "of NeuroMZ 2.1 sends the preset's arguments");
     if (!nmzp_is_nil(args) && structured)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "send \"args\" or the fields (preset, input, layers, ...), not both");
+        return api_fail(e, NMZP_E_BAD_REQUEST, "send \"args\" or the fields (input, layers, ...), not both");
     if (!nmzp_is_nil(args)) return str_list(args, "args", av, ac, e);
     if (!nmzp_is_nil(nmzp_get(j, "input"))) {
         if (!nmzp_get_str(j, "input")) return api_fail(e, NMZP_E_BAD_REQUEST, "\"input\" is a str");
         if (push_arg(av, ac, nmzp_get_str(j, "input"), e)) return -1;
     }
     if (!nmzp_is_nil(layers) && str_list(layers, "layers", av, ac, e)) return -1;
-    if (pair(av, ac, "--preset", j, "preset", e) || pair(av, ac, "--vocab", j, "dataset", e) || /* the vocabulary's text */
+    if (pair(av, ac, "--vocab", j, "dataset", e) || /* the vocabulary's text */
         pair(av, ac, "--loss", j, "loss", e) || pair(av, ac, "--normalize", j, "normalize", e) ||
         pair(av, ac, "--end", j, "end", e))
         return -1;

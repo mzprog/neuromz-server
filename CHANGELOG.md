@@ -7,6 +7,10 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **No presets on the server:** they are files of the program, which sends
+  their arguments; `models.create` with `preset` (or `--preset` in `args`)
+  is refused with a message that says so, and `server.capabilities` no
+  longer lists them.
 - **New models start from random weights:** `models.create` without `seed`
   gives each model a seed of its own (the library's default now), and
   `models.reinit` without `seed` draws one and returns it (it used 42).

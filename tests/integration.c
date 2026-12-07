@@ -143,6 +143,20 @@ static nmzp_mw *begin(req *r, const char *op) {
     return &r->w;
 }
 
+/* models.create's fields of a text model: input "text" and its layers (NULL-terminated); with "dataset" the
+ * vocabulary is that dataset's characters, so the output's number is their count */
+static void text_layers(req *r, const char *const *layers) {
+    int i;
+    nmzp_mw_kstr(&r->w, "input", "text");
+    nmzp_mw_key(&r->w, "layers");
+    nmzp_mw_arr(&r->w);
+    for (i = 0; layers[i]; i++) nmzp_mw_str(&r->w, layers[i]);
+    nmzp_mw_end_arr(&r->w);
+}
+
+/* a character Transformer for the prose dataset it-prose (18 characters) */
+static const char *const k_prose_gpt[] = {"128", "embed:32", "32:heads=4", "32:heads=4", "18:out", NULL};
+
 /* one request on a connection of its own: 0 = answered (*v), 1 = an ERROR (e), -1 = no connection */
 static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
     nmzp_client c;
@@ -1842,7 +1856,7 @@ static void t_generate_stream(void) {
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-prose", "text", text, w, NULL), "ok"), "upload prose");
     begin(&r, "models.create");
     nmzp_mw_kstr(&r.w, "name", "it-prose");
-    nmzp_mw_kstr(&r.w, "preset", "char-gpt");
+    text_layers(&r, k_prose_gpt);
     nmzp_mw_kstr(&r.w, "dataset", "it-prose");
     nmzp_mw_kbool(&r.w, "overwrite", 1);
     CHECK(!strcmp(result(g_admin, &r), "ok"), "a character Transformer on prose");
@@ -1906,7 +1920,11 @@ static void t_generate_stream(void) {
         CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-nm", "text", nm, wn, NULL), "ok"), "upload names");
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-names-gpt");
-        nmzp_mw_kstr(&r.w, "preset", "names-gpt");
+        {
+            static const char *const gpt[] = {"32", "embed:32", "32:heads=4:ff=96:dropout=0.1", "32:heads=4:ff=96:dropout=0.1",
+                                              "23:out", NULL};
+            text_layers(&r, gpt);
+        }
         nmzp_mw_kstr(&r.w, "dataset", "it-nm");
         nmzp_mw_kbool(&r.w, "overwrite", 1);
         CHECK(!strcmp(result(g_admin, &r), "ok"), "a model of names");
@@ -2039,7 +2057,7 @@ static void t_model_cache(void) {
     CHECK(has && mc_stat("limit_mb") == 2048 && mc_stat("models") == 0, "model-cache announced; 2048 MiB, empty");
     begin(&r, "models.create");
     nmzp_mw_kstr(&r.w, "name", "it-mc");
-    nmzp_mw_kstr(&r.w, "preset", "char-gpt");
+    text_layers(&r, k_prose_gpt);
     nmzp_mw_kstr(&r.w, "dataset", "it-prose");
     nmzp_mw_kbool(&r.w, "overwrite", 1);
     CHECK(!strcmp(result(g_admin, &r), "ok"), "a character Transformer it-mc");
@@ -2808,13 +2826,20 @@ static int t_gpu(void) {
         req r;
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-gpu");
-        nmzp_mw_kstr(&r.w, "preset", "names-gpt");
+        {
+            static const char *const gpt[] = {"32", "embed:32", "32:heads=4:ff=96:dropout=0.1", "32:heads=4:ff=96:dropout=0.1",
+                                              "41:out", NULL};
+            text_layers(&r, gpt);
+        }
         nmzp_mw_kstr(&r.w, "dataset", "it-names");
         nmzp_mw_kbool(&r.w, "overwrite", 1);
         CHECK(!strcmp(result(g_admin, &r), "ok"), "a Transformer for the GPU");
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-cpu");
-        nmzp_mw_kstr(&r.w, "preset", "names-lstm");
+        {
+            static const char *const lstm[] = {"16", "embed:16", "64:lstm", "41:out", NULL};
+            text_layers(&r, lstm);
+        }
         nmzp_mw_kstr(&r.w, "dataset", "it-names");
         nmzp_mw_kbool(&r.w, "overwrite", 1);
         CHECK(!strcmp(result(g_admin, &r), "ok"), "an LSTM for the CPU");
