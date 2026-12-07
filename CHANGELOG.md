@@ -7,6 +7,10 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Docs: `.nmzd` for large series:** the README recommends uploading large
+  series as `.nmzd` (`neuromz pack --f64-columns auto`), which the server
+  reads without parsing: 864,000 rows of six price columns, 45 MB of CSV
+  parsed in 1.0 s, 41 MB of `.nmzd` read in 0.09 s, the same windows.
 - **The next training stage's data are made while a stage trains:** besides
   parsing the next job's tables into the dataset cache, the thread that looks
   ahead makes its datasets as the job will make them, with a windowed

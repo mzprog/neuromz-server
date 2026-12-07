@@ -414,7 +414,11 @@ Clients may also upload `.nmzd` themselves (`neuromz pack`, format
 as float64 (`pack --f64-columns`, capability `nmzd-f64`). A CSV's numbers
 that float32 cannot hold exactly (prices such as 2650.123) stay in double
 precision in the parsed copy, and windows are scaled from the double
-values, so a CSV and its float64 `.nmzd` give the same windows. Jobs and `models.test` choose
+values, so a CSV and its float64 `.nmzd` give the same windows. For large
+series, `.nmzd` is the better upload: the server reads it without parsing,
+and it is smaller. 864,000 rows of six price columns: 45 MB of CSV parsed
+in 1.0 s, 41 MB of `.nmzd` (`pack --f64-columns auto`) read in 0.09 s on
+the same machine. Jobs and `models.test` choose
 **columns** by name, index or range (`inputs`, `targets`) and cut
 **windows** from a series on the server (`window`: size, stride, horizon,
 a series column, per-window `minmax`, `zscore` or `last` scaling), so one
