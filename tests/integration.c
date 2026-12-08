@@ -100,8 +100,6 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = "--set";
     argv[a++] = "network.idle_timeout_s=10";
     argv[a++] = "--set";
-    argv[a++] = "limits.max_upload_mb=8";
-    argv[a++] = "--set";
     argv[a++] = "limits.max_frame_mb=1";
     if (extra_key) {
         static char kv[200];
@@ -1408,7 +1406,7 @@ static void t_restart(void) {
     nmzp_val_free(v);
     proc_stop(&g_proc);
     make_old_meta();
-    CHECK(start_server("storage.max_model_mb", "1") == 0, "the server starts again (with max_model_mb = 1)");
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
     CHECK(model_storage("it-xor", st, sizeof st) == 0 && !strcmp(st, "server"), "a server model survives a restart");
     v = get("models.describe", "name", "it-xor");
     nmzp_get_int(v, "version", &v2);
@@ -1427,25 +1425,6 @@ static void t_restart(void) {
         req r;
         begin(&r, "models.list");
         CHECK(!strcmp(result(g_reader, &r), "ok"), "the tokens still work");
-    }
-    { /* 361 k parameters = 1.4 MiB of weights: refused once built, before it is stored */
-        req r;
-        nmzp_error e;
-        nmzp_val *x = NULL;
-        begin(&r, "models.create");
-        nmzp_mw_kstr(&r.w, "name", "it-big");
-        nmzp_mw_key(&r.w, "args");
-        nmzp_mw_arr(&r.w);
-        nmzp_mw_str(&r.w, "600");
-        nmzp_mw_str(&r.w, "600");
-        nmzp_mw_str(&r.w, "1");
-        nmzp_mw_end_arr(&r.w);
-        CHECK(call(g_admin, &r, &x, &e) == 1 && !strcmp(e.name, "payload_too_large") && strstr(e.message, "max_model_mb"),
-              "a model over max_model_mb: %s", e.name);
-        nmzp_val_free(x);
-        begin(&r, "models.describe");
-        nmzp_mw_kstr(&r.w, "name", "it-big");
-        CHECK(!strcmp(result(g_admin, &r), "not_found"), "and it is not stored");
     }
 }
 
@@ -1828,6 +1807,51 @@ static void t_zstd_upload(void) {
     nmzp_val_free(caps);
     CHECK(!has, "upload-zstd is not announced with 0");
     CHECK(!strcmp(zupload("it-z4", csv, n, 0, 0, sha, 3, NULL, NULL), "bad_request"), "a compressed upload: bad_request");
+    proc_stop(&g_proc);
+    /* the storage quota is the only limit: a transfer that does not fit is refused before it starts, a model
+     * made on the server when it is stored; each says the size, the use and what is free */
+    CHECK(start_server("storage.quota_per_user_mb", "1") == 0, "the server starts with a quota of 1 MiB per user");
+    {
+        req r;
+        nmzp_val *v = NULL, *x = NULL;
+        nmzp_error e;
+        nmzp_client q;
+        char *big = calloc(1, 2 << 20);
+        begin(&r, "datasets.upload");
+        nmzp_mw_kstr(&r.w, "name", "it-quota");
+        nmzp_mw_kstr(&r.w, "format", "csv");
+        nmzp_mw_kint(&r.w, "size", 2 << 20);
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_init(&q, "127.0.0.1", g_port, g_admin);
+        CHECK(big && nmzp_call_upload_mem(&q, &r.b, big, 2 << 20, &v, &e) == 1 && !strcmp(e.name, "quota_exceeded") &&
+                  strstr(e.message, "(2.0 MiB) does not fit") && strstr(e.message, "quota: 1 MiB, of which") &&
+                  strstr(e.message, "MiB used") && strstr(e.message, "MiB free"),
+              "a 2 MiB upload over a 1 MiB quota: %s (%s)", e.name, e.message);
+        nmzp_client_close(&q);
+        nmzp_buf_free(&r.b);
+        nmzp_val_free(v);
+        free(big);
+        CHECK(!dataset_exists("it-quota"), "and nothing stored");
+        begin(&r, "models.create"); /* 361 k parameters: 1.4 MiB of weights */
+        nmzp_mw_kstr(&r.w, "name", "it-big");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "600");
+        nmzp_mw_str(&r.w, "600");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_admin, &r, &x, &e) == 1 && !strcmp(e.name, "quota_exceeded") && strstr(e.message, "storing this model"),
+              "a model over the quota: %s (%s)", e.name, e.message);
+        nmzp_val_free(x);
+        begin(&r, "models.describe");
+        nmzp_mw_kstr(&r.w, "name", "it-big");
+        CHECK(!strcmp(result(g_admin, &r), "not_found"), "and it is not stored");
+        v = get("storage.usage", NULL, NULL);
+        CHECK(v && nmzp_get(v, "uploads") && nmzp_get(v, "imports") && nmzp_get(v, "client_models") &&
+                  nmzp_get(v, "disk_free"),
+              "storage.usage says every kind (uploads, imports, client models) and the disk's free space");
+        nmzp_val_free(v);
+    }
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
     free(csv);

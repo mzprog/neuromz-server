@@ -1667,7 +1667,16 @@ int jobs_move(const char *id, const char *before, const user *u, nmzp_mw *w, api
 }
 
 /* the bytes of owner's jobs' files (the job, its events, a predict job's rows); with w, each job as an item */
-long long jobs_usage(const char *owner, nmzp_mw *w) {
+int jobs_dataset(const char *id, const char *project, char out[65]) {
+    job *j;
+    plat_lock(&g_mu);
+    j = id && *id ? find(id) : NULL;
+    snprintf(out, 65, "%s", j && !strcmp(j->project, project) && !strcmp(j->type, "train") ? j->dataset : "");
+    plat_unlock(&g_mu);
+    return out[0] ? 0 : -1;
+}
+
+long long jobs_usage(const char *project, const char *owner, nmzp_mw *w) {
     static const char *const ext[] = {".json", ".events", ".out.csv"};
     job *j;
     long long total = 0;
@@ -1675,7 +1684,7 @@ long long jobs_usage(const char *owner, nmzp_mw *w) {
     plat_lock(&g_mu);
     for (j = g_jobs; j; j = j->next) {
         long long size = 0;
-        if (strcmp(j->owner, owner)) continue;
+        if ((owner && strcmp(j->owner, owner)) || (project && strcmp(j->project, project))) continue;
         for (k = 0; k < sizeof ext / sizeof *ext; k++) {
             char p[CFG_PATH];
             long long sz;

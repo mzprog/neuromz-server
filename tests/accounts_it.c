@@ -89,7 +89,6 @@ static int server_argv(const char **argv, int a, char store[][1300], int *ns, co
     SET("jobs.queue_size=100000");
     SET("storage.quota_per_user_mb=50");
     SET("limits.max_epochs=100000000");
-    SET("limits.max_upload_mb=16");
     SET("network.idle_timeout_s=60");
 #undef SET
     return a;

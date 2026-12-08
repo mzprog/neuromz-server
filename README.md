@@ -155,7 +155,6 @@ keep_finished_hours = 0     # finished jobs stay until `jobs delete` (or after N
 [limits]
 max_frame_mb = 4                     # the largest frame a client may send (files go in chunks)
 max_inflight_per_connection = 8      # requests at once on one connection
-max_upload_mb = 256
 max_epochs = 10000
 
 [logging]
@@ -187,11 +186,11 @@ password_iterations, max_failures, lockout_s, ip_max_failures, tokens_file ·
 cpu_threads, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes,
 model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
 datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
-allowed_save, max_model_mb, quota_per_user_mb,
+allowed_save, quota_per_user_mb,
 dataset_retention, model_retention, client_model_retention · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
-max_inflight_per_connection, max_upload_mb, max_import_mb, upload_zstd_window_mb,
+max_inflight_per_connection, upload_zstd_window_mb,
 max_dataset_memory_mb, max_layer_size, max_epochs · `[trace]` enabled,
 max_events · `[logging]` level, file, audit_file. Comments start with `#` or
 `;` at the start of a line; after a value only `#` (after a space) starts
@@ -200,7 +199,10 @@ one.
 **Upgrading from the HTTP stage of early development**: its HTTP-only keys
 (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,
 `body_timeout_s`) are reported at start and ignored; `max_clients` still
-works and sets `max_connections`. The tokens file, the models and the
+works and sets `max_connections`. The size limits `[storage] max_model_mb`,
+`[limits] max_upload_mb` and `max_import_mb` are gone too (the storage
+quota is the only limit on what is stored): a file that sets them starts,
+with one line each saying so. The tokens file, the models and the
 datasets are used as they are (an older store's model descriptions are
 rebuilt once from the `.nmz` files at the first start). Clients must speak
 the NeuroMZ protocol (the `neuromz` program's remote mode does).
@@ -307,12 +309,10 @@ show` prints each value and the level it comes from:
 
 | setting | system key | |
 |---|---|---|
-| `quota_mb` | `[storage] quota_per_user_mb` | MiB of models and datasets (a project's, and all a user created); 0 = unlimited |
+| `quota_mb` | `[storage] quota_per_user_mb` | MiB of everything stored (a project's, and all a user stores): models with every version, client models, uploaded datasets, jobs' files, unfinished uploads, files kept for an import; 0 = no quota (the disk is the limit). The only limit on what is stored |
 | `max_concurrent_jobs` | `[jobs] max_concurrent` | jobs training at once (per user, per project; the system: the workers) |
 | `max_queued_jobs` | `[jobs] queue_size` | jobs waiting (per user, per project; the system: the whole queue) |
 | `max_epochs` | `[limits] max_epochs` | epochs of one job |
-| `max_upload_mb` | `[limits] max_upload_mb` | the largest upload |
-| — | `[limits] max_import_mb` | the largest file of an imported model (4096 MiB; 0 = no imports) |
 | — | `[limits] upload_zstd_window_mb` | compressed dataset uploads: the largest zstd window, MiB (128; 0 = plain only) |
 | `gpu_minutes_per_day` | `[jobs] gpu_minutes_per_day` | GPU time per user and per project per day (UTC); over it `auto` runs on the CPU and `cuda` waits; 0 = no budget |
 | `max_keep_alive_minutes` | `[compute] max_keep_alive_minutes` | the longest `keep_alive` a request may ask (240; 0 = unlimited) |
@@ -622,12 +622,15 @@ default. To serve other machines:
 * Strict limits, checked before memory is committed: frames (from their
   header, before the payload is read: 64 KiB in the handshake,
   `max_frame_mb` after), payloads (the protocol's MessagePack subset, at
-  most 262 144 values, 32 levels), uploads (their `size` against
-  `max_upload_mb` before the first byte, their SHA-256 at the end),
+  most 262 144 values, 32 levels), uploads (their `size` against the
+  quotas and the disk before the first byte, written to disk as they come,
+  their SHA-256 at the end),
   connections (`max_connections`), requests in flight per connection,
   the handshake and idle timeouts, epochs, trace events, the numbers in a
-  model description (`max_layer_size`) and the size of a model
-  (`max_model_mb`), storage per user and per project (`quota_mb`).
+  model description (`max_layer_size`), storage per user and per project
+  (`quota_mb`: the only limit on what is stored). A model that does not
+  fit in the server's memory, or in the GPU's to be trained, is refused
+  with what it needs and what is free: the machine's limit.
 * Names of models and datasets are checked before they become file names:
   `[A-Za-z0-9._-]`, no separators, no `..`, no Windows device names — so no
   path traversal. Datasets registered by path must lie under a
@@ -638,8 +641,7 @@ default. To serve other machines:
   and the integration test fuzzes the live server with mutated frames.
 * Users with `train` can make the server compute (that is what it is for):
   give it to people you would let use the machine. Building a model takes
-  memory before its size is known exactly; `max_layer_size` and
-  `max_model_mb` bound it.
+  memory before its size is known exactly; `max_layer_size` bounds it.
 
 ## Logs
 

@@ -25,14 +25,14 @@ typedef struct server_config {
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
     int dataset_cache_mb;
     char default_save[8];
-    int allow_server, allow_client, max_model_mb, quota_per_user_mb;
+    int allow_server, allow_client, quota_per_user_mb;
     char dataset_retention[64], model_retention[64], client_model_retention[64];
     /* [jobs] */
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
     char jobs_dir[CFG_PATH];
     /* [limits] */
-    int max_frame_mb, max_inflight, max_upload_mb, max_import_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
+    int max_frame_mb, max_inflight, max_layer_size, max_epochs, max_dataset_memory_mb;
     int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
     /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
     int model_cache_mb, model_cache_idle_minutes;

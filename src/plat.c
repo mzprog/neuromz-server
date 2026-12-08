@@ -27,6 +27,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <termios.h>
@@ -568,6 +569,39 @@ long long plat_file_size(const char *path) {
 #endif
     fclose(f);
     return n;
+}
+
+long long plat_disk_free(const char *path) {
+#if defined(_WIN32)
+    ULARGE_INTEGER avail;
+    wchar_t *w = wpath(path);
+    BOOL ok = w && GetDiskFreeSpaceExW(w, &avail, NULL, NULL);
+    free(w);
+    return ok ? (long long)avail.QuadPart : -1;
+#else
+    struct statvfs st;
+    if (statvfs(path, &st)) return -1;
+    return (long long)st.f_bavail * (long long)st.f_frsize;
+#endif
+}
+
+long long plat_mem_available(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? (long long)m.ullAvailPhys : -1;
+#elif defined(__linux__)
+    char line[160];
+    long long kb = -1;
+    FILE *f = fopen("/proc/meminfo", "r"); /* MemAvailable: what can be used without swapping */
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+    fclose(f);
+    return kb < 0 ? -1 : kb * 1024;
+#else
+    return -1; /* unknown here: the allocation itself says */
+#endif
 }
 
 char *plat_read_file(const char *path, size_t max, size_t *n) {

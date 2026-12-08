@@ -98,7 +98,6 @@ enum {
     SET_MAX_CONCURRENT,
     SET_MAX_QUEUED,
     SET_MAX_EPOCHS,
-    SET_MAX_UPLOAD_MB,
     SET_GPU_MINUTES,
     SET_KEEP_ALIVE,
     SET_DATASET_RETENTION,
@@ -214,21 +213,35 @@ int store_model_handover(const char *project, const char *name, const char *from
 void store_model_unclaim(const char *project, const char *name, const char *job);
 int store_model_exists(const char *project, const char *name);
 /* datasets */
+/* the file at `from` (in the partial folder: an upload, or a dataset made from one) becomes the dataset */
 int store_put_dataset(const char *project, const char *name, const user *u, const char *format, const char *labels,
-                      const void *data, size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e);
+                      const char *from, int overwrite, int *created, nmzp_mw *w, api_error *e);
 int store_register_dataset(const char *project, const char *name, const user *u, const char *rel_path, const char *format,
                            const char *labels, int overwrite, int *created, nmzp_mw *w, api_error *e);
 int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_error *e);
 void store_datasets_json(const char *project, const char *sha, const char *cursor, long limit, nmzp_mw *w);
-void store_usage(const char *owner, long long *models, long long *datasets, nmzp_mw *w);
-long long jobs_usage(const char *owner, nmzp_mw *w);
+/* what a project and/or a user (NULL: any) stores, in bytes, by kind; with w, each item as {"kind", "project",
+ * "name", "size"} (kinds: model, client_model, dataset, job, upload, import) */
+typedef struct store_use {
+    long long models, client_models, datasets, jobs, uploads, imports;
+} store_use;
+void store_use_of(const char *project, const char *owner, store_use *u, nmzp_mw *w);
+long long store_use_total(const store_use *u);
+long long jobs_usage(const char *project, const char *owner, nmzp_mw *w);
+/* the dataset a training job of project trained on (its first): 0, else none (no such job, or it is gone) */
+int jobs_dataset(const char *id, const char *project, char out[65]);
+/* the job that wrote the model's current version ("" for an upload, `new` or a request): 0 = the model exists */
+int store_model_job(const char *project, const char *name, char job[24]);
+/* a transfer of `add` bytes fits the project's quota, the user's and the disk: 0, else the error says the size,
+ * the use and what is free */
+int store_room(const char *project, const char *owner, long long add, const char *what, api_error *e);
 int store_delete_dataset(const char *project, const char *name, const user *u, api_error *e);
 /* the files of a dataset: path, format, and (IDX images) the labels file; marks it used */
 int store_dataset_files(const char *project, const char *name, char *path, size_t n, char *format, size_t fn,
                         char *labels_path, size_t ln, api_error *e);
 /* jobs that will read a dataset (+1 queued, -1 done; trained = a job trained on it) */
 void store_dataset_use(const char *project, const char *name, int delta, int trained);
-/* usage in bytes: of a project, and of what a user created (every project) */
+/* usage in bytes (every kind): of a project, and of what a user stores (every project) */
 long long store_project_usage(const char *project);
 long long store_owner_usage(const char *owner);
 int store_project_count(const char *project); /* models and datasets */
@@ -241,22 +254,23 @@ int store_model_file_stamp(const char *project, const char *name, char *path, si
 int store_model_stamp(const char *project, const char *name, unsigned long long *stamp); /* 0 = it exists */
 /* retention: ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
-/* resumable uploads: the bytes of an interrupted upload,
- * kept by project, user, dataset name, the file's SHA-256 and size */
-int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, char *out,
-                 size_t n);
-long long partial_held(const char *project, const char *who, const char *name, const char *sha, long long size);
+/* resumable uploads: the bytes of an interrupted upload, kept by project, user, name (the dataset's, or with
+ * model 1 the model's an import makes), the file's SHA-256 and size */
+int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, int model,
+                 char *out, size_t n);
+long long partial_held(const char *project, const char *who, const char *name, const char *sha, long long size, int model);
 /* a resumed (or first) resumable upload writes the file from offset on; it takes the file over
  * from any connection that wrote it before. partial_write: 0 ok, -1 taken over by another, -2 I/O */
-FILE *partial_open(const char *project, const char *who, const char *name, const char *sha, long long size,
+FILE *partial_open(const char *project, const char *who, const char *name, const char *sha, long long size, int model,
                    long long offset, const void *owner, char *path, size_t pn);
 int partial_write(const char *path, const void *owner, FILE *f, const void *p, size_t n);
 void partial_release(const char *path, const void *owner);
-int partial_read_all(const char *path, long long size, nmzp_buf *out);
-void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size);
+void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size, int model);
+/* an upload that cannot be resumed, while it is received: a new file of the user in the partial folder */
+int upload_temp_path(const char *project, const char *who, char *out, size_t n);
 void partial_sweep(long long now); /* older than 24 h: gone */
-/* the SHA-256 (hex) of a partial file's bytes; 0 when it holds exactly size bytes */
-int partial_file_sha(const char *path, long long size, char hex[65]);
+/* the SHA-256 (hex) of a file's bytes; 0 = read */
+int file_sha256(const char *path, char hex[65]);
 /* models.import: the folder the uploaded files are placed in while they are imported */
 int import_stage_dir(const char *project, const char *who, const char *name, char *out, size_t n);
 
@@ -322,6 +336,8 @@ void work_project(const char *project);
 /* nmz_model_new for the server: explanation lines into w (an array) */
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e);
 int work_load(const char *path, nmz_net **out, api_error *e);
+/* a train job's model fits the memory it needs to train (on_gpu: the GPU's): 0, else the error says it */
+int work_fits_training(nmz_net *net, int on_gpu, api_error *e);
 /* load a dataset for a net (CSV inputs from the net, text with its vocabulary) */
 int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out,
               api_error *e);
@@ -461,7 +477,8 @@ typedef struct request {
     uint32_t id;
     char op[48];
     nmzp_val *args;      /* the REQUEST map */
-    nmzp_buf data;       /* an upload's bytes (after its END) */
+    char file[CFG_PATH]; /* an upload's file (after its END): the operation moves it away or it is deleted after */
+    unsigned long long streamed; /* a download's bytes sent so far (the request log's bytes) */
     user u;
     char session[24], peer[64];
     volatile int abort;  /* ABORT, or the connection closing */

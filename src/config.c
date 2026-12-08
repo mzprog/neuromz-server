@@ -126,9 +126,11 @@ static const key k_keys[] = {
      "for the client to download, then forgotten."},
     {"storage", "allowed_save", T_LIST, "server,client", 0, 0, "server|client", F(allow_server),
      "The save choices clients may make (one or both)."},
-    {"storage", "max_model_mb", T_INT, "512", 1, 1000000, NULL, F(max_model_mb), "The largest model file stored, in MiB."},
     {"storage", "quota_per_user_mb", T_INT, "0", 0, 100000000, NULL, F(quota_per_user_mb),
-     "Storage per user (their models and datasets), in MiB; 0 = no quota."},
+     "Storage per user, in MiB: the only limit on what a user stores. Everything counts: models\n"
+     "with every version, client models, uploaded datasets, jobs' files, unfinished uploads and the\n"
+     "files kept for an import. 0 = no quota: the disk is the limit. A transfer that does not fit\n"
+     "is refused before it starts."},
     {"storage", "dataset_retention", T_STR, "keep", 0, 0, NULL, F(dataset_retention),
      "When datasets are deleted: keep, or any of delete_after_training (once no job uses it and\n"
      "one trained on it), ttl:HOURS (since its last use), comma-separated. The server-wide\n"
@@ -168,14 +170,9 @@ static const key k_keys[] = {
      "it, device auto runs on the CPU and device cuda waits for the next day."},
     {"limits", "max_frame_mb", T_INT, "4", 1, 64, NULL, F(max_frame_mb),
      "The largest frame a client may send, in MiB: a request's arguments must fit in one\n"
-     "frame (files and datasets travel in chunks and are bounded by max_upload_mb)."},
+     "frame (files and datasets travel in chunks, bounded by the storage quota)."},
     {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
-    {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
-    {"limits", "max_import_mb", T_INT, "4096", 0, 1000000, NULL, F(max_import_mb),
-     "The largest file of a model imported from elsewhere (models.import: safetensors, GGUF, .bin, ONNX), in\n"
-     "MiB; it arrives in chunks and resumes like a dataset. The imported model is also bounded by\n"
-     "max_model_mb. 0 = no imports (the capability model-import is not announced)."},
     {"limits", "upload_zstd_window_mb", T_INT, "128", 0, 2048, NULL, F(upload_zstd_window_mb),
      "Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power\n"
      "of 2 is used, rounded down); each compressed upload being received holds at most this much (or\n"
@@ -187,7 +184,7 @@ static const key k_keys[] = {
      "are cut when needed, not kept)."},
     {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
      "The largest number in a model description (units, filters, kernel, embedding and input\n"
-     "sizes), checked before the model is built; a built model above max_model_mb is refused too."},
+     "sizes), checked before the model is built."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
     {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
@@ -213,18 +210,22 @@ static const key k_keys[] = {
 /* where each value came from, parallel to k_keys */
 static char g_source[N_KEYS][CFG_PATH + 32];
 
-/* the keys of the HTTP stage of early development: renamed ones still set
- * their new key, removed ones are ignored; both are reported
- * (config_warnings) so an older file keeps working */
+/* keys an older file may set: renamed ones still set their new key, removed ones are ignored; both are
+ * reported (config_warnings) so an older file keeps working */
+#define K_HTTP "it was for HTTP; the server has no HTTP"
+#define K_QUOTA "the storage quota is the only limit on what is stored (quota_mb, [storage] quota_per_user_mb)"
 static const struct {
-    const char *section, *name, *now;
-} k_old[] = {{"network", "max_clients", "max_connections"},
-             {"limits", "header_timeout_s", NULL},
-             {"network", "keep_alive_s", NULL},
-             {"network", "cors_origins", NULL},
-             {"limits", "max_json_kb", NULL},
-             {"limits", "body_timeout_s", NULL},
-             {"storage", "client_model_hours", NULL}}; /* client_model_retention = ttl:HOURS says it */
+    const char *section, *name, *now, *why; /* now: the key it is; why: why it went */
+} k_old[] = {{"network", "max_clients", "max_connections", NULL},
+             {"limits", "header_timeout_s", NULL, K_HTTP},
+             {"network", "keep_alive_s", NULL, K_HTTP},
+             {"network", "cors_origins", NULL, K_HTTP},
+             {"limits", "max_json_kb", NULL, K_HTTP},
+             {"limits", "body_timeout_s", NULL, K_HTTP},
+             {"storage", "client_model_hours", NULL, "client_model_retention = ttl:HOURS says it"},
+             {"storage", "max_model_mb", NULL, K_QUOTA},
+             {"limits", "max_upload_mb", NULL, K_QUOTA},
+             {"limits", "max_import_mb", NULL, K_QUOTA}};
 static char g_warnings[1024];
 
 const char *config_warnings(void) { return g_warnings; }
@@ -235,9 +236,8 @@ static void warn_old(const char *file, int line, int k) {
         snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s\n", file, line,
                  k_old[k].section, k_old[k].name, k_old[k].section, k_old[k].now);
     else
-        snprintf(g_warnings + used, sizeof g_warnings - used,
-                 "%s:%d: [%s] %s is gone (it was for HTTP; the server has no HTTP): ignored\n", file, line,
-                 k_old[k].section, k_old[k].name);
+        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is gone (%s): ignored\n", file, line,
+                 k_old[k].section, k_old[k].name, k_old[k].why);
 }
 
 void config_state_dir(char *out, size_t n) { plat_state_dir(out, n); }

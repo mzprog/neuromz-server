@@ -7,6 +7,18 @@
 #include "server.h"
 
 server g_srv;
+
+/* a dataset from bytes, as an upload gives it: its file in the partial folder, then stored (a refused one's file goes) */
+static int put_mem(const char *project, const char *name, const user *u, const char *format, const char *labels,
+                   const void *data, size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH];
+    int r;
+    if (upload_temp_path(project, u->name, path, sizeof path) || plat_write_file(path, data, n)) return -1;
+    r = store_put_dataset(project, name, u, format, labels, path, overwrite, created, w, e);
+    plat_remove(path);
+    return r;
+}
+
 static int g_checks, g_fails;
 
 #define CHECK(c)                                                                                                       \
@@ -88,6 +100,14 @@ static void test_config(void) {
     CHECK(c.max_connections == 9);
     CHECK(strstr(config_warnings(), "old.conf:2: [network] max_clients is now [network] max_connections") &&
           strstr(config_warnings(), "cors_origins is gone") && strstr(config_warnings(), "max_json_kb is gone"));
+    /* the size limits that went: the quota is the only one; a file that sets them starts, told why */
+    CHECK(config_parse_text(&c, "[storage]\nmax_model_mb = 512\nclient_model_hours = 24\n[limits]\nmax_upload_mb = 64\n"
+                                "max_import_mb = 0\n",
+                            "lim.conf", err, sizeof err) == 0);
+    CHECK(strstr(config_warnings(), "lim.conf:2: [storage] max_model_mb is gone (the storage quota is the only limit") &&
+          strstr(config_warnings(), "lim.conf:5: [limits] max_upload_mb is gone (the storage quota") &&
+          strstr(config_warnings(), "lim.conf:6: [limits] max_import_mb is gone") &&
+          strstr(config_warnings(), "lim.conf:3: [storage] client_model_hours is gone (client_model_retention = ttl:HOURS"));
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 65\n", "t.conf", err, sizeof err) != 0); /* 1..64 */
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 2\nmax_inflight_per_connection = 3\n[network]\nidle_timeout_s = 60\n",
                             "t.conf", err, sizeof err) == 0 &&
@@ -213,11 +233,11 @@ static void test_paths(void) {
     CHECK(store_register_dataset(DEFAULT_PROJECT, "back", &u, "mnist\\a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
     CHECK(store_register_dataset(DEFAULT_PROJECT, "none", &u, "mnist/nope.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_NOT_FOUND);
     CHECK(store_register_dataset(DEFAULT_PROJECT, "../x", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
+    CHECK(put_mem(DEFAULT_PROJECT, "..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(put_mem(DEFAULT_PROJECT, "nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(put_mem(DEFAULT_PROJECT, "data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
+    CHECK(put_mem(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
+    CHECK(put_mem(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
     {
         user other;
         memset(&other, 0, sizeof other);
@@ -498,10 +518,10 @@ static void test_settings_queue(void) {
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
     memset(&e, 0, sizeof e);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0); /* 3 MiB */
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3b", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3c", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3d", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) != 0 &&
+    CHECK(put_mem(DEFAULT_PROJECT, "d3", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0); /* 3 MiB */
+    CHECK(put_mem(DEFAULT_PROJECT, "d3b", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
+    CHECK(put_mem(DEFAULT_PROJECT, "d3c", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
+    CHECK(put_mem(DEFAULT_PROJECT, "d3d", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) != 0 &&
           e.code == NMZP_E_QUOTA_EXCEEDED && strstr(e.message, "project default"));
     CHECK(store_project_usage(DEFAULT_PROJECT) == 3 * (long long)i && store_owner_usage("tester") == 3 * (long long)i);
     /* retention: delete_after_training once no job uses it, ttl:24 after its last use */
@@ -545,7 +565,7 @@ static void test_settings_queue(void) {
             }
             CHECK(store_delete_model(DEFAULT_PROJECT, "up", &u, 1, NULL, &e) == 0);
         }
-        CHECK(store_put_dataset(DEFAULT_PROJECT, "xor", &u, "csv", NULL, "0,0,0\n0,1,1\n1,0,1\n1,1,0\n", 24, 0, NULL, NULL, &e) == 0);
+        CHECK(put_mem(DEFAULT_PROJECT, "xor", &u, "csv", NULL, "0,0,0\n0,1,1\n1,0,1\n1,1,0\n", 24, 0, NULL, NULL, &e) == 0);
         nmz_net_free(net);
         store_sweep(nmzp_now() + 3600);
         CHECK(store_model_file(DEFAULT_PROJECT, "cm", path, sizeof path, &ver, NULL, &e) == 0); /* neither yet */

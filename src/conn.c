@@ -32,12 +32,13 @@ typedef struct inflight {
     char file_sha[65], project[65], name[65], u_name[65], ppath[CFG_PATH];
     long long total, offset;
     uint64_t got; /* this stream's bytes so far (compressed: the bytes on the wire) */
-    FILE *pf;     /* a resumable upload's bytes go to its file as they come */
+    FILE *pf;     /* the upload's bytes go to its file as they come (ppath) */
+    int temp;     /* the file is this upload's own (not resumable): deleted when the upload ends without an answer */
     /* a compressed upload: size counts the decoded bytes; got and sha the wire's, at most wire_max */
     nmzp_zdec *zd;
     uint64_t wire_max;
     int zd_fail; /* why the decoded bytes could not be kept: 1 another connection resumed it, 2 a write failed */
-    int keep_on_disk; /* models.import_upload: the file stays where it was written (no bytes in memory) */
+    int keep_on_disk; /* models.import_upload: the file stays where it was written for models.import */
     struct inflight *next;
 } inflight;
 
@@ -422,7 +423,7 @@ static void request_thread(void *arg) {
     plat_cond_broadcast(&c->cv);
     plat_unlock(&c->mu);
     nmzp_val_free(f->rq.args);
-    nmzp_buf_free(&f->rq.data);
+    if (f->rq.file[0]) plat_remove(f->rq.file); /* the operation did not take the upload's file */
     free(f);
 }
 
@@ -443,11 +444,26 @@ static int start(conn *c, inflight *f) {
         if (f->linked) unlink_req(c, f);
         plat_unlock(&c->mu);
         nmzp_val_free(f->rq.args);
-        nmzp_buf_free(&f->rq.data);
+        if (f->rq.file[0]) plat_remove(f->rq.file);
         free(f);
         return -1;
     }
     return 0;
+}
+
+/* an upload's bytes to its file: 0 ok, -1 another connection resumed it, -2 a write failed */
+static int put_bytes(inflight *f, const void *p, size_t n) {
+    if (f->temp) return fwrite(p, 1, n, f->pf) == n ? 0 : -2;
+    return partial_write(f->ppath, f, f->pf, p, n);
+}
+
+/* the upload's file closed; with drop, an upload's own file goes (a resumable one stays for a resume) */
+static void close_file(inflight *f, int drop) {
+    if (!f->pf) return;
+    if (fclose(f->pf) && f->temp && !drop) drop = 1; /* not all written: nothing to keep */
+    f->pf = NULL;
+    if (!f->temp) partial_release(f->ppath, f);
+    else if (drop) plat_remove(f->ppath);
 }
 
 /* a REQUEST frame: -1 = the connection must close */
@@ -513,21 +529,6 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             send_code(c, h->id, NMZP_E_BAD_REQUEST, "an upload needs \"size\": the file's bytes", NULL, 0);
             return 0;
         }
-        { /* the limit of the request's project and user (settings) */
-            const char *proj = nmzp_get_str(v, "project");
-            long mb;
-            if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
-            int imp = !strcmp(op, "models.import_upload"); /* a model's files: their own limit */
-            mb = imp ? g_srv.cfg.max_import_mb : settings_int(proj, c->u.name, SET_MAX_UPLOAD_MB);
-            if (!imp && mb > g_srv.cfg.max_upload_mb) mb = g_srv.cfg.max_upload_mb;
-            if (size > (long long)mb << 20) {
-            snprintf(msg, sizeof msg, "the file is %.1f MiB; project %s takes at most %ld MiB (%s)", size / 1048576.0,
-                     proj, mb, imp ? "max_import_mb" : "max_upload_mb");
-            nmzp_val_free(v);
-            send_code(c, h->id, NMZP_E_PAYLOAD_TOO_LARGE, msg, NULL, 0);
-            return 0;
-            }
-        }
     }
     if (!(f = calloc(1, sizeof *f))) {
         nmzp_val_free(v);
@@ -537,7 +538,6 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     f->rq.id = h->id;
     snprintf(f->rq.op, sizeof f->rq.op, "%s", op);
     f->rq.args = v;
-    nmzp_buf_init(&f->rq.data);
     f->rq.u = c->u;
     snprintf(f->rq.session, sizeof f->rq.session, "%s", c->session);
     snprintf(f->rq.peer, sizeof f->rq.peer, "%s", c->peer);
@@ -554,7 +554,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             nmzp_get_int(v, "offset", &off);
             if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
             if (!sha || strlen(sha) != 64 || !nm || !nmzp_name_valid(nm) || off < 0 || off > size ||
-                partial_path(proj, c->u.name, nm, sha, size, pp, sizeof pp)) {
+                partial_path(proj, c->u.name, nm, sha, size, imp, pp, sizeof pp)) {
                 nmzp_val_free(v);
                 free(f);
                 send_code(c, h->id, NMZP_E_BAD_REQUEST,
@@ -562,7 +562,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
                           "\"size\"", NULL, 0);
                 return 0;
             }
-            held = partial_held(proj, c->u.name, nm, sha, size);
+            held = partial_held(proj, c->u.name, nm, sha, size, imp);
             if (off > held) {
                 nmzp_val_free(v);
                 free(f);
@@ -570,6 +570,15 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
                          "(%s)", held, off, held, imp ? "models.import_offset" : "datasets.upload_offset");
                 send_code(c, h->id, NMZP_E_CONFLICT, msg, NULL, 0);
                 return 0;
+            }
+            { /* the bytes still to come must fit the quotas and the disk */
+                api_error e;
+                if (store_room(proj, c->u.name, size - off, "this upload", &e)) {
+                    nmzp_val_free(v);
+                    free(f);
+                    send_code(c, h->id, e.code, e.message, NULL, 0);
+                    return 0;
+                }
             }
             f->resume = 1;
             f->keep_on_disk = imp;
@@ -580,13 +589,31 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             f->total = size;
             f->offset = off;
             f->size = (uint64_t)(size - off); /* this stream: the bytes from offset */
-            if (!(f->pf = partial_open(proj, c->u.name, nm, sha, size, off, f, f->ppath, sizeof f->ppath))) {
+            if (!(f->pf = partial_open(proj, c->u.name, nm, sha, size, imp, off, f, f->ppath, sizeof f->ppath))) {
                 nmzp_val_free(v);
                 free(f);
                 send_code(c, h->id, NMZP_E_INTERNAL, "cannot write the upload's bytes", NULL, 0);
                 return 0;
             }
         }
+    }
+    if (stream && !f->pf) { /* not resumable: the bytes go to a file of their own, once they fit */
+        const char *proj = nmzp_get_str(v, "project");
+        api_error e;
+        if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
+        if (store_room(proj, c->u.name, size, "this upload", &e)) {
+            nmzp_val_free(v);
+            free(f);
+            send_code(c, h->id, e.code, e.message, NULL, 0);
+            return 0;
+        }
+        if (upload_temp_path(proj, c->u.name, f->ppath, sizeof f->ppath) || !(f->pf = plat_fopen(f->ppath, "wb"))) {
+            nmzp_val_free(v);
+            free(f);
+            send_code(c, h->id, NMZP_E_INTERNAL, "cannot write the upload's bytes", NULL, 0);
+            return 0;
+        }
+        f->temp = 1;
     }
     if (stream && !strcmp(op, "datasets.upload")) { /* "encoding": "zstd" */
         const char *enc = nmzp_get_str(v, "encoding");
@@ -604,10 +631,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             msg[0] = '\0';
         }
         if (enc && msg[0]) {
-            if (f->pf) {
-                fclose(f->pf);
-                partial_release(f->ppath, f);
-            }
+            close_file(f, 1);
             nmzp_val_free(v);
             free(f);
             send_code(c, h->id, NMZP_E_BAD_REQUEST, msg, NULL, 0);
@@ -630,31 +654,19 @@ static void drop_upload(conn *c, inflight *f, int code, const char *msg) {
     plat_lock(&c->mu);
     if (f->linked) unlink_req(c, f);
     plat_unlock(&c->mu);
-    if (f->pf) { /* a resumable upload's bytes stay for a resume (the caller removes them when they are wrong) */
-        fclose(f->pf);
-        f->pf = NULL;
-        partial_release(f->ppath, f);
-    }
+    close_file(f, 1); /* a resumable upload's bytes stay for a resume (the caller removes them when they are wrong) */
     send_code(c, f->rq.id, code, msg, NULL, 0);
     nmzp_zdec_free(f->zd);
     nmzp_val_free(f->rq.args);
-    nmzp_buf_free(&f->rq.data);
     free(f);
 }
 
-/* a compressed upload's decoded bytes: to its file (a resume) or to the request's data */
+/* a compressed upload's decoded bytes: to its file */
 static int keep_decoded(void *arg, const void *p, size_t n) {
     inflight *f = (inflight *)arg;
-    if (f->pf) {
-        int w = partial_write(f->ppath, f, f->pf, p, n);
-        if (w) f->zd_fail = w == -1 ? 1 : 2;
-        return w;
-    }
-    if (nmzp_buf_add(&f->rq.data, p, n)) {
-        f->zd_fail = 2;
-        return -1;
-    }
-    return 0;
+    int w = put_bytes(f, p, n);
+    if (w) f->zd_fail = w == -1 ? 1 : 2;
+    return w;
 }
 
 static inflight *lookup(conn *c, uint32_t id) {
@@ -691,16 +703,13 @@ static int on_data(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         drop_upload(c, f, NMZP_E_INTEGRITY, "more bytes than the upload's size announced");
         return 0;
     }
-    if (f->pf) { /* to the file, as they come: a link lost now loses nothing that arrived */
-        int w = partial_write(f->ppath, f, f->pf, pl->data, pl->len);
+    { /* to the file, as they come: a link lost now loses nothing that arrived */
+        int w = put_bytes(f, pl->data, pl->len);
         if (w) {
             drop_upload(c, f, w == -1 ? NMZP_E_CONFLICT : NMZP_E_INTERNAL,
                         w == -1 ? "another connection resumed this upload" : "cannot write the upload's bytes");
             return 0;
         }
-    } else if (nmzp_buf_add(&f->rq.data, pl->data, pl->len)) {
-        drop_upload(c, f, NMZP_E_INTERNAL, "out of memory");
-        return 0;
     }
     f->got += pl->len;
     nmzp_sha256_update(&f->sha, pl->data, pl->len);
@@ -714,6 +723,7 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     size_t hn = 0;
     const unsigned char *hash;
     unsigned char digest[32];
+    int zstd;
     if (!f) return 0;
     if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "END for a request that takes no file");
     if (h->flags & NMZP_MORE) return fatal(c, NMZP_E_PROTOCOL, "END with MORE");
@@ -736,6 +746,7 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         return 0;
     }
     nmzp_val_free(v);
+    zstd = f->zd != NULL;
     if (f->zd) { /* the stream was whole: its frame ended, decoded to the announced size */
         int whole = nmzp_zdec_done(f->zd) && nmzp_zdec_out(f->zd) == f->size;
         nmzp_zdec_free(f->zd);
@@ -747,59 +758,28 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             drop_upload(c, f, NMZP_E_INTEGRITY, msg);
             return 0;
         }
-        if (!f->resume) { /* a whole file: its SHA-256, when the request names it, is the decoded bytes' */
-            const char *want = nmzp_get_str(f->rq.args, "sha256");
-            if (want) {
-                nmzp_sha256 sh;
-                unsigned char d2[32];
-                char hex[65];
-                nmzp_sha256_init(&sh);
-                nmzp_sha256_update(&sh, f->rq.data.data ? f->rq.data.data : "", f->rq.data.len);
-                nmzp_sha256_final(&sh, d2);
-                nmzp_hex(d2, 32, hex);
-                if (strcmp(hex, want)) {
-                    drop_upload(c, f, NMZP_E_INTEGRITY, "the decoded file is not the one the upload named (its SHA-256 differs)");
-                    return 0;
-                }
-            }
+    }
+    close_file(f, 0); /* all its bytes are in the file */
+    if (zstd && !f->resume) { /* a whole compressed file: its SHA-256, when the request names it, is the decoded bytes' */
+        const char *want = nmzp_get_str(f->rq.args, "sha256");
+        char hex[65];
+        if (want && (file_sha256(f->ppath, hex) || strcmp(hex, want))) {
+            plat_remove(f->ppath);
+            drop_upload(c, f, NMZP_E_INTEGRITY, "the decoded file is not the one the upload named (its SHA-256 differs)");
+            return 0;
         }
     }
-    if (f->resume && f->keep_on_disk) { /* a model's file: checked where it is, and left there for models.import */
+    if (f->resume) { /* the whole file, checked where it is */
         char hex[65];
-        int bad;
-        fclose(f->pf);
-        f->pf = NULL;
-        partial_release(f->ppath, f);
-        bad = partial_file_sha(f->ppath, f->total, hex);
-        if (bad || strcmp(hex, f->file_sha)) {
-            partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total);
+        if (plat_file_size(f->ppath) != f->total || file_sha256(f->ppath, hex) || strcmp(hex, f->file_sha)) {
+            partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total, f->keep_on_disk);
             drop_upload(c, f, NMZP_E_INTEGRITY, "the file is not the one the upload named (its size or SHA-256 differs): "
                                                 "upload it again from 0");
             return 0;
         }
         f->resume = 0;
     }
-    if (f->resume) { /* the whole file from its bytes on disk, and its SHA-256 */
-        nmzp_sha256 sh;
-        unsigned char d2[32];
-        char hex[65];
-        int bad;
-        fclose(f->pf);
-        f->pf = NULL;
-        bad = partial_read_all(f->ppath, f->total, &f->rq.data);
-        partial_release(f->ppath, f);
-        nmzp_sha256_init(&sh);
-        nmzp_sha256_update(&sh, f->rq.data.data ? f->rq.data.data : "", f->rq.data.len);
-        nmzp_sha256_final(&sh, d2);
-        nmzp_hex(d2, 32, hex);
-        partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total);
-        if (bad || (long long)f->rq.data.len != f->total || strcmp(hex, f->file_sha)) {
-            drop_upload(c, f, NMZP_E_INTEGRITY, "the resumed file is not the one the upload named (its size or SHA-256 "
-                                                "differs): upload it again from 0");
-            return 0;
-        }
-        f->resume = 0;
-    }
+    if (!f->keep_on_disk) snprintf(f->rq.file, sizeof f->rq.file, "%s", f->ppath); /* the operation's; else for models.import */
     f->uploading = 0;
     start(c, f);
     return 0;
@@ -809,10 +789,8 @@ static int on_abort(conn *c, const nmzp_frame_head *h) {
     inflight *f = lookup(c, h->id);
     if (!f) return 0;
     if (f->uploading && f->resume) { /* given up */
-        if (f->pf) fclose(f->pf);
-        f->pf = NULL;
-        partial_release(f->ppath, f);
-        partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total);
+        close_file(f, 1);
+        partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total, f->keep_on_disk);
     }
     if (f->uploading) drop_upload(c, f, NMZP_E_CANCELLED, "the upload was aborted");
     else f->rq.abort = 1; /* a stream or a subscription stops; a computation answers cancelled when it ends */
@@ -863,18 +841,17 @@ static void serve(void *arg) {
             f->rq.abort = 1;
             f->linked = 0;
             c->n_inflight--;
-            if (f->pf) { /* the link went during a resumable upload: its bytes stay on disk */
-                fclose(f->pf);
-                f->pf = NULL;
-                partial_release(f->ppath, f);
+            if (f->pf && !f->temp) { /* the link went during a resumable upload: its bytes stay on disk */
+                close_file(f, 0);
                 log_line(LOG_INFO, "upload", "session=%s dataset=%s held=%lld size=%lld message=%s", c->session, f->name,
                          f->offset + (long long)(f->zd ? nmzp_zdec_out(f->zd) : f->got), f->total,
                          log_quote("the connection went during the upload: its bytes are kept for a resume"));
             }
             if (!f->has_thread) { /* an upload that never ran */
+                close_file(f, 1);
                 nmzp_zdec_free(f->zd);
                 nmzp_val_free(f->rq.args);
-                nmzp_buf_free(&f->rq.data);
+                if (f->rq.file[0]) plat_remove(f->rq.file);
                 free(f);
             }
         }

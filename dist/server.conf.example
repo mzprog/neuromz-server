@@ -185,11 +185,10 @@ default_save = server
 # The save choices clients may make (one or both).
 allowed_save = server,client
 
-# The largest model file stored, in MiB.
-# 1..1000000
-max_model_mb = 512
-
-# Storage per user (their models and datasets), in MiB; 0 = no quota.
+# Storage per user, in MiB: the only limit on what a user stores. Everything counts: models
+# with every version, client models, uploaded datasets, jobs' files, unfinished uploads and the
+# files kept for an import. 0 = no quota: the disk is the limit. A transfer that does not fit
+# is refused before it starts.
 # 0..100000000
 quota_per_user_mb = 0
 
@@ -256,23 +255,13 @@ gpu_minutes_per_day = 0
 [limits]
 
 # The largest frame a client may send, in MiB: a request's arguments must fit in one
-# frame (files and datasets travel in chunks and are bounded by max_upload_mb).
+# frame (files and datasets travel in chunks, bounded by the storage quota).
 # 1..64
 max_frame_mb = 4
 
 # Requests one connection may have in flight at once; one more gets too_many_requests.
 # 1..256
 max_inflight_per_connection = 8
-
-# The largest model or dataset upload, in MiB.
-# 1..100000
-max_upload_mb = 64
-
-# The largest file of a model imported from elsewhere (models.import: safetensors, GGUF, .bin, ONNX), in
-# MiB; it arrives in chunks and resumes like a dataset. The imported model is also bounded by
-# max_model_mb. 0 = no imports (the capability model-import is not announced).
-# 0..1000000
-max_import_mb = 4096
 
 # Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power
 # of 2 is used, rounded down); each compressed upload being received holds at most this much (or
@@ -288,7 +277,7 @@ upload_zstd_window_mb = 128
 max_dataset_memory_mb = 4096
 
 # The largest number in a model description (units, filters, kernel, embedding and input
-# sizes), checked before the model is built; a built model above max_model_mb is refused too.
+# sizes), checked before the model is built.
 # 1..100000000
 max_layer_size = 16384
 

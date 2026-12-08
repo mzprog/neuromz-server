@@ -579,6 +579,7 @@ void run_job(job *j) {
     }
     nmz_net_free(kept); /* not this version's: the file was replaced since */
     kept = NULL;
+    if (!strcmp(j->type, "train") && work_fits_training(net, on_gpu, &e)) goto failed;
     tm_model = nmzp_clock();
     if (j->cancel) { /* a cancel during the setup ends it here, not after the data are read */
         api_fail(&e, NMZP_E_CANCELLED, "cancelled");

@@ -6,7 +6,7 @@
  *   quota_mb, gpu_minutes_per_day      0 = unlimited; a lower level may not
  *                                      be unlimited (or larger) when the
  *                                      level above has a limit
- *   max_concurrent_jobs, max_queued_jobs, max_epochs, max_upload_mb
+ *   max_concurrent_jobs, max_queued_jobs, max_epochs
  *                                      at least 1; never above the level above
  *   dataset_retention, model_retention, client_model_retention
  *                                      "keep", or conditions any of which
@@ -28,11 +28,10 @@ static const struct {
     int kind; /* 0 = int (0 unlimited), 1 = int >= 1, 2 = retention */
     unsigned allow; /* retention: the conditions that apply */
 } k_set[SET_N] = {
-    {"quota_mb", "storage of models and datasets, MiB (0 = unlimited)", 0, 0},
+    {"quota_mb", "storage of everything stored, MiB (0 = unlimited: the disk)", 0, 0},
     {"max_concurrent_jobs", "jobs that train at once", 1, 0},
     {"max_queued_jobs", "jobs that may wait", 1, 0},
     {"max_epochs", "epochs one job may run", 1, 0},
-    {"max_upload_mb", "the largest upload, MiB", 1, 0},
     {"gpu_minutes_per_day", "GPU time per day, minutes (0 = unlimited)", 0, 0},
     {"max_keep_alive_minutes", "the longest keep_alive a request may ask, minutes (0 = unlimited)", 0, 0},
     {"dataset_retention", "when datasets are deleted", 2, RET_AFTER_TRAINING | RET_TTL},
@@ -118,7 +117,6 @@ static void system_value(int k, char *out, size_t n) {
     case SET_MAX_CONCURRENT: snprintf(out, n, "%d", c->max_concurrent); break;
     case SET_MAX_QUEUED: snprintf(out, n, "%d", c->queue_size > 0 ? c->queue_size : 1); break;
     case SET_MAX_EPOCHS: snprintf(out, n, "%d", c->max_epochs); break;
-    case SET_MAX_UPLOAD_MB: snprintf(out, n, "%d", c->max_upload_mb); break;
     case SET_GPU_MINUTES: snprintf(out, n, "%d", c->gpu_minutes_per_day); break;
     case SET_KEEP_ALIVE: snprintf(out, n, "%d", c->max_keep_alive_minutes); break;
     case SET_DATASET_RETENTION: snprintf(out, n, "%s", c->dataset_retention); break;

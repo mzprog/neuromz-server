@@ -87,6 +87,15 @@ static int check_sizes(char *const *args, int n, api_error *e) {
     return 0;
 }
 
+/* what does not fit in the server's memory: the machine's limit, with what is free now */
+static int no_memory(api_error *e, const char *what, const char *detail) {
+    long long avail = plat_mem_available();
+    char free_now[64] = "";
+    if (avail >= 0) snprintf(free_now, sizeof free_now, " (%.1f MiB free now)", avail / 1048576.0);
+    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "%s does not fit in this server's memory%s: the machine's limit%s%s", what,
+                    free_now, detail && *detail ? ": " : "", detail ? detail : "");
+}
+
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e) {
     nmz_model_env env;
     build_ctx b;
@@ -102,31 +111,57 @@ int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *
     *out = NULL;
     s = nmz_model_new(n, args, &env, out);
     if (s != NMZ_OK) {
-        if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the model does not fit in memory: %s", nmz_last_error());
+        if (s == NMZ_ERR_NOMEM) return no_memory(e, "the model", nmz_last_error());
         if (s == NMZ_ERR_IO) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error()[0] ? nmz_last_error() : "the model was not built");
-    }
-    { /* the weights alone, against the largest model the store keeps */
-        double mib = (double)nmz_net_param_count(*out) * sizeof(float) / 1048576.0;
-        if (mib > g_srv.cfg.max_model_mb) {
-            long long params = (long long)nmz_net_param_count(*out);
-            nmz_net_free(*out);
-            *out = NULL;
-            return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
-                            "the model has %lld parameters (%.0f MiB), over this server's max_model_mb = %d", params, mib,
-                            g_srv.cfg.max_model_mb);
-        }
     }
     return 0;
 }
 
 int work_load(const char *path, nmz_net **out, api_error *e) {
-    nmz_status s = nmz_net_load(out, path);
+    long long size = plat_file_size(path), avail = plat_mem_available();
+    nmz_status s;
+    *out = NULL;
+    if (size > 0 && avail >= 0 && size > avail) { /* its values alone, at least the file's size */
+        char what[80];
+        snprintf(what, sizeof what, "the model (a file of %.1f MiB)", size / 1048576.0);
+        return no_memory(e, what, NULL);
+    }
+    s = nmz_net_load(out, path);
     if (s != NMZ_OK) {
         *out = NULL;
+        if (s == NMZ_ERR_NOMEM) return no_memory(e, "the model", nmz_last_error());
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "not a model file NeuroMZ can read: %s", nmz_last_error());
     }
     return 0;
+}
+
+int work_fits_training(nmz_net *net, int on_gpu, api_error *e) {
+    const nmz_train_opts *o = nmz_net_train_config(net);
+    double p = (double)nmz_net_param_count(net) * sizeof(float);
+    int state = o->optimizer == NMZ_OPT_ADAM || o->optimizer == NMZ_OPT_ADAMW ? 2 : o->momentum > 0 ? 1 : 0;
+    char what[120];
+    if (on_gpu) { /* the values, the gradients and the optimizer's state on the device */
+        nmz_device_info d;
+        double need = p * (2 + state), have;
+        if (nmz_backend_info(&d) != NMZ_OK || !d.mem_total) return 0;
+        have = (double)(d.mem_limit ? d.mem_limit : d.mem_total) - (double)d.mem_used;
+        if (d.mem_free < have) have = (double)d.mem_free;
+        if (need <= have) return 0;
+        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
+                        "the model does not fit in the GPU's memory to be trained: its %lld parameters need %.1f MiB "
+                        "(values, gradients and the optimizer's state) and the GPU has %.1f MiB free: the machine's "
+                        "limit (device cpu trains it in the server's memory)",
+                        (long long)nmz_net_param_count(net), need / 1048576.0, have > 0 ? have / 1048576.0 : 0.0);
+    }
+    { /* beyond the values in memory: the gradients and the optimizer's state, written as it trains */
+        long long avail = plat_mem_available();
+        double need = p * (1 + state);
+        if (avail < 0 || need <= (double)avail) return 0;
+        snprintf(what, sizeof what, "training the model (%lld parameters: %.1f MiB for gradients and the optimizer's state)",
+                 (long long)nmz_net_param_count(net), need / 1048576.0);
+        return no_memory(e, what, NULL);
+    }
 }
 
 /* ------------------------------------------------------------- data */

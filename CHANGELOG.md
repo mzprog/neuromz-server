@@ -7,12 +7,35 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **`models.gates` and `models.attention`** (capability `model-inspect`):
+  a character text model's gate activity and attention patterns over a
+  text, or without one over its training data (the dataset of the job that
+  trained it), computed on the server's device with the library's
+  statistics; the answer is the numbers, never the model.
+- **One storage limit: the quota.** `[storage] max_model_mb` and `[limits]
+  max_upload_mb` are removed, with the setting `max_upload_mb` (a
+  configuration that still sets them starts, with one line each saying
+  why; a stored user or project value is ignored). Everything a user
+  stores counts against their `quota_mb` and the project's: models with
+  every version, client models, uploaded datasets, jobs' files, unfinished
+  uploads and the files kept for an import; with no quota, the disk is the
+  limit. An upload of known size is refused before its first byte when it
+  does not fit (`quota_exceeded`, with the size, the use and what is
+  free). Uploads are written to disk as they arrive instead of being held
+  in memory. `storage.usage` adds `client_models`, `uploads`, `imports` and
+  `disk_free`, and its items the kinds `client_model`, `upload` and
+  `import`; `server.info`'s limits no longer list `max_upload_mb` and
+  `max_model_mb`.
+- **A model too big for the machine is refused with a clear message:** a
+  model file larger than the memory free now before it is read, a training
+  job whose gradients and optimizer state do not fit in the server's
+  memory (or the GPU's, on the GPU) before its first step, each with what
+  it needs and what is free.
 - **Imports** (capability `model-import`): `models.import_upload` takes a
   checkpoint's files by content, resumable as a dataset
   (`models.import_offset`), and `models.import` places them at the
   program's relative paths and imports them with the library, storing the
-  model; a failed import keeps the files for another try. `[limits]
-  max_import_mb` (4096; 0 = no imports) bounds each file.
+  model; a failed import keeps the files for another try.
 - **Nothing is deleted by itself unless a setting says so:** `[storage]
   client_model_hours` is removed (an empty `client_model_retention` meant
   `ttl:client_model_hours`; write `ttl:24` instead; a configuration that

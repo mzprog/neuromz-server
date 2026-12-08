@@ -153,9 +153,9 @@ sharing `jobs_internal.h`.
   (bytes owned) beside `admin`, for the program's short `show server`; the full limits and
   capabilities are for `--full` or an admin.
 - **Settings: three levels, the strictest wins.** One table in `settings.c` (quota, concurrent and
-  queued jobs, epochs, upload size, GPU minutes, longest `keep_alive`, three retention policies).
+  queued jobs, epochs, GPU minutes, longest `keep_alive`, three retention policies).
   The system level is the configuration (`quota_per_user_mb`, `max_concurrent`, `queue_size`,
-  `max_epochs`, `max_upload_mb`, `gpu_minutes_per_day`, `max_keep_alive_minutes`, retention keys);
+  `max_epochs`, `gpu_minutes_per_day`, `max_keep_alive_minutes`, retention keys);
   users and projects store theirs in the accounts file, accepted only within the level above. A
   project's chain runs through its owner; a request obeys the stricter of project and user. A stored
   value above a later, stricter configuration is ignored, not rejected, so a start never breaks.
@@ -167,9 +167,19 @@ sharing `jobs_internal.h`.
   SHA-256 at END, types, names, permissions, ownership, ranges (epochs ≤ `max_epochs`, a
   non-negative seed, sample indices, float32 inputs in whole samples, generation counts and lengths,
   trace events ≤ `[trace] max_events`), a dataset's format at upload (content when loaded), every
-  number of a model description against `max_layer_size` before `nmz_model_new` allocates. A built
-  model above `max_model_mb` is freed and refused. The library's own checks remain and their
-  messages pass through. The limit is coarse: a model's memory is known only once built.
+  number of a model description against `max_layer_size` before `nmz_model_new` allocates. The
+  library's own checks remain and their messages pass through.
+- **One storage limit: the quota.** Nothing else bounds what is stored: no largest model, upload or
+  imported file. Everything a user stores counts against their `quota_mb` and the project's
+  (`store_use_of`: models with every version, client models, uploaded datasets, jobs' files,
+  unfinished uploads, files kept for an import), each file once; with no quota the disk is the
+  limit. A transfer of known size is refused before its first byte (`store_room`), and a write is
+  checked again when it is stored; the error gives the size, the use and what is free. Uploads go to
+  disk as they arrive (an upload's own file, or a resumable one's), never whole into memory.
+- **The machine's limits are said, not configured.** A model file larger than the memory free now
+  is refused before it is read, a training job whose gradients and optimizer state do not fit (in
+  the server's memory, or on the GPU in the device's) before its first step, each with what it
+  needs and what is free; an allocation that fails says the same.
 - **`max_dataset_memory_mb`** (4096) bounds what one job holds: every file of a run; for windows,
   the series and targets. `server.capabilities` has `limits.max_dataset_memory_mb` and `datasets`
   (`held`, `mb`, `peak_mb`, `limit_mb`, `windows: "lazy"`), printed by `show server`.
@@ -215,6 +225,13 @@ sharing `jobs_internal.h`.
   training job of the model waits or runs, then claim the model (`step-…`, `set-…`, `reinit-…`) for
   the request, so nothing races the write. `models.gradcheck` and `models.trace` (`last_only` for
   the program's `compare`) only read.
+- **Work runs where the model is** (capability `model-inspect`): `models.gates` and
+  `models.attention` compute the library's statistics of a character model over a text
+  (`nmz_net_gate_stats`, `nmz_net_attention_stats`) on the request's device and answer the numbers,
+  never the model, so the program's `show gates` and `show attention` of a server's model print
+  what they print for a model of its own. Without a text they read the model's training data:
+  the dataset of the job that wrote its current version (`store_model_job`, `jobs_dataset`), the
+  first characters as the program takes of its file. Only `models.download` sends a model.
 - **`models.create`:** `--data NAME` takes a CSV's vocabulary from its fields (the library knows
   rows by their header, as datasets are stored as `NAME.data`); the structured form takes `length`,
   `temperature`, `end` and `dataset` (the vocabulary's, `--vocab`) and answers `line` for a text
