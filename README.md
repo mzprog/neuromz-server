@@ -359,15 +359,16 @@ which is the default and whether cuDNN is there.
 
 **The GPU is given back when idle**, as Ollama's `keep_alive` does:
 after `[compute] gpu_idle_release_minutes` (default 5; 0 = never) without
-a GPU job or request, the server releases what it holds on the card — the
+a GPU job, request or chat session (a chat session on the GPU keeps its
+model there until it ends), the server releases what it holds on the card — the
 CUDA context, every worker's stream, cuBLAS handle and buffers — and the
 next GPU job starts them again (a second or so). A request's `keep_alive`
 (`neuromz --keep-alive 30m ...`) keeps the GPU loaded that long after it
 ends, for a series of jobs; the setting `max_keep_alive_minutes` (system
 `[compute] max_keep_alive_minutes`, default 240; users and projects may
-lower it) bounds it. `neuromz release` (an admin) releases it now;
-`neuromz show device` says what the server holds, how long it has been
-idle and when it will be released.
+lower it) bounds it. `neuromz release` (an admin) releases it now
+(refused while chat sessions hold it); `neuromz show device` says what
+the server holds, how long it has been idle and when it will be released.
 
 **Models stay loaded for inference**: `predict`, `test` and
 `generate` take a recently used model from memory instead of reading its

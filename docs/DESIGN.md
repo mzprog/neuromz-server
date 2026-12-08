@@ -469,7 +469,11 @@ sharing `jobs_internal.h`.
   parameter upload, no file read, at the next GPU request.
 - **Idle release:** a shared card should not stay occupied by an idle server. Every 10 s the
   listener checks; after `gpu_idle_release_minutes` (5; 0 = never) with nothing on the GPU and no
-  `keep_alive` pending it releases the GPU under the lock, cached device copies first. `keep_alive`
+  `keep_alive` pending it releases the GPU under the lock, cached device copies first. A chat
+  session on the GPU keeps its model and attention cache there between turns, so it counts as use
+  until it ends (`holding.sessions`): the idle time starts when the last one ends, and
+  `server.release` answers `conflict` meanwhile; ending a conversation to free memory is its
+  user's `chat.close` or the session's idle timeout, not the release's. `keep_alive`
   is capped by `max_keep_alive_minutes` (240; 0 = unlimited), a setting in the hierarchy: holding a
   shared GPU is a policy. Requests return nets before their GPU count drops, so a release never
   meets a net in use.
