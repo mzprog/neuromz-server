@@ -193,11 +193,6 @@ max_model_mb = 512
 # 0..100000000
 quota_per_user_mb = 0
 
-# How long a save=client model is kept after its last use, when client_model_retention is
-# empty (then it is ttl:client_model_hours). Client models survive restarts.
-# 1..100000
-client_model_hours = 24
-
 # When datasets are deleted: keep, or any of delete_after_training (once no job uses it and
 # one trained on it), ttl:HOURS (since its last use), comma-separated. The server-wide
 # policy: users and projects may only make it stricter (settings.set).
@@ -208,7 +203,7 @@ dataset_retention = keep
 model_retention = keep
 
 # When save=client models are deleted: keep (default: until deleted), downloaded, ttl:HOURS or
-# both (whichever comes first); empty = ttl:client_model_hours.
+# both (whichever comes first). Client models survive restarts.
 client_model_retention = keep
 
 [jobs]

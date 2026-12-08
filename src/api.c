@@ -387,7 +387,6 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kint(w, "max_concurrent_jobs", g_srv.cfg.max_concurrent);
     nmzp_mw_kint(w, "queue_size", g_srv.cfg.queue_size);
     nmzp_mw_kint(w, "quota_per_user_mb", g_srv.cfg.quota_per_user_mb);
-    nmzp_mw_kint(w, "client_model_hours", g_srv.cfg.client_model_hours);
     nmzp_mw_kint(w, "keep_finished_hours", g_srv.cfg.keep_finished_hours);
     nmzp_mw_kint(w, "max_inflight", g_srv.cfg.max_inflight);
     nmzp_mw_kint(w, "idle_timeout_s", g_srv.cfg.idle_timeout_s);

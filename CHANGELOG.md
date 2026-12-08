@@ -7,6 +7,13 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Nothing is deleted by itself unless a setting says so:** `[storage]
+  client_model_hours` is removed (an empty `client_model_retention` meant
+  `ttl:client_model_hours`; write `ttl:24` instead; a configuration that
+  still sets the key starts with a warning). The retention policies are
+  checked when the server starts, as one that could not be read acted as
+  `keep` silently. `server.info`'s limits no longer list
+  `client_model_hours`.
 - **Chat sessions** (capability `chat`): `chat.open` loads a text model
   for the connection with its attention cache, `chat.turn` streams an
   answer and keeps the cache, so a turn encodes only its new text;

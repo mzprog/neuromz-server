@@ -187,7 +187,7 @@ password_iterations, max_failures, lockout_s, ip_max_failures, tokens_file ·
 cpu_threads, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes,
 model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
 datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
-allowed_save, max_model_mb, quota_per_user_mb, client_model_hours,
+allowed_save, max_model_mb, quota_per_user_mb,
 dataset_retention, model_retention, client_model_retention · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
@@ -317,7 +317,7 @@ show` prints each value and the level it comes from:
 | `max_keep_alive_minutes` | `[compute] max_keep_alive_minutes` | the longest `keep_alive` a request may ask (240; 0 = unlimited) |
 | `dataset_retention` | `[storage] dataset_retention` | when datasets go |
 | `model_retention` | `[storage] model_retention` | when stored models go |
-| `client_model_retention` | `[storage] client_model_retention` | when `save=client` models go (default `keep`; empty = `ttl:client_model_hours`) |
+| `client_model_retention` | `[storage] client_model_retention` | when `save=client` models go (default `keep`) |
 
 ```sh
 neuromz quota set 2048 --user alice           # admin: alice's own limit

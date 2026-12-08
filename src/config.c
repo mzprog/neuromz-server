@@ -3,6 +3,7 @@
  * help; the parser, the environment, the flags, --print-config and the
  * example file all come from it. */
 #include "config.h"
+#include "server.h" /* retention_parse */
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -128,9 +129,6 @@ static const key k_keys[] = {
     {"storage", "max_model_mb", T_INT, "512", 1, 1000000, NULL, F(max_model_mb), "The largest model file stored, in MiB."},
     {"storage", "quota_per_user_mb", T_INT, "0", 0, 100000000, NULL, F(quota_per_user_mb),
      "Storage per user (their models and datasets), in MiB; 0 = no quota."},
-    {"storage", "client_model_hours", T_INT, "24", 1, 100000, NULL, F(client_model_hours),
-     "How long a save=client model is kept after its last use, when client_model_retention is\n"
-     "empty (then it is ttl:client_model_hours). Client models survive restarts."},
     {"storage", "dataset_retention", T_STR, "keep", 0, 0, NULL, F(dataset_retention),
      "When datasets are deleted: keep, or any of delete_after_training (once no job uses it and\n"
      "one trained on it), ttl:HOURS (since its last use), comma-separated. The server-wide\n"
@@ -140,7 +138,7 @@ static const key k_keys[] = {
      "download), ttl:HOURS (since last use)."},
     {"storage", "client_model_retention", T_STR, "keep", 0, 0, NULL, F(client_model_retention),
      "When save=client models are deleted: keep (default: until deleted), downloaded, ttl:HOURS or\n"
-     "both (whichever comes first); empty = ttl:client_model_hours."},
+     "both (whichever comes first). Client models survive restarts."},
     {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
     {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
      "Jobs that may wait; more get queue_full."},
@@ -221,7 +219,8 @@ static const struct {
              {"network", "keep_alive_s", NULL},
              {"network", "cors_origins", NULL},
              {"limits", "max_json_kb", NULL},
-             {"limits", "body_timeout_s", NULL}};
+             {"limits", "body_timeout_s", NULL},
+             {"storage", "client_model_hours", NULL}}; /* client_model_retention = ttl:HOURS says it */
 static char g_warnings[1024];
 
 const char *config_warnings(void) { return g_warnings; }
@@ -513,6 +512,23 @@ int config_load(server_config *c, const char *explicit_path, const config_flag *
             return -1;
         }
         snprintf(g_source[kk], sizeof g_source[kk], "flag %s", flags[i].flag);
+    }
+    { /* the retention policies: checked here, as a bad one would otherwise read as keep */
+        static const struct {
+            const char *name;
+            size_t off;
+        } pol[] = {{"dataset_retention", offsetof(server_config, dataset_retention)},
+                   {"model_retention", offsetof(server_config, model_retention)},
+                   {"client_model_retention", offsetof(server_config, client_model_retention)}};
+        size_t p;
+        for (p = 0; p < sizeof pol / sizeof pol[0]; p++) {
+            retention r;
+            char msg[200];
+            if (retention_parse((const char *)c + pol[p].off, &r, msg, sizeof msg)) {
+                snprintf(err, errn, "[storage] %s: %s", pol[p].name, msg);
+                return -1;
+            }
+        }
     }
     if (strcmp(c->default_save, "server") ? !c->allow_client : !c->allow_server) {
         snprintf(err, errn, "[storage] default_save = %s is not in allowed_save", c->default_save);

@@ -25,7 +25,7 @@ typedef struct server_config {
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
     int dataset_cache_mb;
     char default_save[8];
-    int allow_server, allow_client, max_model_mb, quota_per_user_mb, client_model_hours;
+    int allow_server, allow_client, max_model_mb, quota_per_user_mb;
     char dataset_retention[64], model_retention[64], client_model_retention[64];
     /* [jobs] */
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;

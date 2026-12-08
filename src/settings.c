@@ -123,10 +123,7 @@ static void system_value(int k, char *out, size_t n) {
     case SET_KEEP_ALIVE: snprintf(out, n, "%d", c->max_keep_alive_minutes); break;
     case SET_DATASET_RETENTION: snprintf(out, n, "%s", c->dataset_retention); break;
     case SET_MODEL_RETENTION: snprintf(out, n, "%s", c->model_retention); break;
-    case SET_CLIENT_RETENTION:
-        if (c->client_model_retention[0]) snprintf(out, n, "%s", c->client_model_retention);
-        else snprintf(out, n, "ttl:%d", c->client_model_hours);
-        break;
+    case SET_CLIENT_RETENTION: snprintf(out, n, "%s", c->client_model_retention); break;
     default: snprintf(out, n, "?");
     }
 }

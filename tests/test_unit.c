@@ -36,6 +36,18 @@ static void test_config(void) {
     /* errors name the line */
     CHECK(config_parse_text(&c, "[network]\nport = 70000\n", "t.conf", err, sizeof err) != 0 && strstr(err, "t.conf:2"));
     CHECK(config_parse_text(&c, "[nope]\n", "t.conf", err, sizeof err) != 0 && strstr(err, "unknown section"));
+    { /* nothing goes by itself: the defaults keep everything; a retention policy that cannot be read stops the
+       * server (it would act as keep) */
+        config_flag rf = {"storage.client_model_retention", "ttl:soon", "--set"};
+        FILE *ef = fopen("t_empty.conf", "w");
+        if (ef) fclose(ef);
+        CHECK(config_load(&c, "t_empty.conf", NULL, 0, err, sizeof err) == 0);
+        CHECK(!strcmp(c.client_model_retention, "keep") && !strcmp(c.model_retention, "keep") &&
+              !strcmp(c.dataset_retention, "keep") && c.keep_finished_hours == 0);
+        CHECK(config_load(&c, "t_empty.conf", &rf, 1, err, sizeof err) != 0 &&
+              strstr(err, "[storage] client_model_retention: 'ttl:soon' is not a retention condition"));
+        remove("t_empty.conf");
+    }
     CHECK(config_parse_text(&c, "[network]\nprot = 1\n", "t.conf", err, sizeof err) != 0 && strstr(err, "unknown key"));
     CHECK(config_parse_text(&c, "port = 1\n", "t.conf", err, sizeof err) != 0 && strstr(err, "before any [section]"));
     CHECK(config_parse_text(&c, "[compute]\nbackend = tpu\n", "t.conf", err, sizeof err) != 0 && strstr(err, "auto|cpu|cuda"));

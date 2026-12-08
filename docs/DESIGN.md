@@ -278,8 +278,9 @@ sharing `jobs_internal.h`.
 - **Nothing is deleted by itself unless configured.** A policy is `keep`, or conditions any of which
   deletes: `ttl:HOURS` since last use, `downloaded` (a whole download of the current version), for
   datasets `delete_after_training` (a training job used it, none will read it). Nothing in use goes.
-  `dataset_retention`, `model_retention`, `client_model_retention` default to `keep`; an empty
-  `client_model_retention` means `ttl:client_model_hours` (24). `downloaded` is never the client
+  `dataset_retention`, `model_retention`, `client_model_retention` default to `keep`, written
+  out (one way: `ttl:24` for a day; no hidden hours) and checked when the server starts, as a
+  policy that could not be read would act as `keep`. `downloaded` is never the client
   default: a client model trained per shard and saved between shards must not vanish at its first
   download. Users and projects may only make policies stricter.
 - **The sweep** runs once a minute. Objects say when they go (`expires`, `deleted_when_downloaded`,
