@@ -581,7 +581,7 @@ int plat_fseek64(FILE *f, long long offset) {
 
 long long plat_disk_free(const char *path) {
 #if defined(_WIN32)
-    ULARGE_INTEGER avail;
+    ULARGE_INTEGER avail = {0}; /* set when ok (MSVC C4701 cannot see that) */
     wchar_t *w = wpath(path);
     BOOL ok = w && GetDiskFreeSpaceExW(w, &avail, NULL, NULL);
     free(w);

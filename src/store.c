@@ -790,7 +790,7 @@ static int put_model(const char *project, const char *name, const user *u, const
     long long size;
     mrec *m, probe;
     int r = 0, is_new = 0;
-    nmz_status s;
+    nmz_status s = NMZ_OK; /* set where it is read (MSVC C4701 cannot see that) */
     quota q;
     if (created) *created = 0;
     if (!store_model_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid model name", name);
