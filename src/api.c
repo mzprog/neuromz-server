@@ -252,6 +252,8 @@ void api_capability_list(nmzp_mw *w) {
                                           * syntax; models.create "line" */
     nmzp_mw_str(w, "hold-limits"); /* max_held_per_user; held jobs count against max_queued_jobs; batches.create jobs */
     nmzp_mw_str(w, "training-settings"); /* models.set "settings" by name; its reply's "training" */
+    if (g_srv.cfg.max_import_mb > 0)
+        nmzp_mw_str(w, "model-import"); /* models.import_offset, models.import_upload, models.import */
     if (g_srv.cfg.chat_sessions_per_user > 0)
         nmzp_mw_str(w, "chat"); /* chat.open, chat.turn, chat.close; models.set chat_user, chat_agent */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
@@ -1441,6 +1443,214 @@ static int op_upload_offset(request *rq, nmzp_mw *w, api_error *e) {
     return 0;
 }
 
+/* --------------------------------------------------------- imports
+ * A model made elsewhere (capability model-import): the program uploads the files the library's import reads
+ * (models.import_upload, resumable as a dataset; models.import_offset says how much the server holds), then
+ * models.import places them in one folder at the paths the program gives and imports them as the program would
+ * (nmz_import_ex), storing the result as a model. The files are kept by content (SHA-256 and size) until then. */
+
+static int imports_off(api_error *e) {
+    return g_srv.cfg.max_import_mb > 0 ? 0 : api_fail(e, NMZP_E_FORBIDDEN, "imports are off on this server (max_import_mb = 0)");
+}
+
+static int import_args(request *rq, const char **name, const char **sha, long long *size, char *proj, api_error *e) {
+    char p[CFG_PATH];
+    *sha = nmzp_get_str(rq->args, "sha256");
+    *size = -1;
+    if (imports_off(e)) return -1;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", name, e)) return -1;
+    if (!nmzp_get_int(rq->args, "size", size) || *size < 0 || !*sha ||
+        partial_path(proj, rq->u.name, *name, *sha, *size, p, sizeof p))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (the model's), \"size\" (int) and \"sha256\" (the file's, 64 "
+                                               "lowercase hex digits) are required");
+    return 0;
+}
+
+static int op_import_offset(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name, *sha;
+    long long size;
+    char proj[65];
+    if (import_args(rq, &name, &sha, &size, proj, e)) return -1;
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "offset", partial_held(proj, rq->u.name, name, sha, size));
+    nmzp_mw_kint(w, "size", size);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* the file arrived whole (conn.c checked its SHA-256 where it was written) */
+static int op_import_upload(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name, *sha;
+    long long size;
+    char proj[65];
+    if (import_args(rq, &name, &sha, &size, proj, e)) return -1;
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "sha256", sha);
+    nmzp_mw_kint(w, "size", size);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* a relative path of an import's file: names of letters, digits, '.', '_' and '-' separated by '/', none "." or
+ * "..", at most 4 deep; "." alone too when dot_ok */
+static int rel_ok(const char *s, int dot_ok) {
+    int depth = 0;
+    size_t i, n = s ? strlen(s) : 0, start = 0;
+    if (!n || n > 300) return 0;
+    if (dot_ok && !strcmp(s, ".")) return 1;
+    for (i = 0; i <= n; i++) {
+        if (i == n || s[i] == '/') {
+            size_t m = i - start;
+            if (!m || (m == 1 && s[start] == '.') || (m == 2 && s[start] == '.' && s[start + 1] == '.') || ++depth > 4)
+                return 0;
+            start = i + 1;
+            continue;
+        }
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') ||
+              s[i] == '.' || s[i] == '_' || s[i] == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+/* path joined with rel ('/' kept: every system here takes it) */
+static int join_rel(char *out, size_t n, const char *dir, const char *rel) {
+    int k = snprintf(out, n, "%s/%s", dir, rel);
+    return k < 0 || (size_t)k >= n;
+}
+
+/* the folders of rel below dir */
+static int mkdirs_rel(const char *dir, const char *rel) {
+    char p[CFG_PATH * 2];
+    char *slash;
+    if (join_rel(p, sizeof p, dir, rel)) return -1;
+    if ((slash = strrchr(p, '/')) == NULL) return 0;
+    *slash = '\0';
+    return plat_mkdirs(p);
+}
+
+/* a message of the library about the staging folder, said with the program's paths */
+static void unstage(char *msg, const char *stage) {
+    size_t sl = strlen(stage);
+    char *at;
+    while ((at = strstr(msg, stage)) != NULL) {
+        char *rest = at + sl;
+        if (*rest == '/' || *rest == '\\') rest++;
+        memmove(at, rest, strlen(rest) + 1);
+    }
+}
+
+typedef struct import_file {
+    const char *rel, *sha;
+    long long size;
+    char staged[CFG_PATH * 2], partial[CFG_PATH];
+    int moved;
+} import_file;
+
+static int op_import(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name, *rel = nmzp_get_str(rq->args, "import");
+    const nmzp_val *fv = nmzp_get(rq->args, "files");
+    char proj[65], save[8], stage[CFG_PATH], target[CFG_PATH * 2], msg[1200];
+    import_file files[16];
+    int overwrite = 0, created = 0, r = -1, nf = 0, i, k;
+    nmz_net *net = NULL;
+    nmz_import_report rep;
+    memset(files, 0, sizeof files);
+    if (imports_off(e) || api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        flag_arg(rq, "overwrite", &overwrite, e) || save_arg(rq, save, e))
+        return -1;
+    if (writable_model(name, e)) return -1;
+    if (!rel_ok(rel, 1))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"import\" is what to import below the files' folder: \".\" or a path "
+                                               "like \"model.gguf\" or \"onnx\"");
+    if (!fv || fv->type != NMZP_ARRAY || fv->n < 1 || fv->n > 16)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\" lists the model's files (1 to 16): {\"path\", \"sha256\", \"size\"}");
+    for (k = 0; k < (int)fv->n; k++) {
+        import_file *f = &files[nf++];
+        const nmzp_val *it = fv->items[k];
+        f->rel = nmzp_get_str(it, "path");
+        f->sha = nmzp_get_str(it, "sha256");
+        if (!rel_ok(f->rel, 0) || !nmzp_get_int(it, "size", &f->size) || f->size < 0 || !f->sha ||
+            partial_path(proj, rq->u.name, name, f->sha, f->size, f->partial, sizeof f->partial))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\"[%d]: {\"path\" (relative, '/' between names), \"sha256\", "
+                                                   "\"size\"}",
+                            k);
+        for (i = 0; i < nf - 1; i++)
+            if (!strcmp(files[i].rel, f->rel)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\": %s twice", f->rel);
+        if (partial_held(proj, rq->u.name, name, f->sha, f->size) != f->size)
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is not on the server yet (models.import_upload sends it)",
+                            f->rel);
+    }
+    if (import_stage_dir(proj, rq->u.name, name, stage, sizeof stage) || plat_mkdirs(stage))
+        return api_fail(e, NMZP_E_INTERNAL, "cannot make the folder for the import");
+    for (i = 0; i < nf; i++) { /* each file at its path (one file with the bytes of an earlier one: a copy of it) */
+        import_file *f = &files[i];
+        if (join_rel(f->staged, sizeof f->staged, stage, f->rel) || mkdirs_rel(stage, f->rel)) {
+            api_fail(e, NMZP_E_BAD_REQUEST, "%s: a path too long", f->rel);
+            goto out;
+        }
+        for (k = 0; k < i && !(files[k].moved && !strcmp(files[k].sha, f->sha) && files[k].size == f->size); k++) {
+        }
+        if (k < i) {
+            size_t bn;
+            char *b = plat_read_file(files[k].staged, (size_t)f->size + 1, &bn);
+            int bad = !b || plat_write_file(f->staged, b, bn);
+            free(b);
+            if (bad) {
+                api_fail(e, NMZP_E_INTERNAL, "cannot place %s for the import", f->rel);
+                goto out;
+            }
+            continue;
+        }
+        if (plat_rename_replace(f->partial, f->staged)) {
+            api_fail(e, NMZP_E_INTERNAL, "cannot place %s for the import", f->rel);
+            goto out;
+        }
+        f->moved = 1;
+    }
+    if (join_rel(target, sizeof target, stage, rel)) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"import\": a path too long");
+        goto out;
+    }
+    if (nmz_import_ex(&net, target, NULL, NULL, &rep) != NMZ_OK) {
+        snprintf(msg, sizeof msg, "%s", nmz_last_error());
+        unstage(msg, stage);
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "import: %s", msg);
+        goto out;
+    }
+    if (store_put_model(proj, name, &rq->u, save, net, overwrite ? 1 : 0, NULL, NULL, &created, e)) goto out;
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "model");
+    if (store_model_json(proj, name, 1, w, e)) goto out;
+    nmzp_mw_kstr(w, "format", rep.format);
+    nmzp_mw_kstr(w, "architecture", rep.architecture);
+    if (rep.dequantised[0]) nmzp_mw_kstr(w, "dequantised", rep.dequantised);
+    nmzp_mw_kint(w, "params", (long long)nmz_net_param_count(net));
+    nmzp_mw_kint(w, "context", nmz_net_context_length(net));
+    nmzp_mw_kbool(w, "created", created);
+    nmzp_mw_end_map(w);
+    r = 0;
+    log_line(LOG_INFO, "import", "project=%s user=%s model=%s format=%s files=%d", proj, log_quote(rq->u.name), name,
+             rep.format, nf);
+out:
+    for (i = nf - 1; i >= 0; i--) { /* imported: gone; else back where they were, for another try */
+        if (files[i].moved && r != 0) plat_rename_replace(files[i].staged, files[i].partial);
+        else if (files[i].staged[0]) plat_remove(files[i].staged);
+    }
+    for (i = nf - 1; i >= 0; i--) { /* the folders below the stage, deepest first, then the stage */
+        char d[CFG_PATH * 2], *slash;
+        if (!files[i].staged[0]) continue;
+        snprintf(d, sizeof d, "%s", files[i].staged);
+        while ((slash = strrchr(d, '/')) != NULL && strlen(d) > strlen(stage)) {
+            *slash = '\0';
+            plat_rmdir(d);
+        }
+    }
+    plat_rmdir(stage);
+    nmz_net_free(net);
+    return r;
+}
+
 static int op_register_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *path = nmzp_get_str(rq->args, "path"), *format = nmzp_get_str(rq->args, "format");
     int created = 0, overwrite = 0;
@@ -1746,6 +1956,9 @@ static const struct op {
              {"models.set", PERM_TRAIN, 0, op_set, NULL},
              {"datasets.upload", PERM_TRAIN, 1, op_upload_dataset, NULL},
              {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},
+             {"models.import_offset", PERM_TRAIN, 0, op_import_offset, NULL},
+             {"models.import_upload", PERM_TRAIN, 1, op_import_upload, NULL},
+             {"models.import", PERM_TRAIN, 0, op_import, NULL},
              {"datasets.derive", PERM_TRAIN, 1, op_derive_dataset, NULL},
              {"datasets.register", PERM_TRAIN, 0, op_register_dataset, NULL},
              {"datasets.list", PERM_READ, 0, op_list_datasets, NULL},

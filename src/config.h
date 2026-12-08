@@ -32,7 +32,7 @@ typedef struct server_config {
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
     char jobs_dir[CFG_PATH];
     /* [limits] */
-    int max_frame_mb, max_inflight, max_upload_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
+    int max_frame_mb, max_inflight, max_upload_mb, max_import_mb, max_layer_size, max_epochs, max_dataset_memory_mb;
     int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
     /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
     int model_cache_mb, model_cache_idle_minutes;

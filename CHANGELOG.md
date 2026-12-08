@@ -7,6 +7,12 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Imports** (capability `model-import`): `models.import_upload` takes a
+  checkpoint's files by content, resumable as a dataset
+  (`models.import_offset`), and `models.import` places them at the
+  program's relative paths and imports them with the library, storing the
+  model; a failed import keeps the files for another try. `[limits]
+  max_import_mb` (4096; 0 = no imports) bounds each file.
 - **Nothing is deleted by itself unless a setting says so:** `[storage]
   client_model_hours` is removed (an empty `client_model_retention` meant
   `ttl:client_model_hours`; write `ttl:24` instead; a configuration that

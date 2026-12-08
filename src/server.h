@@ -255,6 +255,10 @@ void partial_release(const char *path, const void *owner);
 int partial_read_all(const char *path, long long size, nmzp_buf *out);
 void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size);
 void partial_sweep(long long now); /* older than 24 h: gone */
+/* the SHA-256 (hex) of a partial file's bytes; 0 when it holds exactly size bytes */
+int partial_file_sha(const char *path, long long size, char hex[65]);
+/* models.import: the folder the uploaded files are placed in while they are imported */
+int import_stage_dir(const char *project, const char *who, const char *name, char *out, size_t n);
 
 /* ------------------------------------------------------------- mcache */
 

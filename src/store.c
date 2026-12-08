@@ -1518,6 +1518,37 @@ int partial_read_all(const char *path, long long size, nmzp_buf *out) {
     return 0;
 }
 
+int partial_file_sha(const char *path, long long size, char hex[65]) {
+    char buf[1 << 16];
+    unsigned char d[32];
+    nmzp_sha256 sh;
+    FILE *f;
+    size_t got;
+    long long total = 0;
+    if (!(f = plat_fopen_shared(path, "rb"))) return -1;
+    nmzp_sha256_init(&sh);
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
+        nmzp_sha256_update(&sh, buf, got);
+        total += (long long)got;
+    }
+    fclose(f);
+    nmzp_sha256_final(&sh, d);
+    nmzp_hex(d, 32, hex);
+    return total == size ? 0 : -1;
+}
+
+/* ------------------------------------------------ an import's files */
+
+/* the folder an import's files are placed in while the library reads them: beside the partial files, one per
+ * project, user and model */
+int import_stage_dir(const char *project, const char *who, const char *name, char *out, size_t n) {
+    char dir[CFG_PATH], sub[300];
+    if (!nmzp_name_valid(project) || !nmzp_name_valid(name) || partial_dir(dir, sizeof dir)) return -1;
+    if (!who || !nmzp_name_valid(who)) who = "-";
+    snprintf(sub, sizeof sub, "%s+%s+%s.import", project, who, name);
+    return plat_join(out, n, dir, sub);
+}
+
 static void partial_old(const char *file, void *ud) {
     char dir[CFG_PATH], p[CFG_PATH];
     long long now = *(long long *)ud, t;

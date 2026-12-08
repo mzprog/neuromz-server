@@ -191,7 +191,7 @@ allowed_save, max_model_mb, quota_per_user_mb,
 dataset_retention, model_retention, client_model_retention · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
-max_inflight_per_connection, max_upload_mb, upload_zstd_window_mb,
+max_inflight_per_connection, max_upload_mb, max_import_mb, upload_zstd_window_mb,
 max_dataset_memory_mb, max_layer_size, max_epochs · `[trace]` enabled,
 max_events · `[logging]` level, file, audit_file. Comments start with `#` or
 `;` at the start of a line; after a value only `#` (after a space) starts
@@ -312,6 +312,7 @@ show` prints each value and the level it comes from:
 | `max_queued_jobs` | `[jobs] queue_size` | jobs waiting (per user, per project; the system: the whole queue) |
 | `max_epochs` | `[limits] max_epochs` | epochs of one job |
 | `max_upload_mb` | `[limits] max_upload_mb` | the largest upload |
+| — | `[limits] max_import_mb` | the largest file of an imported model (4096 MiB; 0 = no imports) |
 | — | `[limits] upload_zstd_window_mb` | compressed dataset uploads: the largest zstd window, MiB (128; 0 = plain only) |
 | `gpu_minutes_per_day` | `[jobs] gpu_minutes_per_day` | GPU time per user and per project per day (UTC); over it `auto` runs on the CPU and `cuda` waits; 0 = no budget |
 | `max_keep_alive_minutes` | `[compute] max_keep_alive_minutes` | the longest `keep_alive` a request may ask (240; 0 = unlimited) |

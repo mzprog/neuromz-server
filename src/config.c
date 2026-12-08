@@ -172,6 +172,10 @@ static const key k_keys[] = {
     {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
     {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
+    {"limits", "max_import_mb", T_INT, "4096", 0, 1000000, NULL, F(max_import_mb),
+     "The largest file of a model imported from elsewhere (models.import: safetensors, GGUF, .bin, ONNX), in\n"
+     "MiB; it arrives in chunks and resumes like a dataset. The imported model is also bounded by\n"
+     "max_model_mb. 0 = no imports (the capability model-import is not announced)."},
     {"limits", "upload_zstd_window_mb", T_INT, "128", 0, 2048, NULL, F(upload_zstd_window_mb),
      "Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power\n"
      "of 2 is used, rounded down); each compressed upload being received holds at most this much (or\n"

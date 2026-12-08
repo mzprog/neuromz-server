@@ -37,6 +37,7 @@ typedef struct inflight {
     nmzp_zdec *zd;
     uint64_t wire_max;
     int zd_fail; /* why the decoded bytes could not be kept: 1 another connection resumed it, 2 a write failed */
+    int keep_on_disk; /* models.import_upload: the file stays where it was written (no bytes in memory) */
     struct inflight *next;
 } inflight;
 
@@ -516,11 +517,12 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             const char *proj = nmzp_get_str(v, "project");
             long mb;
             if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
-            mb = settings_int(proj, c->u.name, SET_MAX_UPLOAD_MB);
-            if (mb > g_srv.cfg.max_upload_mb) mb = g_srv.cfg.max_upload_mb;
+            int imp = !strcmp(op, "models.import_upload"); /* a model's files: their own limit */
+            mb = imp ? g_srv.cfg.max_import_mb : settings_int(proj, c->u.name, SET_MAX_UPLOAD_MB);
+            if (!imp && mb > g_srv.cfg.max_upload_mb) mb = g_srv.cfg.max_upload_mb;
             if (size > (long long)mb << 20) {
-            snprintf(msg, sizeof msg, "the file is %.1f MiB; project %s takes at most %ld MiB (max_upload_mb)", size / 1048576.0,
-                     proj, mb);
+            snprintf(msg, sizeof msg, "the file is %.1f MiB; project %s takes at most %ld MiB (%s)", size / 1048576.0,
+                     proj, mb, imp ? "max_import_mb" : "max_upload_mb");
             nmzp_val_free(v);
             send_code(c, h->id, NMZP_E_PAYLOAD_TOO_LARGE, msg, NULL, 0);
             return 0;
@@ -542,10 +544,10 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     f->rq.conn = c;
     f->uploading = stream;
     f->size = (uint64_t)size;
-    if (stream && !strcmp(op, "datasets.upload")) { /* resume, offset, sha256 */
-        int res = 0;
+    if (stream && (!strcmp(op, "datasets.upload") || !strcmp(op, "models.import_upload"))) { /* resume, offset, sha256 */
+        int res = 0, imp = op[0] == 'm';
         nmzp_get_bool(v, "resume", &res);
-        if (res) {
+        if (res || imp) { /* a model's file is always resumable, kept on disk */
             const char *sha = nmzp_get_str(v, "sha256"), *nm = nmzp_get_str(v, "name"), *proj = nmzp_get_str(v, "project");
             long long off = 0, held;
             char pp[CFG_PATH];
@@ -565,11 +567,12 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
                 nmzp_val_free(v);
                 free(f);
                 snprintf(msg, sizeof msg, "the server holds %lld bytes of this upload, not %lld: resume from %lld "
-                         "(datasets.upload_offset)", held, off, held);
+                         "(%s)", held, off, held, imp ? "models.import_offset" : "datasets.upload_offset");
                 send_code(c, h->id, NMZP_E_CONFLICT, msg, NULL, 0);
                 return 0;
             }
             f->resume = 1;
+            f->keep_on_disk = imp;
             snprintf(f->file_sha, sizeof f->file_sha, "%s", sha);
             snprintf(f->project, sizeof f->project, "%s", proj);
             snprintf(f->name, sizeof f->name, "%s", nm);
@@ -760,6 +763,21 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
                 }
             }
         }
+    }
+    if (f->resume && f->keep_on_disk) { /* a model's file: checked where it is, and left there for models.import */
+        char hex[65];
+        int bad;
+        fclose(f->pf);
+        f->pf = NULL;
+        partial_release(f->ppath, f);
+        bad = partial_file_sha(f->ppath, f->total, hex);
+        if (bad || strcmp(hex, f->file_sha)) {
+            partial_remove(f->project, f->u_name, f->name, f->file_sha, f->total);
+            drop_upload(c, f, NMZP_E_INTEGRITY, "the file is not the one the upload named (its size or SHA-256 differs): "
+                                                "upload it again from 0");
+            return 0;
+        }
+        f->resume = 0;
     }
     if (f->resume) { /* the whole file from its bytes on disk, and its SHA-256 */
         nmzp_sha256 sh;
