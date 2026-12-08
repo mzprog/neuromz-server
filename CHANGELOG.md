@@ -21,6 +21,15 @@ speaks has its own number (protocol 1,
   GTX 1660 Ti: 116 to 120 tokens/s per turn, 3.6 s in all, against 27.4 to
   27.9 tokens/s and 14.1 s on the server's CPU (an Intel Core i5-8500),
   which no longer slows down from turn to turn (the library at 216f03e).
+- **Long generations on the GPU keep their speed** for models whose query
+  heads share key/value heads (SmolLM, the Llama family): the library
+  reads the shared heads in the cache instead of copying them out for
+  every token (the library at 9313156). SmolLM-135M `generate` of 2,040
+  tokens on a GTX 1660 Ti: 135.0 to 140.9 tokens/s at the end instead of
+  62.7 to 64.3, 14.6 to 16.2 s instead of 23.2 to 24.9 s, with 848 to
+  850 MiB of GPU memory instead of 1,223 to 1,230 MiB; 512 tokens in 3.7 to
+  3.9 s instead of 4.1 to 4.4 s, a three-turn chat in 6.3 to 6.4 s instead
+  of 6.8 to 7.0 s. The greedy text is the CPU's, byte for byte.
 - **`models.set` takes the training settings by name** (capability
   `training-settings`): `settings`, `{"lr": "0.005", "shuffle": "off"}`,
   each checked by the library and all or nothing; the reply's `training`
