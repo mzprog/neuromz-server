@@ -92,6 +92,8 @@ sharing `jobs_internal.h`.
     available (`NMZ_OPENMP`, ON). With several CPU jobs, set it to cores / `max_concurrent`.
   - `gpu_driver = native | cudnn` (native; `cudnn_path` for cuDNN's directory): the server's jobs
     (MLPs, recurrent nets, Transformers) have no convolution, and cuDNN is a 1 GB dependency.
+  - `max_ram_mb`: the host memory the library may hold for all jobs (its own count of tensors and
+    work space); training that needs more is `out_of_memory` before its first step.
   - `cuda_module`, `max_vram_mb`, `gpu_idle_release_minutes`, `max_keep_alive_minutes`,
     `model_cache_mb`, `model_cache_idle_minutes`: see their topics.
 
@@ -199,8 +201,12 @@ sharing `jobs_internal.h`.
   claims it (see the model queue); a claimed model cannot be deleted or overwritten. A `save=client`
   job on a stored model writes a new model `NAME.jID`, so many may train from one.
 - **`upload_sha256`** is the SHA-256 of the bytes `models.upload` received, kept with that version;
-  every other write clears it. The stored `.nmz` is the library's re-save, so the hash must be the
-  upload's. Clients skip uploading an unchanged file (capability `model-dedupe`).
+  every other write clears it. Clients skip uploading an unchanged file (capability `model-dedupe`).
+- **An upload is checked as it is read, then kept as sent**: the library reads the whole file
+  without holding its values (`nmz_net_load_structure`: layout, every length, the CRC), the
+  description comes from that structure, and the file is moved into place (copied by
+  `nmz_file_copy` when the rename crosses file systems); it is loaded when a request uses it.
+  Uploading GPT-2 small peaks at 8 MB (1.9 GB when it was loaded and re-saved).
 - **`job`** is the training job that wrote the current version (a `save=server` result or a
   `save=client` copy); an upload, `new` or `reinit` clears it; a step or `set` keeps it.
 - **Saved versions are records `MODEL@LABEL`.** A training job given `as` also stores the net under
@@ -241,7 +247,9 @@ sharing `jobs_internal.h`.
   model.
 - **Structure without weights** (capability `model-structure`): `models.download` with
   `"parameters": false` sends the structure (`NMZ_SAVE_STRUCTURE`) from a temporary file, not a
-  whole download for retention (GPT-2 small: 1.1 MiB instead of 476); `models.parameters` streams
+  whole download for retention (GPT-2 small: 1.1 MiB instead of 476); the file is copied without
+  its values (`nmz_file_copy`), never loaded: 5 MB at most for GPT-2 small, as for `"optimizer":
+  false`, describing stored files and restoring a version; `models.parameters` streams
   chosen layers (whole, or the first `max_columns` per row); an unknown layer is `bad_request`.
 - **Resumable downloads:** `models.download`, `jobs.model` and `jobs.output` start at `offset`; the
   head has the whole file's SHA-256.
@@ -611,8 +619,7 @@ The same in every NeuroMZ repository.
 
 ## Not yet done
 
-TLS (an SSH tunnel or VPN meanwhile); lockouts kept across restarts; a precise memory budget while
-building a model (a library hook); per-model access lists; reloading the tokens file without a
+TLS (an SSH tunnel or VPN meanwhile); lockouts kept across restarts; per-model access lists; reloading the tokens file without a
 restart; several GPUs; macOS as a tested platform (it should build: POSIX); a cached model
 structure (a remote `show` of GPT-2 small spends most of its time reading the file); `.nmzd`
 sources for `datasets.derive`.

@@ -668,9 +668,18 @@ static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
             if (store_delete_model(proj, name, &rq->u, 0, w, e)) return -1;
             nmzp_mw_end_map(w);
         } else {
-            if (store_model_file(proj, ver, path, sizeof path, NULL, NULL, e) || work_load(path, &net, e) ||
-                store_put_model(proj, name, &rq->u, storage, net, 1, NULL, sha[0] ? sha : NULL, NULL, e))
+            char copy[CFG_PATH];
+            nmz_status cs;
+            if (store_model_file(proj, ver, path, sizeof path, NULL, NULL, e) || work_load_structure(path, &net, e))
                 goto out;
+            if (temp_path(copy, sizeof copy, "restore") || (cs = nmz_file_copy(path, copy, 0)) != NMZ_OK) {
+                api_fail(e, NMZP_E_INTERNAL, "cannot copy the version %s: %s", ver, nmz_last_error());
+                goto out;
+            }
+            if (store_put_model_file(proj, name, &rq->u, storage, copy, net, 1, sha[0] ? sha : NULL, NULL, e)) {
+                plat_remove(copy);
+                goto out;
+            }
             if (vjob[0]) store_model_set_job(proj, name, vjob); /* made by the job that made the version */
             nmzp_mw_map(w);
             nmzp_mw_key(w, "deleted");
@@ -703,8 +712,10 @@ static int op_upload_model(request *rq, nmzp_mw *w, api_error *e) {
     if (writable_model(name, e)) return -1;
     if (plat_file_size(rq->file) <= 0) return api_fail(e, NMZP_E_BAD_REQUEST, "the stream is the model file (.nmz): it is empty");
     if (file_sha256(rq->file, sha)) return api_fail(e, NMZP_E_INTERNAL, "cannot read the upload");
-    /* sha: the file as sent (a client that has it asks first) */
-    if (!work_load(rq->file, &net, e) && !store_put_model(proj, name, &rq->u, save, net, overwrite, NULL, sha, &created, e)) {
+    /* sha: the file as sent (a client that has it asks first). The file is checked whole as it is read (layout,
+     * sizes, checksum) without holding its values, and stored as it is: loaded when it is used */
+    if (!work_load_structure(rq->file, &net, e) &&
+        !store_put_model_file(proj, name, &rq->u, save, rq->file, net, overwrite, sha, &created, e)) {
         nmzp_mw_map(w);
         nmzp_mw_key(w, "model");
         if (!store_model_json(proj, name, 1, w, e)) {
@@ -727,7 +738,6 @@ static int optimizer_arg(const request *rq, int *with, api_error *e) {
     return 0;
 }
 
-/* a model file to the client: models.download, jobs.model (without the optimizer: re-saved to a temporary file) */
 /* an error of the request itself (its arguments), found before anything was computed: the net is unchanged */
 static int request_error(const api_error *e) {
     return e->code == NMZP_E_BAD_REQUEST || e->code == NMZP_E_INVALID_ARGUMENT;
@@ -743,16 +753,11 @@ static int stream_file(request *rq, const char *path, const char *name, long ver
     nmzp_mw w;
     FILE *f;
     int r;
-    if (!optimizer || structure) {
-        nmz_net *net = NULL;
+    if (!optimizer || structure) { /* the file copied without its state or values, piece by piece: not loaded */
         nmz_status s;
-        if (work_load(path, &net, e)) return 1;
-        if (temp_path(tmp, sizeof tmp, structure ? "structure" : "slim")) {
-            nmz_net_free(net);
+        if (temp_path(tmp, sizeof tmp, structure ? "structure" : "slim"))
             return api_fail(e, NMZP_E_INTERNAL, "the temporary path is too long"), 1;
-        }
-        s = nmz_net_save_ex(net, tmp, structure ? NMZ_SAVE_STRUCTURE : NMZ_SAVE_NO_OPTIMIZER);
-        nmz_net_free(net);
+        s = nmz_file_copy(path, tmp, structure ? NMZ_SAVE_STRUCTURE : NMZ_SAVE_NO_OPTIMIZER);
         if (s != NMZ_OK) {
             plat_remove(tmp);
             return api_lib_fail(e, s, structure ? "saving the model's structure" : "saving the model without its optimizer"), 1;

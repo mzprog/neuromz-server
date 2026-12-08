@@ -176,6 +176,7 @@ int server_run(int service_mode) {
     }
     snprintf(g_srv.default_device, sizeof g_srv.default_device, "%s",
              !strcmp(g_srv.cfg.backend, "auto") ? (g_srv.cuda_usable ? "cuda" : "cpu") : g_srv.cfg.backend);
+    if (g_srv.cfg.max_ram_mb > 0) nmz_memory_limit((size_t)g_srv.cfg.max_ram_mb << 20);
     if (g_srv.cuda_usable && g_srv.cfg.max_vram_mb > 0 && nmz_backend_select_thread("cuda") == NMZ_OK) {
         nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
         nmz_backend_select_thread(NULL);

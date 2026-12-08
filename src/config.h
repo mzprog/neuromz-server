@@ -20,7 +20,7 @@ typedef struct server_config {
     int password_iterations, max_failures, lockout_s, ip_max_failures;
     /* [compute] */
     char backend[8], cpu_kernels[12], gpu_driver[8], cudnn_path[CFG_PATH], cuda_module[CFG_PATH];
-    int cuda_device, cpu_threads, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes;
+    int cuda_device, cpu_threads, max_ram_mb, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes;
     /* [storage] */
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
     int dataset_cache_mb;

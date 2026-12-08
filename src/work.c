@@ -79,6 +79,15 @@ int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *
     return 0;
 }
 
+int work_load_structure(const char *path, nmz_net **out, api_error *e) {
+    nmz_status s = nmz_net_load_structure(out, path); /* every byte checked, no value held */
+    if (s != NMZ_OK) {
+        *out = NULL;
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "not a model file NeuroMZ can read: %s", nmz_last_error());
+    }
+    return 0;
+}
+
 int work_load(const char *path, nmz_net **out, api_error *e) {
     nmz_status s = nmz_net_load(out, path); /* measured first: refused before it is read when it does not fit */
     if (s != NMZ_OK) {

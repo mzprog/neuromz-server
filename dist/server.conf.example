@@ -127,6 +127,11 @@ cuda_device = 0
 # 0..1024
 cpu_threads = 0
 
+# Host memory the library may hold for all jobs together (tensors, work space), in MiB; 0 = what the
+# system has available. Work that needs more is refused with out_of_memory before it starts.
+# 0..100000000
+max_ram_mb = 0
+
 # GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.
 # A job that does not fit waits for the others, then fails cleanly if it still does not.
 # 0..10000000

@@ -195,6 +195,10 @@ void store_model_downloaded(const char *project, const char *name, long version)
  * changed in place, no new version (models.step and models.set). For a
  * job, busy_job is the job (or request) that may write a busy model. */
 /* upload_sha: the SHA-256 (hex) of the uploaded file the model now is, NULL when training or `new` made it */
+/* a checked model file (an upload, a version's copy) stored as it is, moved there; structure: its
+ * nmz_net_load_structure, for the description */
+int store_put_model_file(const char *project, const char *name, const user *u, const char *storage, const char *from,
+                         nmz_net *structure, int replace, const char *upload_sha, int *created, api_error *e);
 int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
                     const char *busy_job, const char *upload_sha, int *created, api_error *e);
 /* name, and with all its saved versions too; w (optional) gets the array of the names deleted */
@@ -336,6 +340,9 @@ void work_project(const char *project);
 /* nmz_model_new for the server: explanation lines into w (an array) */
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e);
 int work_load(const char *path, nmz_net **out, api_error *e);
+/* a model file read whole and checked (layout, sizes, checksum) as its structure: no value held, so the memory
+ * does not grow with the model (to describe it, to check an upload) */
+int work_load_structure(const char *path, nmz_net **out, api_error *e);
 /* load a dataset for a net (CSV inputs from the net, text with its vocabulary) */
 int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out,
               api_error *e);

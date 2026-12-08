@@ -7,6 +7,24 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Uploads are checked as they arrive, not loaded:** `models.upload` reads
+  the file once — its layout, every size, its checksum — without holding its
+  values, and keeps it as it was sent; it is loaded when it is used. A
+  broken file is still refused, saying why. Uploading GPT-2: a peak of 8 MB
+  instead of 1.9 GB.
+- **A model's structure and its slim file without loading it:**
+  `models.download` with `parameters: false` (every remote `show`) or
+  `optimizer: false` (`save --no-optimizer`) copies the stored file without
+  the values or the optimizer's state; describing stored files and restoring
+  a version do too. GPT-2: a peak of 5 MB instead of 1.9 GB each time.
+- **`[compute] max_ram_mb`:** the host memory the library may hold for all
+  jobs together (0: what the system has available).
+- **Training that does not fit is refused before it starts:** the library
+  works out a job's memory exactly (each layer's buffers, the activations,
+  the backend's work space); the job fails with `out_of_memory`, saying what
+  it needs and what is available, the model's file is unchanged and the
+  server keeps running.
+
 - **Trace views made here** (capability `trace-views`): `models.trace` and
   `models.step` with `view` make the program's pass from its sample and
   answer the lines its views print (the library's `nmz_explain_trace`), not

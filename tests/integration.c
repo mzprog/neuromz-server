@@ -2528,6 +2528,64 @@ static void t_cpu_threads(void) {
     CHECK(cpu_threads_now() == t0, "the default thread count again");
 }
 
+static int download_to(const char *name, int params, nmzp_buf *file, nmzp_val **head);
+
+/* [compute] max_ram_mb caps the library's host memory: training that needs more is refused with out_of_memory before
+ * its first step, the model's file is as it was, the server keeps running; with the memory back, the same job
+ * trains */
+static void t_memory_cap(void) {
+    nmzp_buf before, after;
+    nmzp_val *v = NULL, *head = NULL;
+    req r;
+    char id[24];
+    int i;
+    nmzp_buf_init(&before);
+    nmzp_buf_init(&after);
+    proc_stop(&g_proc);
+    CHECK(start_server("compute.max_ram_mb", "1") == 0, "the server starts with max_ram_mb 1");
+    mc_create("it-cap", "2", "2048:relu", "1", NULL); /* 25 thousand weights: 0.4 MiB with Adam's two moments */
+    CHECK(download_to("it-cap", 1, &before, &head) == 0, "download it-cap");
+    nmzp_val_free(head);
+    head = NULL;
+    for (i = 0; i < 2; i++) {
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-cap");
+        nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+        nmzp_mw_kstr(&r.w, "device", "cpu");
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_kint(&r.w, "batch", 400); /* 400 rows of 2048 activations, their gradients: 6 MiB */
+        nmzp_mw_kint(&r.w, "target_loss", 0);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job larger than max_ram_mb");
+        v = id[0] ? job_end(id) : NULL;
+        if (i == 0) {
+            const char *m = v ? nmzp_get_str(nmzp_get(v, "error"), "message") : NULL;
+            CHECK(v && !strcmp(nmzp_get_str(v, "state"), "failed") &&
+                      !strcmp(nmzp_get_str(nmzp_get(v, "error"), "name") ? nmzp_get_str(nmzp_get(v, "error"), "name") : "",
+                              "out_of_memory") &&
+                      m && strstr(m, "smaller batch"),
+                  "a job that needs more than max_ram_mb fails with out_of_memory: %s", m ? m : "?");
+            CHECK(server_alive(), "the server is still up");
+            CHECK(download_to("it-cap", 1, &after, &head) == 0 && after.len == before.len &&
+                      !memcmp(after.data, before.data, before.len),
+                  "the model's file is as it was");
+            nmzp_val_free(head);
+            head = NULL;
+            proc_stop(&g_proc);
+            CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+        } else {
+            CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "with the memory back, the same job trains: %s",
+                  v && nmzp_get_str(v, "state") ? nmzp_get_str(v, "state") : "?");
+        }
+        nmzp_val_free(v);
+        v = NULL;
+    }
+    nmzp_buf_free(&before);
+    nmzp_buf_free(&after);
+}
+
 /* a model described without its weights: models.download "parameters": false gives the structure
  * (a structure-only net with the same layers and shapes, far smaller than the file), and
  * models.parameters the values of chosen layers, whole or their first columns: equal to the file's */
@@ -4055,6 +4113,7 @@ int main(int argc, char **argv) {
     t_hold_limits();
     t_stop_preparing();
     t_cpu_threads();
+    t_memory_cap();
     t_log();
     t_fuzz();
     t_structure();

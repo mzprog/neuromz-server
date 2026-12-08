@@ -322,7 +322,7 @@ static unsigned char *members_of(nmz_net *net, int full, size_t *n) {
 static int describe_file(const char *path, mrec *m) {
     nmz_net *net = NULL;
     api_error e;
-    if (work_load(path, &net, &e)) return -1;
+    if (work_load_structure(path, &net, &e)) return -1; /* read whole, no values held */
     free(m->desc);
     free(m->desc_short);
     m->desc = members_of(net, 1, &m->desc_n);
@@ -471,7 +471,7 @@ static void adopt_model(const char *file, void *ud) {
     memcpy(name, file, n);
     name[n] = '\0';
     if (!store_model_name_valid(name) || find_model(sc->project, name)) return;
-    if (plat_join(path, sizeof path, sc->dir, file) || work_load(path, &net, &e)) return;
+    if (plat_join(path, sizeof path, sc->dir, file) || work_load_structure(path, &net, &e)) return;
     if ((m = calloc(1, sizeof *m)) != NULL) {
         snprintf(m->project, sizeof m->project, "%s", sc->project);
         snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
@@ -777,8 +777,11 @@ int store_model_name_valid(const char *s) {
     return nmzp_name_valid(base) && nmzp_name_valid(at + 1);
 }
 
-int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
-                    const char *busy_job, const char *upload_sha, int *created, api_error *e) {
+/* net: written to the new file; or from: a checked model file moved (or, on another file system, copied) there,
+ * net then being its structure (nmz_net_load_structure), for the description */
+static int put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net,
+                     const char *from, int replace, const char *busy_job, const char *upload_sha, int *created,
+                     api_error *e) {
     char tmp[CFG_PATH], final[CFG_PATH], tname[160], dir[CFG_PATH];
     unsigned char *desc = NULL, *desc_short = NULL;
     size_t desc_n = 0, desc_short_n = 0;
@@ -802,9 +805,10 @@ int store_put_model(const char *project, const char *name, const user *u, const 
     if (model_dir(&probe, dir, sizeof dir) || plat_join(tmp, sizeof tmp, dir, tname) || model_path(&probe, final, sizeof final))
         return api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
     if (plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
-    if ((s = nmz_net_save(net, tmp)) != NMZ_OK) {
+    if (from ? plat_rename_replace(from, tmp) && (s = nmz_file_copy(from, tmp, 0)) != NMZ_OK
+             : (s = nmz_net_save(net, tmp)) != NMZ_OK) {
         plat_remove(tmp);
-        return api_lib_fail(e, s, "saving the model");
+        return api_lib_fail(e, s, "storing the model");
     }
     size = plat_file_size(tmp);
     desc = members_of(net, 1, &desc_n);
@@ -890,6 +894,16 @@ int store_put_model(const char *project, const char *name, const user *u, const 
     free(desc);
     free(desc_short);
     return r;
+}
+
+int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
+                    const char *busy_job, const char *upload_sha, int *created, api_error *e) {
+    return put_model(project, name, u, storage, net, NULL, replace, busy_job, upload_sha, created, e);
+}
+
+int store_put_model_file(const char *project, const char *name, const user *u, const char *storage, const char *from,
+                         nmz_net *structure, int replace, const char *upload_sha, int *created, api_error *e) {
+    return put_model(project, name, u, storage, structure, from, replace, NULL, upload_sha, created, e);
 }
 
 /* the job that made a model under another name (save=client: NAME.jID) */

@@ -93,6 +93,9 @@ static const key k_keys[] = {
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),
      "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set); 0 = OpenMP's default\n"
      "(OMP_NUM_THREADS when the server was started with it, else every core)."},
+    {"compute", "max_ram_mb", T_INT, "0", 0, 100000000, NULL, F(max_ram_mb),
+     "Host memory the library may hold for all jobs together (tensors, work space), in MiB; 0 = what the\n"
+     "system has available. Work that needs more is refused with out_of_memory before it starts."},
     {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
      "A job that does not fit waits for the others, then fails cleanly if it still does not."},
