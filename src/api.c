@@ -251,6 +251,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "generate-settings"); /* a text model's length, temperature, end: models.set, models.generate; new text's
                                           * syntax; models.create "line" */
     nmzp_mw_str(w, "hold-limits"); /* max_held_per_user; held jobs count against max_queued_jobs; batches.create jobs */
+    nmzp_mw_str(w, "training-settings"); /* models.set "settings" by name; its reply's "training" */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
         nmzp_mw_str(w, "projects");
@@ -1177,8 +1178,36 @@ static int set_generation(nmz_net *net, const nmzp_val *a, api_error *e) {
     return 0;
 }
 
-/* models.set: the training settings stored with the model ("options" or "args", as models.create) and
- * "normalize"; the current version, in place */
+/* models.set's "settings": {"lr": "0.005", ...}, the training settings by name as `set` takes them (the library's
+ * nmz_net_set_train_setting); all or nothing (the caller frees the net on an error) */
+static int set_training(nmz_net *net, const nmzp_val *m, api_error *e) {
+    size_t k;
+    if (!m || m->type != NMZP_MAP || !m->n)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"settings\" is a map of training settings, e.g. {\"lr\": \"0.005\"}");
+    for (k = 0; k < m->n; k++) {
+        const char *v = nmzp_str(m->items[k]);
+        if (!v) return api_fail(e, NMZP_E_BAD_REQUEST, "\"settings\": the value of \"%s\" is a str", m->items[k]->key);
+        if (nmz_net_set_train_setting(net, m->items[k]->key, v) != NMZ_OK)
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
+    }
+    return 0;
+}
+
+/* the reply's "training": every training setting, as `set` writes it */
+static void training_json(nmzp_mw *w, const nmz_net *net) {
+    int i;
+    char v[256];
+    nmzp_mw_key(w, "training");
+    nmzp_mw_map(w);
+    for (i = 0; i < nmz_train_setting_count(); i++) {
+        nmz_net_train_setting(net, i, v, sizeof v);
+        nmzp_mw_kstr(w, nmz_train_setting_name(i), v);
+    }
+    nmzp_mw_end_map(w);
+}
+
+/* models.set: the training settings stored with the model ("settings" by name, or "options"/"args" as
+ * models.create), "normalize" and a text model's generation settings; the current version, in place */
 static int op_set(request *rq, nmzp_mw *w, api_error *e) {
     char path[CFG_PATH], proj[65], storage[8], claim[48], cfg[512];
     nmz_net *net = NULL;
@@ -1190,27 +1219,31 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
     if (writable_model(name, e)) return -1;
     int gen = !nmzp_is_nil(nmzp_get(rq->args, "length")) || !nmzp_is_nil(nmzp_get(rq->args, "temperature")) ||
               !nmzp_is_nil(nmzp_get(rq->args, "end"));
-    if (!nmzp_get(rq->args, "options") && !nmzp_get(rq->args, "args") && !norm && !gen)
-        return api_fail(e, NMZP_E_BAD_REQUEST,
-                        "\"options\" (or \"args\"), \"normalize\", or \"length\", \"temperature\", \"end\": what to set");
+    const nmzp_val *settings = nmzp_get(rq->args, "settings");
+    if (!nmzp_get(rq->args, "options") && !nmzp_get(rq->args, "args") && !settings && !norm && !gen)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"settings\" (or \"options\", \"args\"), \"normalize\", or "
+                                               "\"length\", \"temperature\", \"end\": what to set");
     if (change_begin(proj, name, "set", claim, e)) return -1;
     if (!work_load(path, &net, e)) {
         nmz_train_opts o = *nmz_net_train_config(net);
         nmz_norm n = NMZ_NORM_NONE;
-        if ((nmzp_get(rq->args, "options") || nmzp_get(rq->args, "args")) && work_options(rq->args, &o, e)) {
+        int bad = (nmzp_get(rq->args, "options") || nmzp_get(rq->args, "args")) && work_options(rq->args, &o, e);
+        if (!bad) *nmz_net_train_config(net) = o; /* then the settings by name */
+        if (bad || (settings && set_training(net, settings, e))) {
             /* the library's message */
         } else if (norm && (nmz_norm_parse(norm, &n) != NMZ_OK || nmz_net_set_normalization(net, n) != NMZ_OK)) {
             api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
         } else if (gen && set_generation(net, rq->args, e)) {
             /* the message */
         } else {
-            *nmz_net_train_config(net) = o;
+            o = *nmz_net_train_config(net);
             if (!store_put_model(proj, name, &rq->u, storage, net, 3, claim, NULL, NULL, e)) {
                 nmz_train_describe(&o, cfg, sizeof cfg);
                 nmzp_mw_map(w);
                 nmzp_mw_key(w, "model");
                 if (!store_model_json(proj, name, 1, w, e)) {
                     nmzp_mw_kstr(w, "config", cfg);
+                    training_json(w, net);
                     if (norm) nmzp_mw_kstr(w, "normalize", nmz_norm_name(n));
                     if (gen) {
                         nmzp_mw_key(w, "generate");

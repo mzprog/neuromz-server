@@ -7,6 +7,10 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **`models.set` takes the training settings by name** (capability
+  `training-settings`): `settings`, `{"lr": "0.005", "shuffle": "off"}`,
+  each checked by the library and all or nothing; the reply's `training`
+  lists every setting.
 - **No presets on the server:** they are files of the program, which sends
   their arguments; `models.create` with `preset` (or `--preset` in `args`)
   is refused with a message that says so, and `server.capabilities` no
