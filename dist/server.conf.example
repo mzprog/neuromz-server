@@ -298,8 +298,8 @@ max_epochs = 10000
 [chat]
 
 # Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its
-# attention cache between turns, on the CPU. 0 = no chat sessions (the capability chat is not
-# announced).
+# attention cache between turns on its device (one on the GPU keeps the GPU until it ends).
+# 0 = no chat sessions (the capability chat is not announced).
 # 0..1000
 sessions_per_user = 4
 

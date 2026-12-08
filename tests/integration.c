@@ -3057,6 +3057,159 @@ static const nmzp_val *cuda_item(nmzp_val **all) {
 
 static int same_str(const char *a, const char *b) { return (!a && !b) || (a && b && !strcmp(a, b)); }
 
+/* ------------------------------------------------ chat on the GPU */
+
+/* one request on the chat connection c (a session belongs to its connection): 0 = answered (*v) */
+static int chat_call(nmzp_client *c, req *r, nmzp_val **v, nmzp_error *e) {
+    int rc;
+    nmzp_mw_end_map(&r->w);
+    rc = nmzp_call(c, &r->b, v, e);
+    nmzp_buf_free(&r->b);
+    return rc;
+}
+
+/* holding.sessions of the cuda backend, -1 when it is not there */
+static long long gpu_sessions(void) {
+    nmzp_val *all = NULL;
+    const nmzp_val *cu = cuda_item(&all);
+    long long n = -1;
+    if (!cu || !nmzp_get_int(nmzp_get(cu, "holding"), "sessions", &n)) n = -1;
+    nmzp_val_free(all);
+    return n;
+}
+
+/* a chat turn on c: the answer's bytes into got, the head's device into dev, END's reused and cached */
+static int chat_turn(nmzp_client *c, const char *sid, const char *prime, nmzp_buf *got, char *dev, size_t dn,
+                     long long *reused, long long *cached) {
+    req r;
+    nmzp_val *head = NULL, *end = NULL;
+    nmzp_error e;
+    int rc;
+    begin(&r, "chat.turn");
+    nmzp_mw_kstr(&r.w, "session", sid);
+    nmzp_mw_kstr(&r.w, "prime", prime);
+    nmzp_mw_kint(&r.w, "length", 24);
+    nmzp_mw_kint(&r.w, "seed", 3);
+    nmzp_mw_end_map(&r.w);
+    memset(&e, 0, sizeof e);
+    rc = nmzp_call_download_end(c, &r.b, &head, nmzp_write_to_buf, got, &end, &e);
+    nmzp_buf_free(&r.b);
+    CHECK(rc == 0, "chat.turn: %s", e.message);
+    snprintf(dev, dn, "%s", head && nmzp_get_str(head, "device") ? nmzp_get_str(head, "device") : "");
+    if (!nmzp_get_int(end, "reused", reused)) *reused = -1;
+    if (!nmzp_get_int(end, "cached", cached)) *cached = -1;
+    nmzp_val_free(head);
+    nmzp_val_free(end);
+    return rc;
+}
+
+static double gpu_used_mb(void);
+
+/* A chat session on the GPU: chat.open with device cuda says so, its turns stream from the GPU with the model and
+ * the attention cache kept there between turns (the library's GPU memory grows at the first turn, stays through the
+ * second, which reuses the first's positions, and drops at chat.close), holding.sessions counts it and
+ * server.release is conflict while it is open; its end frees it (sessions 0). A session on the CPU beside it
+ * answers the same turns (device cpu) and does not hold the GPU. */
+static void t_gpu_chat(void) {
+    static const char *const devs[2] = {"cuda", "cpu"};
+    char *text = malloc(20000);
+    size_t w = 0;
+    int d, i;
+    req r;
+    CHECK(text != NULL, "out of memory");
+    if (!text) return;
+    for (i = 0; w < 18000; i++)
+        w += (size_t)snprintf(text + w, 20000 - w, "the cat sat on the mat and the dog ate the bone while the bird sang. ");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-chat-prose", "text", text, w, NULL), "ok"), "upload prose");
+    free(text);
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-chat");
+    text_layers(&r, k_prose_gpt);
+    nmzp_mw_kstr(&r.w, "dataset", "it-chat-prose");
+    nmzp_mw_kint(&r.w, "seed", 5);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "a character Transformer to chat with");
+    begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", "it-chat");
+    nmzp_mw_kstr(&r.w, "chat_user", "the cat sang ");
+    nmzp_mw_kstr(&r.w, "chat_agent", "the dog sang ");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "its chat format");
+    for (d = 0; d < 2; d++) {
+        nmzp_client c;
+        nmzp_val *v = NULL;
+        nmzp_error e;
+        nmzp_buf got;
+        char sid[40] = "", dev[8] = "";
+        long long reused = -1, cached = -1, reused2 = -1, cached2 = -1;
+        double mb[4] = {-1, -1, -1, -1}; /* the library's GPU memory: opened, after each turn, closed */
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        snprintf(c.name, sizeof c.name, "server_it");
+        c.timeout_ms = 120000;
+        begin(&r, "chat.open");
+        nmzp_mw_kstr(&r.w, "name", "it-chat");
+        nmzp_mw_kstr(&r.w, "device", devs[d]);
+        CHECK(chat_call(&c, &r, &v, &e) == 0 && nmzp_get_str(v, "session") && nmzp_get_str(v, "device") &&
+                  !strcmp(nmzp_get_str(v, "device"), devs[d]),
+              "chat.open on %s: the session says so", devs[d]);
+        if (v && nmzp_get_str(v, "session")) snprintf(sid, sizeof sid, "%s", nmzp_get_str(v, "session"));
+        nmzp_val_free(v);
+        CHECK(gpu_sessions() == (d == 0), "holding.sessions %lld with a session on %s", gpu_sessions(), devs[d]);
+        mb[0] = gpu_used_mb();
+        nmzp_buf_init(&got);
+        chat_turn(&c, sid, "the cat sang a bone the dog sang ", &got, dev, sizeof dev, &reused, &cached);
+        CHECK(!strcmp(dev, devs[d]) && got.len > 0 && reused == 0 && cached > 32,
+              "the first turn on %s (device %s): %lu bytes, %lld positions reused, %lld cached", devs[d], dev,
+              (unsigned long)got.len, reused, cached);
+        nmzp_buf_free(&got);
+        mb[1] = gpu_used_mb();
+        nmzp_buf_init(&got);
+        chat_turn(&c, sid, "the cat sang a bone the dog sang the mat the cat sang the bird the dog sang ", &got, dev,
+                  sizeof dev, &reused2, &cached2);
+        CHECK(!strcmp(dev, devs[d]) && reused2 >= 32,
+              "the second turn on %s takes the first's positions from the cache (%lld reused, %lld cached)", devs[d],
+              reused2, cached2);
+        nmzp_buf_free(&got);
+        mb[2] = gpu_used_mb();
+        if (d == 0) {
+            begin(&r, "server.release");
+            CHECK(!strcmp(result(g_admin, &r), "conflict"), "server.release while a chat session holds the GPU: conflict");
+        }
+        begin(&r, "chat.close");
+        nmzp_mw_kstr(&r.w, "session", sid);
+        CHECK(chat_call(&c, &r, &v, &e) == 0, "chat.close: %s", e.message);
+        nmzp_val_free(v);
+        CHECK(gpu_sessions() == 0, "holding.sessions %lld after chat.close", gpu_sessions());
+        mb[3] = gpu_used_mb();
+        if (d == 0) {
+            CHECK(mb[0] >= 0 && mb[1] > mb[0] && mb[2] >= mb[1] && mb[3] < mb[2],
+                  "the session's model and cache stay on the GPU between turns and leave at chat.close: library GPU "
+                  "memory %.3f MiB opened, %.3f and %.3f after the turns, %.3f closed",
+                  mb[0], mb[1], mb[2], mb[3]);
+            printf("gpu chat: library GPU memory %.3f MiB opened, %.3f after the first turn, %.3f after the second (%lld "
+                   "of %lld positions reused), %.3f after chat.close\n",
+                   mb[0], mb[1], mb[2], reused2, cached2, mb[3]);
+        }
+        nmzp_client_close(&c);
+    }
+    { /* a session ends with its connection too, and gives the GPU back to the count */
+        nmzp_client c;
+        nmzp_val *v = NULL;
+        nmzp_error e;
+        int k;
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        snprintf(c.name, sizeof c.name, "server_it");
+        begin(&r, "chat.open");
+        nmzp_mw_kstr(&r.w, "name", "it-chat");
+        nmzp_mw_kstr(&r.w, "device", "cuda");
+        CHECK(chat_call(&c, &r, &v, &e) == 0, "chat.open on cuda again: %s", e.message);
+        nmzp_val_free(v);
+        CHECK(gpu_sessions() == 1, "one session holds the GPU (%lld)", gpu_sessions());
+        nmzp_client_close(&c);
+        for (k = 0; k < 100 && gpu_sessions() != 0; k++) nmzp_sleep_ms(50);
+        CHECK(gpu_sessions() == 0, "its connection closed: holding.sessions %lld", gpu_sessions());
+    }
+}
+
 /* After a release, server.capabilities answered without gpu_driver, cudnn and cudnn_reason: `show device`
  * lost its driver line whenever the GPU was idle. Now the released answer has them, equal to the live
  * answer before the release, and the GPU stays released (memory_free_mb nil: nothing was asked of it). */
@@ -3801,6 +3954,7 @@ int main(int argc, char **argv) {
             t_gpu_cache();
             t_gpu_job_peaks();
             t_gpu_stages();
+            t_gpu_chat();
             t_gpu_released();
         }
         proc_stop(&g_proc);

@@ -339,9 +339,12 @@ void work_prepared_start(const char *job_id);
 /* the model's description: the members of the model object that come
  * from the net (params, layers, config, ...), written into w */
 void work_describe(nmz_net *net, int full, nmzp_mw *w);
-/* select the device for this thread: "auto", "cpu", "cuda" -> the one used */
+/* select the device for this thread: "auto", "cpu", "cuda" -> the one used; work_device_resolve only says which
+ * (NULL or "": the server's [compute] backend) */
 int work_device(const char *requested, char *used, size_t n, api_error *e);
+int work_device_resolve(const char *requested, char *used, size_t n, api_error *e);
 int work_gpu_driver(const nmzp_val *req, api_error *e); /* the request's gpu_driver for this thread */
+int work_gpu_driver_parse(const nmzp_val *req, int *driver, api_error *e); /* ... as a value, -1: none */
 void work_device_done(void);
 void work_gpu_note(const char *after, int always); /* the per-thread GPU states in the log */
 /* GPU idle release: keep_alive of a request (seconds, -1 none given),
@@ -349,6 +352,8 @@ void work_gpu_note(const char *after, int always); /* the per-thread GPU states 
 int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e);
 void work_device_keep(long seconds);
 void work_gpu_idle_check(void);
+/* a chat session opened on the GPU (+1) or ended there (-1): while any is open the GPU is not released */
+void work_gpu_hold(int delta);
 int work_gpu_release(size_t *freed, size_t *held, api_error *e);
 void work_gpu_remember_cc(int major, int minor); /* the compute capability, kept across releases */
 int work_gpu_state(nmzp_mw *w, nmz_device_info *snap);
@@ -363,12 +368,16 @@ int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void 
 int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
                    void *arg, int *reused, int *cached, api_error *e);
 
-/* chat.c: chat sessions (capability chat): a text model and its generation session kept for one connection.
- * chat_open takes the net (on success); chat_take marks a session busy and gives its net and session (NULL with
- * the error set), chat_give_back ends the turn; a session ends with chat_close, its connection's end
- * (chat_conn_closed) or [chat] idle_minutes unused (chat_sweep) */
+/* chat.c: chat sessions (capability chat): a text model and its generation session kept for one connection, on
+ * a device ("cpu", "cuda": chat_device) with a GPU driver (chat_driver, -1: the server's). chat_open takes the net
+ * (on success); chat_take marks a session busy and gives its net and session (NULL with the error set),
+ * chat_give_back ends the turn; a session ends with chat_close, its connection's end (chat_conn_closed) or
+ * [chat] idle_minutes unused (chat_sweep) */
 typedef struct chat_session chat_session;
-int chat_open(const char *conn, const char *owner, nmz_net *net, char *id, size_t idn, api_error *e);
+int chat_open(const char *conn, const char *owner, nmz_net *net, const char *device, int driver, char *id, size_t idn,
+              api_error *e);
+const char *chat_device(const chat_session *s);
+int chat_driver(const chat_session *s);
 chat_session *chat_take(const char *id, const char *conn, nmz_net **net, nmz_gen_session **gen, api_error *e);
 void chat_give_back(chat_session *s);
 int chat_close(const char *id, const char *conn, api_error *e);

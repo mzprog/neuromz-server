@@ -190,8 +190,8 @@ static const key k_keys[] = {
      "The most epochs a job may run (its own options and the model's stored configuration)."},
     {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
      "Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its\n"
-     "attention cache between turns, on the CPU. 0 = no chat sessions (the capability chat is not\n"
-     "announced)."},
+     "attention cache between turns on its device (one on the GPU keeps the GPU until it ends).\n"
+     "0 = no chat sessions (the capability chat is not announced)."},
     {"chat", "idle_minutes", T_INT, "15", 0, 100000, NULL, F(chat_idle_minutes),
      "A chat session unused this many minutes ends (its connection closing ends it too); 0 = only\n"
      "chat.close or the connection's end."},

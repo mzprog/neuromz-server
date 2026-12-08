@@ -1,8 +1,10 @@
 /* chat.c — chat sessions (capability chat, PROTOCOL §12.5): a text model loaded for one connection with its
  * generation session (the KV cache), kept between turns so a turn encodes only its new text. A session ends with
  * chat.close, when its connection closes, or after [chat] idle_minutes unused; a user has at most
- * [chat] sessions_per_user at once. Sessions compute on the CPU. The table holds the sessions; a turn takes its
- * session out of it (busy) while it generates, so closing one waits for nothing and frees nothing in use. */
+ * [chat] sessions_per_user at once. A session computes on the device chat.open chose, where its model and cache
+ * stay between turns; one on the GPU holds the GPU until it ends (work_gpu_hold: no idle release meanwhile). The
+ * table holds the sessions; a turn takes its session out of it (busy) while it generates, so closing one waits for
+ * nothing and frees nothing in use. */
 #include "server.h"
 
 #include <stdlib.h>
@@ -10,6 +12,9 @@
 
 typedef struct chat_session {
     char id[33], conn[24], user[64];
+    char device[8]; /* "cpu" or "cuda": every turn computes there */
+    int driver;     /* the GPU driver chat.open asked for (nmz_gpu_driver), -1: the server's */
+    int holds_gpu;  /* counted in work_gpu_hold until it is freed */
     nmz_net *net;
     nmz_gen_session *gen;
     double last;  /* when it was last used (nmzp_clock) */
@@ -24,7 +29,8 @@ static plat_mutex g_cmu = PLAT_MUTEX_INIT;
 static void session_free(chat_session *s) {
     if (!s) return;
     nmz_gen_session_free(s->gen);
-    nmz_net_free(s->net);
+    nmz_net_free(s->net); /* its device memory too: tensors free through their own backend, on any thread */
+    if (s->holds_gpu) work_gpu_hold(-1);
     free(s);
 }
 
@@ -35,7 +41,8 @@ static chat_session *take_at(int i) {
     return s;
 }
 
-int chat_open(const char *conn, const char *owner, nmz_net *net, char *id, size_t idn, api_error *e) {
+int chat_open(const char *conn, const char *owner, nmz_net *net, const char *device, int driver, char *id, size_t idn,
+              api_error *e) {
     chat_session *s;
     unsigned char r[16];
     int i, mine = 0, limit = g_srv.cfg.chat_sessions_per_user;
@@ -45,6 +52,8 @@ int chat_open(const char *conn, const char *owner, nmz_net *net, char *id, size_
         return api_fail(e, NMZP_E_INTERNAL, "chat: %s", nmz_last_error());
     }
     s->net = net;
+    snprintf(s->device, sizeof s->device, "%s", device);
+    s->driver = driver;
     nmzp_random(r, sizeof r);
     nmzp_hex(r, sizeof r, s->id);
     snprintf(s->conn, sizeof s->conn, "%s", conn);
@@ -74,9 +83,14 @@ int chat_open(const char *conn, const char *owner, nmz_net *net, char *id, size_
         g_capchats = cap;
     }
     g_chats[g_nchats++] = s;
+    if (!strcmp(device, "cuda")) { /* counted before anything can close it */
+        s->holds_gpu = 1;
+        work_gpu_hold(1);
+    }
     plat_unlock(&g_cmu);
     snprintf(id, idn, "%s", s->id);
-    log_line(LOG_INFO, "chat", "session=%s user=%s chat=%s message=%s", conn, log_quote(owner), s->id, log_quote("opened"));
+    log_line(LOG_INFO, "chat", "session=%s user=%s chat=%s device=%s message=%s", conn, log_quote(owner), s->id, device,
+             log_quote("opened"));
     return 0;
 }
 
@@ -107,6 +121,9 @@ chat_session *chat_take(const char *id, const char *conn, nmz_net **net, nmz_gen
     plat_unlock(&g_cmu);
     return s;
 }
+
+const char *chat_device(const chat_session *s) { return s->device; } /* set once, at chat.open */
+int chat_driver(const chat_session *s) { return s->driver; }
 
 void chat_give_back(chat_session *s) {
     int closed;

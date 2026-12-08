@@ -1007,12 +1007,16 @@ static int op_generate_stream(request *rq, api_error *e) {
 }
 
 /* chat.open: the model loaded for this connection with its generation session (chat.c); a text model with its
- * chat format */
+ * chat format. Its turns compute on `device` (the server's default without it), where the model and its cache
+ * stay */
 static int op_chat_open(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], proj[65], id[40];
-    const char *name;
+    char path[CFG_PATH], proj[65], id[40], used[8];
+    const char *name, *device = nmzp_get_str(rq->args, "device");
     nmz_net *net = NULL;
-    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+    int driver;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e)) return -1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str");
+    if (work_device_resolve(device, used, sizeof used, e) || work_gpu_driver_parse(rq->args, &driver, e) ||
         store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_load(path, &net, e))
         return -1;
     if ((!nmz_net_vocab(net) && !nmz_net_tokenizer(net)) || !nmz_net_is_sequence(net)) {
@@ -1029,13 +1033,13 @@ static int op_chat_open(request *rq, nmzp_mw *w, api_error *e) {
         nmz_net_free(net);
         return api_fail(e, NMZP_E_FORBIDDEN, "chat sessions are off on this server ([chat] sessions_per_user = 0)");
     }
-    if (chat_open(rq->session, rq->u.name, net, id, sizeof id, e)) {
+    if (chat_open(rq->session, rq->u.name, net, used, driver, id, sizeof id, e)) {
         nmz_net_free(net);
         return -1;
     }
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "session", id);
-    nmzp_mw_kstr(w, "device", "cpu");
+    nmzp_mw_kstr(w, "device", used);
     nmzp_mw_kint(w, "idle_minutes", g_srv.cfg.chat_idle_minutes);
     nmzp_mw_end_map(w);
     return 0;
@@ -1056,10 +1060,11 @@ static int op_chat_turn(request *rq, api_error *e) {
     nmzp_sha256_init(&gs.sha);
     if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one chat.open returned"), 1;
     if (!(cs = chat_take(sid, rq->session, &net, &gen, e))) return 1;
-    if (work_device("cpu", gs.used, sizeof gs.used, e)) {
+    if (work_device(chat_device(cs), gs.used, sizeof gs.used, e)) { /* where its model and cache are */
         chat_give_back(cs);
         return 1;
     }
+    nmz_gpu_driver_set_thread(chat_driver(cs)); /* (work_device_done puts the server's back) */
     r = gen_finish(&gs, work_chat_turn(net, gen, rq->args, gen_piece, &gs, &gs.reused, &gs.cached, e) != 0, e);
     work_device_done();
     chat_give_back(cs);

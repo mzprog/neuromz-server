@@ -11,9 +11,15 @@ speaks has its own number (protocol 1,
   for the connection with its attention cache, `chat.turn` streams an
   answer and keeps the cache, so a turn encodes only its new text;
   `chat.close`, the connection's end or `[chat] idle_minutes` (15) end a
-  session; `[chat] sessions_per_user` (4; 0 = none) bounds them. Sessions
-  run on the CPU. `models.set` stores the chat format (`chat_user`,
-  `chat_agent`).
+  session; `[chat] sessions_per_user` (4; 0 = none) bounds them. A
+  session computes on `device` (`chat.open`'s, else the server's default:
+  the GPU where there is one), where its model and cache stay between
+  turns; a session on the GPU holds it, so the idle release waits for the
+  last one to end (`holding.sessions` counts them; `server.release` is
+  `conflict` meanwhile). `models.set` stores the chat format
+  (`chat_user`, `chat_agent`). SmolLM-135M, three turns of 128 tokens on a
+  GTX 1660 Ti: 100 to 112 tokens/s per turn, 4.2 s in all, against 17 to
+  26 tokens/s and 19.8 s on the server's CPU.
 - **`models.set` takes the training settings by name** (capability
   `training-settings`): `settings`, `{"lr": "0.005", "shuffle": "off"}`,
   each checked by the library and all or nothing; the reply's `training`

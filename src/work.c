@@ -515,14 +515,16 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
 /* Like Ollama's keep_alive: after gpu_idle_release_minutes without a GPU
  * job or request, the server gives the GPU back (nmz_backend_release_idle:
  * every thread's CUDA and cuBLAS state, then the context). A request's
- * keep_alive keeps it for that long after the request ends. Querying the
- * device would start the context again, so after a release `show device`
- * gets the last snapshot. */
+ * keep_alive keeps it for that long after the request ends; a chat session
+ * on the GPU holds it until the session ends (the idle time starts when the
+ * last one ends). Querying the device would start the context again, so
+ * after a release `show device` gets the last snapshot. */
 static plat_mutex g_gmu = PLAT_MUTEX_INIT;
 /* the GPU's compute capability as last seen: it does not change, and after a release the device is not asked
  * again (that would start it) */
 static int g_cc_major, g_cc_minor;
 static int g_gpu_active, g_gpu_released, g_gpu_started, g_have_snap;
+static int g_gpu_sessions; /* chat sessions whose model and cache are on the GPU (work_gpu_hold) */
 static double g_gpu_last, g_keep_until, g_released_at;
 static char g_released_why[16]; /* "idle" or "request" (server.release): holding.release_reason */
 static long long g_freed_total;
@@ -560,27 +562,42 @@ int work_keep_alive(const nmzp_val *req, const char *project, const char *who, l
 
 void work_device_keep(long seconds) { t_keep_s = seconds; }
 
-/* a request's or job's "gpu_driver" (native, cudnn), for this thread until work_device_done;
- * without one the server's [compute] gpu_driver */
-int work_gpu_driver(const nmzp_val *req, api_error *e) {
+/* a request's or job's "gpu_driver" (native, cudnn): *driver, -1 without one (the server's [compute] gpu_driver) */
+int work_gpu_driver_parse(const nmzp_val *req, int *driver, api_error *e) {
     const nmzp_val *v = nmzp_get(req, "gpu_driver");
     const char *s = nmzp_get_str(req, "gpu_driver");
     nmz_gpu_driver d;
-    if (!v || nmzp_is_nil(v)) return nmz_gpu_driver_set_thread(-1) == NMZ_OK ? 0 : 0;
+    *driver = -1;
+    if (!v || nmzp_is_nil(v)) return 0;
     if (!s || nmz_gpu_driver_parse(s, &d) != NMZ_OK)
         return api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn, not '%s'", s ? s : "(not a str)");
+    *driver = (int)d;
+    return 0;
+}
+
+/* a request's or job's "gpu_driver", for this thread until work_device_done */
+int work_gpu_driver(const nmzp_val *req, api_error *e) {
+    int d;
+    if (work_gpu_driver_parse(req, &d, e)) return -1;
     nmz_gpu_driver_set_thread(d);
     return 0;
 }
 
-int work_device(const char *requested, char *used, size_t n, api_error *e) {
+int work_device_resolve(const char *requested, char *used, size_t n, api_error *e) {
     const char *dev = requested && *requested ? requested : g_srv.cfg.backend;
-    nmz_status s;
     if (strcmp(dev, "auto") && strcmp(dev, "cpu") && strcmp(dev, "cuda"))
         return api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda, got '%s'", dev);
     if (!strcmp(dev, "auto")) dev = g_srv.default_device;
     if (!strcmp(dev, "cuda") && !g_srv.cuda_usable)
         return api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
+    snprintf(used, n, "%s", dev);
+    return 0;
+}
+
+int work_device(const char *requested, char *used, size_t n, api_error *e) {
+    char dev[8];
+    nmz_status s;
+    if (work_device_resolve(requested, dev, sizeof dev, e)) return -1;
     if ((s = nmz_backend_select_thread(dev)) != NMZ_OK)
         return api_fail(e, NMZP_E_UNAVAILABLE, "device %s: %s", dev, nmz_last_error());
     snprintf(used, n, "%s", dev);
@@ -682,14 +699,26 @@ static int release_locked(const char *why, size_t *freed, size_t *held) {
     return 0;
 }
 
-/* the periodic check (the listener's loop): idle long enough, nothing kept alive */
+void work_gpu_hold(int delta) {
+    plat_lock(&g_gmu);
+    g_gpu_sessions += delta;
+    if (delta > 0) {
+        g_gpu_released = 0; /* its turns start the device again */
+        g_gpu_started = 1;
+    } else if (g_gpu_sessions == 0) {
+        g_gpu_last = nmzp_clock(); /* the idle time starts at the last session's end */
+    }
+    plat_unlock(&g_gmu);
+}
+
+/* the periodic check (the listener's loop): idle long enough, nothing kept alive, no chat session holding it */
 void work_gpu_idle_check(void) {
     double now = nmzp_clock(), idle_s = (double)g_srv.cfg.gpu_idle_release_minutes * 60.0;
     size_t freed = 0, held = 0;
     if (!g_srv.cuda_usable || g_srv.cfg.gpu_idle_release_minutes <= 0) return;
     plat_lock(&g_gmu);
-    if (g_gpu_started && !g_gpu_released && g_gpu_active == 0 && jobs_running_on_gpu() == 0 && now - g_gpu_last >= idle_s &&
-        now >= g_keep_until)
+    if (g_gpu_started && !g_gpu_released && g_gpu_active == 0 && g_gpu_sessions == 0 && jobs_running_on_gpu() == 0 &&
+        now - g_gpu_last >= idle_s && now >= g_keep_until)
         release_locked("idle", &freed, &held);
     plat_unlock(&g_gmu);
 }
@@ -704,6 +733,13 @@ int work_gpu_release(size_t *freed, size_t *held, api_error *e) {
         plat_unlock(&g_gmu);
         return api_fail(e, NMZP_E_CONFLICT, "the GPU is in use (%d request(s) or job(s)): release it when they end",
                         g_gpu_active > jobs_running_on_gpu() ? g_gpu_active : jobs_running_on_gpu());
+    }
+    if (g_gpu_sessions > 0) {
+        int n = g_gpu_sessions;
+        plat_unlock(&g_gmu);
+        return api_fail(e, NMZP_E_CONFLICT, "%d chat session(s) hold the GPU (their models and caches are there): "
+                                            "release it when they end",
+                        n);
     }
     g_keep_until = 0; /* an explicit release ends any keep_alive */
     r = release_locked("server.release", freed, held);
@@ -738,7 +774,8 @@ int work_gpu_state(nmzp_mw *w, nmz_device_info *snap) {
     }
     nmzp_mw_kint(w, "idle_release_minutes", g_srv.cfg.gpu_idle_release_minutes);
     nmzp_mw_kint(w, "in_use", g_gpu_active > jobs_running_on_gpu() ? g_gpu_active : jobs_running_on_gpu());
-    if (g_gpu_started && !g_gpu_released && g_gpu_active == 0) {
+    nmzp_mw_kint(w, "sessions", g_gpu_sessions);
+    if (g_gpu_started && !g_gpu_released && g_gpu_active == 0 && g_gpu_sessions == 0) {
         double idle = now - g_gpu_last, left = (double)g_srv.cfg.gpu_idle_release_minutes * 60.0 - idle;
         if (g_keep_until - now > left) left = g_keep_until - now;
         nmzp_mw_kfloat(w, "idle_s", idle);
