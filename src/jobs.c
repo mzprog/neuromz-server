@@ -825,6 +825,7 @@ static void load_job(const char *file, void *ud) {
         return;
     }
     load_events(j);
+    job_files_measure(j);
     if (j->seq > g_seq) g_seq = j->seq;
     j->next = g_jobs; /* sorted afterwards */
     g_jobs = j;
@@ -1676,20 +1677,16 @@ int jobs_dataset(const char *id, const char *project, char out[65]) {
     return out[0] ? 0 : -1;
 }
 
+/* the jobs' files (their sizes as kept in each job: no file is read) */
 long long jobs_usage(const char *project, const char *owner, nmzp_mw *w) {
-    static const char *const ext[] = {".json", ".events", ".out.csv"};
     job *j;
     long long total = 0;
-    size_t k;
+    int k;
     plat_lock(&g_mu);
     for (j = g_jobs; j; j = j->next) {
         long long size = 0;
         if ((owner && strcmp(j->owner, owner)) || (project && strcmp(j->project, project))) continue;
-        for (k = 0; k < sizeof ext / sizeof *ext; k++) {
-            char p[CFG_PATH];
-            long long sz;
-            if (!job_file(j->id, ext[k], p, sizeof p) && (sz = plat_file_size(p)) > 0) size += sz;
-        }
+        for (k = 0; k < JOB_FILES; k++) size += j->disk[k];
         total += size;
         if (w) {
             nmzp_mw_map(w);
@@ -1737,6 +1734,7 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         {
             char p[CFG_PATH];
             if (!job_file(j->id, ".events", p, sizeof p)) plat_remove(p);
+            j->disk[JOB_EVENTS] = 0;
         }
         push_state(j, "state");
         log_line(LOG_INFO, "job", "id=%s attempt=%ld message=%s user=%s", id, j->attempt, log_quote("retried"), log_quote(u->name));

@@ -23,6 +23,10 @@ typedef struct jevent {
 
 struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while this one trains */
 
+/* a job's files, by index into job.disk: its record, its events, a predict job's rows */
+#define JOB_FILE_EXT {".json", ".events", ".out.csv"}
+enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_FILES };
+
 typedef struct job {
     char id[24], project[65], batch_id[24], owner[65], model[65], dataset[65], validation[65];
     char tags[104]; /* the job's tags, comma-separated (at most 4 names) */
@@ -69,6 +73,7 @@ typedef struct job {
     nmz_train_result res;
     char err_code[32], err_msg[700], waiting[200];
     double gpu_peak_mb;
+    long long disk[JOB_FILES]; /* the sizes of its files: set as they are written, read once when loaded */
     volatile int cancel, interrupt;
     jevent *ev;
     int n_ev, cap_ev;
@@ -115,9 +120,10 @@ int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
 int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
 int sets_sha(const char *project, char (*sets)[65], int n, char out[65]);
 void fill_from_body(job *j);
-void write_job(const job *j);
-void append_event(const job *j, const jevent *ev);
+void write_job(job *j);
+void append_event(job *j, const jevent *ev);
 void remove_job_files(const char *id);
+void job_files_measure(job *j);
 void write_batch(const batch *b);
 void gpu_save(void);
 double *gpu_slot(char kind, const char *name);

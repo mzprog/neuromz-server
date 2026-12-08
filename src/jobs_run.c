@@ -215,13 +215,18 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
         for (k = 0; with_t && k < ds->n_outputs; k++) fprintf(f, ",%.9g", (double)ds->y[(size_t)r * ds->n_outputs + k]);
         fputc('\n', f);
     }
-    if (fclose(f) != 0) {
+    { /* the file's size is the job's, written whole or not */
+        const int closed = fclose(f) == 0;
         f = NULL;
-        api_fail(e, NMZP_E_INTERNAL, "cannot write the job's output file");
-        goto out;
+        size = plat_file_size(path);
+        plat_lock(&g_mu);
+        j->disk[JOB_ROWS] = size > 0 ? size : 0;
+        plat_unlock(&g_mu);
+        if (!closed) {
+            api_fail(e, NMZP_E_INTERNAL, "cannot write the job's output file");
+            goto out;
+        }
     }
-    f = NULL;
-    size = plat_file_size(path);
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "rows", ds->n_samples);
     nmzp_mw_kint(w, "outputs", n_out);

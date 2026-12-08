@@ -155,7 +155,7 @@ static void num_j(nmzp_jw *w, const char *k, double v) {
     if (isfinite(v)) nmzp_jw_knum(w, k, v);
 }
 
-void write_job(const job *j) { /* lock held */
+void write_job(job *j) { /* lock held */
     nmzp_buf b;
     nmzp_jw w;
     char path[CFG_PATH];
@@ -245,26 +245,41 @@ void write_job(const job *j) { /* lock held */
     nmzp_jw_end_obj(&w);
     if (!b.oom && plat_write_file(path, b.data, b.len))
         log_line(LOG_ERROR, "job", "id=%s message=%s", j->id, log_quote("cannot write the job's file"));
+    else if (!b.oom)
+        j->disk[JOB_RECORD] = (long long)b.len;
     nmzp_buf_free(&b);
 }
 
-void append_event(const job *j, const jevent *ev) { /* lock held */
+void append_event(job *j, const jevent *ev) { /* lock held */
     char path[CFG_PATH], *h;
     FILE *f;
     if (job_file(j->id, ".events", path, sizeof path) || !(h = malloc(ev->n * 2 + 1))) return;
     nmzp_hex(ev->data, ev->n, h);
     if ((f = plat_fopen(path, "ab")) != NULL) {
-        fprintf(f, "%ld %s %s\n", ev->id, ev->type, h);
-        fclose(f);
+        const int k = fprintf(f, "%ld %s %s\n", ev->id, ev->type, h);
+        if (fclose(f) == 0 && k > 0) j->disk[JOB_EVENTS] += k;
     }
     free(h);
 }
 
+static const char *const job_ext[JOB_FILES] = JOB_FILE_EXT;
+
+/* the sizes of a job's files as they are on the disk (a job read from its folder) */
+void job_files_measure(job *j) {
+    int k;
+    for (k = 0; k < JOB_FILES; k++) {
+        char p[CFG_PATH];
+        long long sz;
+        j->disk[k] = !job_file(j->id, job_ext[k], p, sizeof p) && (sz = plat_file_size(p)) > 0 ? sz : 0;
+    }
+}
+
 void remove_job_files(const char *id) {
-    char p[CFG_PATH];
-    if (!job_file(id, ".json", p, sizeof p)) plat_remove(p);
-    if (!job_file(id, ".events", p, sizeof p)) plat_remove(p);
-    if (!job_file(id, ".out.csv", p, sizeof p)) plat_remove(p); /* a predict job's rows */
+    int k;
+    for (k = 0; k < JOB_FILES; k++) {
+        char p[CFG_PATH];
+        if (!job_file(id, job_ext[k], p, sizeof p)) plat_remove(p);
+    }
 }
 
 void write_batch(const batch *b) { /* lock held */
