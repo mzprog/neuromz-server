@@ -101,6 +101,11 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = "network.idle_timeout_s=10";
     argv[a++] = "--set";
     argv[a++] = "limits.max_frame_mb=1";
+    if (!extra_key || strcmp(extra_key, "compute.max_ram_mb")) { /* the room it computes in, whatever the machine
+                                                                  * has free: the same refusals everywhere */
+        argv[a++] = "--set";
+        argv[a++] = "compute.max_ram_mb=2048";
+    }
     if (extra_key) {
         static char kv[200];
         snprintf(kv, sizeof kv, "%s=%s", extra_key, extra_value);
@@ -342,7 +347,8 @@ static void t_malformed(void) {
     }
     free(big);
     { /* a model is measured before the library allocates anything: one beyond the memory available is refused
-       * with what it needs and what is available (twelve layers of 46000 x 46000: about 190 GiB), an absurd one
+       * with what it needs and what is available (twelve layers of 46000 x 46000: about 380 GiB with their gradients
+       * and moments, past the 2 GiB the server computes in here), an absurd one
        * as too large, never wrapped */
         req r;
         nmzp_error e;
