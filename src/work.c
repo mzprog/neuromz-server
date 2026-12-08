@@ -11,9 +11,8 @@
 #include "server.h"
 
 int api_lib_fail(api_error *e, nmz_status s, const char *what) {
-    if (s == NMZ_ERR_NOMEM && strstr(nmz_last_error(), "GPU memory"))
-        return api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s: %s", what, nmz_last_error());
-    if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_INTERNAL, "%s: out of memory", what);
+    /* the library refuses what does not fit in the memory available (or the GPU's) and says what it needs */
+    if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s: %s", what, nmz_last_error());
     if (s == NMZ_ERR_NUMERIC) return api_fail(e, NMZP_E_NUMERIC, "%s: %s", what, nmz_last_error());
     if (s == NMZ_ERR_UNSUPPORTED) return api_fail(e, NMZP_E_UNAVAILABLE, "%s: %s", what, nmz_last_error());
     return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s: %s", what, nmz_last_error());
@@ -59,50 +58,12 @@ static int data_path(const char *name, char *path, size_t n, char *err, size_t e
     return 0;
 }
 
-/* Before the library allocates anything: every number in the description's
- * layer specs and input shape (the arguments that are not options or their
- * values) at most max_layer_size. 0 = fine, -1 = refused. */
-static int check_sizes(char *const *args, int n, api_error *e) {
-    int i;
-    for (i = 0; i < n; i++) {
-        const char *p = args[i];
-        if (p[0] == '-' && p[1] == '-') { /* an option; its value, if it has one, is checked by the library */
-            i++;
-            continue;
-        }
-        while (*p) {
-            if (*p >= '0' && *p <= '9') {
-                double v = 0;
-                while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
-                if (v > g_srv.cfg.max_layer_size)
-                    return api_fail(e, NMZP_E_INVALID_ARGUMENT,
-                                    "'%.60s': %.0f is larger than this server allows in a model ([limits] "
-                                    "max_layer_size = %d)",
-                                    args[i], v, g_srv.cfg.max_layer_size);
-            } else {
-                p++;
-            }
-        }
-    }
-    return 0;
-}
-
-/* what does not fit in the server's memory: the machine's limit, with what is free now */
-static int no_memory(api_error *e, const char *what, const char *detail) {
-    long long avail = plat_mem_available();
-    char free_now[64] = "";
-    if (avail >= 0) snprintf(free_now, sizeof free_now, " (%.1f MiB free now)", avail / 1048576.0);
-    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "%s does not fit in this server's memory%s: the machine's limit%s%s", what,
-                    free_now, detail && *detail ? ": " : "", detail ? detail : "");
-}
-
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e) {
     nmz_model_env env;
     build_ctx b;
     nmz_status s;
     (void)u;
     *out = NULL;
-    if (check_sizes(args, n, e)) return -1;
     memset(&env, 0, sizeof env);
     b.lines = lines;
     env.print = collect_line;
@@ -111,7 +72,7 @@ int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *
     *out = NULL;
     s = nmz_model_new(n, args, &env, out);
     if (s != NMZ_OK) {
-        if (s == NMZ_ERR_NOMEM) return no_memory(e, "the model", nmz_last_error());
+        if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
         if (s == NMZ_ERR_IO) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error()[0] ? nmz_last_error() : "the model was not built");
     }
@@ -119,49 +80,13 @@ int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *
 }
 
 int work_load(const char *path, nmz_net **out, api_error *e) {
-    long long size = plat_file_size(path), avail = plat_mem_available();
-    nmz_status s;
-    *out = NULL;
-    if (size > 0 && avail >= 0 && size > avail) { /* its values alone, at least the file's size */
-        char what[80];
-        snprintf(what, sizeof what, "the model (a file of %.1f MiB)", size / 1048576.0);
-        return no_memory(e, what, NULL);
-    }
-    s = nmz_net_load(out, path);
+    nmz_status s = nmz_net_load(out, path); /* measured first: refused before it is read when it does not fit */
     if (s != NMZ_OK) {
         *out = NULL;
-        if (s == NMZ_ERR_NOMEM) return no_memory(e, "the model", nmz_last_error());
+        if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "not a model file NeuroMZ can read: %s", nmz_last_error());
     }
     return 0;
-}
-
-int work_fits_training(nmz_net *net, int on_gpu, api_error *e) {
-    const nmz_train_opts *o = nmz_net_train_config(net);
-    double p = (double)nmz_net_param_count(net) * sizeof(float);
-    int state = o->optimizer == NMZ_OPT_ADAM || o->optimizer == NMZ_OPT_ADAMW ? 2 : o->momentum > 0 ? 1 : 0;
-    char what[120];
-    if (on_gpu) { /* the values, the gradients and the optimizer's state on the device */
-        nmz_device_info d;
-        double need = p * (2 + state), have;
-        if (nmz_backend_info(&d) != NMZ_OK || !d.mem_total) return 0;
-        have = (double)(d.mem_limit ? d.mem_limit : d.mem_total) - (double)d.mem_used;
-        if (d.mem_free < have) have = (double)d.mem_free;
-        if (need <= have) return 0;
-        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
-                        "the model does not fit in the GPU's memory to be trained: its %lld parameters need %.1f MiB "
-                        "(values, gradients and the optimizer's state) and the GPU has %.1f MiB free: the machine's "
-                        "limit (device cpu trains it in the server's memory)",
-                        (long long)nmz_net_param_count(net), need / 1048576.0, have > 0 ? have / 1048576.0 : 0.0);
-    }
-    { /* beyond the values in memory: the gradients and the optimizer's state, written as it trains */
-        long long avail = plat_mem_available();
-        double need = p * (1 + state);
-        if (avail < 0 || need <= (double)avail) return 0;
-        snprintf(what, sizeof what, "training the model (%lld parameters: %.1f MiB for gradients and the optimizer's state)",
-                 (long long)nmz_net_param_count(net), need / 1048576.0);
-        return no_memory(e, what, NULL);
-    }
 }
 
 /* ------------------------------------------------------------- data */
@@ -280,7 +205,7 @@ void work_datasets_json(nmzp_mw *w) {
     nmzp_mw_kint(w, "held", g_held_n);
     nmzp_mw_kfloat(w, "mb", (double)g_held_bytes / 1048576.0);
     nmzp_mw_kfloat(w, "peak_mb", (double)g_held_peak / 1048576.0);
-    nmzp_mw_kint(w, "limit_mb", g_srv.cfg.max_dataset_memory_mb);
+    nmzp_mw_kfloat(w, "available_mb", (double)nmz_memory_available() / 1048576.0); /* what a new one may take */
     nmzp_mw_kstr(w, "windows", "lazy"); /* a windowed dataset is its series, cut per batch */
     nmzp_mw_end_map(w);
     plat_unlock(&g_dsmu);
@@ -311,7 +236,6 @@ static int table_data(const char *dataset, const char *path, int binary, const c
     sel->name = dataset; /* messages name the dataset, not the server's file */
     sel->inputs_only = inputs_only;
     if (!chosen) sel->n_inputs = n_inputs;
-    win->max_bytes = (size_t)g_srv.cfg.max_dataset_memory_mb << 20; /* the series and the targets */
     win->lazy = 1;
     s = windowed ? nmz_table_windows(t, sel, win, out) : nmz_table_dataset(t, sel, out);
     dcache_release(&ref);
@@ -334,7 +258,7 @@ struct work_prepared {
 static NMZS_TLS work_prepared *t_prep;
 static NMZS_TLS char t_prep_for[24];
 
-int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, const char *project, int n_inputs,
+int work_data_prepare(work_prepared **list, const char *project, int n_inputs,
                       const char *dataset, int limit, int header, const nmzp_val *req, int inputs_only) {
     char path[CFG_PATH], labels[CFG_PATH], format[16], sha[65] = "";
     nmz_select sel = nmz_select_defaults();
@@ -343,7 +267,6 @@ int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, con
     work_prepared *p;
     api_error e;
     int windowed = 0, chosen;
-    size_t b;
     memset(&e, 0, sizeof e);
     if (!dataset || !*dataset || (chosen = data_selection(req, inputs_only, &sel, &win, &windowed, &e)) < 0) return -1;
     if (store_dataset_files(project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, &e) ||
@@ -353,8 +276,7 @@ int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, con
     if (!sha[0] || table_data(dataset, path, !strcmp(format, "nmzd"), sha, n_inputs, chosen, &sel, &win, windowed, limit,
                               header, inputs_only & 1, &ds, &e))
         return -1;
-    if (nmz_dataset_window_scales(ds) != NMZ_OK || (b = nmz_dataset_bytes(ds)) + *bytes > max_bytes ||
-        !(p = calloc(1, sizeof *p))) {
+    if (nmz_dataset_window_scales(ds) != NMZ_OK || !(p = calloc(1, sizeof *p))) {
         nmz_dataset_free(ds);
         return -1;
     }
@@ -366,7 +288,6 @@ int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, con
     p->ds = ds;
     p->next = *list;
     *list = p;
-    *bytes += b;
     work_dataset_hold(ds);
     return 0;
 }
@@ -1632,6 +1553,94 @@ out:
     nmz_tensor_free(&t);
     free(before);
     free(after);
+    return r;
+}
+
+/* a tensor of a request: {"shape": [int, ...], "data": bin of float32}, the program's own sample */
+static int request_tensor(const nmzp_val *req, const char *key, nmz_tensor *out, api_error *e) {
+    const nmzp_val *m = nmzp_get(req, key), *sh = nmzp_get(m, "shape");
+    const unsigned char *d;
+    size_t n = 0, i;
+    int shape[NMZ_MAX_RANK];
+    if (!m || !sh || sh->type != NMZP_ARRAY || sh->n < 1 || sh->n > NMZ_MAX_RANK || !(d = nmzp_bin(nmzp_get(m, "data"), &n)))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" is {\"shape\": [int], \"data\": bin of float32}", key);
+    for (i = 0; i < sh->n; i++) {
+        long long v = 0;
+        if (!nmzp_int(sh->items[i], &v) || v < 1 || v > 100000000)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": its shape is whole numbers from 1", key);
+        shape[i] = (int)v;
+    }
+    if (nmz_tensor_init(out, (int)sh->n, shape) != NMZ_OK || out->size * 4 != n)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of data for its shape", key, n);
+    nmzp_f32_read(d, out->size, out->data);
+    return 0;
+}
+
+static void view_line(const char *line, void *ud) {
+    nmzp_buf *b = ud;
+    nmzp_buf_add(b, line, strlen(line));
+    nmzp_buf_add(b, "\n", 1);
+}
+
+static int view_int(const nmzp_val *v, const char *k, int def) {
+    long long x;
+    return nmzp_get_int(v, k, &x) && x >= -1 && x < 1000000000 ? (int)x : def;
+}
+
+int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, nmzp_mw *w, api_error *e) {
+    const nmzp_val *vw = nmzp_get(req, "view"), *at = nmzp_get(vw, "at");
+    nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
+    nmz_train_opts o = *nmz_net_train_config(net);
+    nmz_explain_opts eo = nmz_explain_defaults();
+    nmz_explain_seq seq;
+    nmz_trace_pass p;
+    nmz_status s;
+    int b, r = -1;
+    memset(&p, 0, sizeof p);
+    if (!vw || vw->type != NMZP_MAP) return api_fail(e, NMZP_E_BAD_REQUEST, "\"view\" is a map (the view's choices)");
+    if ((nmzp_get(req, "options") || nmzp_get(req, "args")) && work_options(req, &o, e)) return -1;
+    if (request_tensor(req, "x", &x, e) || request_tensor(req, "t", &t, e)) goto out;
+    eo.ascii = nmzp_get_bool(vw, "ascii", &b) && b;
+    eo.legend = nmzp_get_bool(vw, "legend", &b) && b;
+    eo.full = nmzp_get_bool(vw, "full", &b) && b;
+    eo.max_rows = view_int(vw, "max_rows", eo.max_rows);
+    eo.max_terms = view_int(vw, "max_terms", eo.max_terms);
+    if (at && at->type == NMZP_ARRAY && at->n == 3) {
+        long long c = 0, y = 0, xx = 0;
+        nmzp_int(at->items[0], &c);
+        nmzp_int(at->items[1], &y);
+        nmzp_int(at->items[2], &xx);
+        eo.at_set = 1;
+        eo.at_c = (int)c;
+        eo.at_y = (int)y;
+        eo.at_x = (int)xx;
+    }
+    memset(&seq, 0, sizeof seq);
+    seq.unit = view_int(vw, "unit", -1);
+    seq.layer = view_int(vw, "layer", -1);
+    seq.pos = view_int(vw, "pos", -1);
+    seq.head = view_int(vw, "head", -1);
+    seq.attn_n = view_int(vw, "attn_n", 1);
+    /* the pass and its view, as the program makes them for a model of its own */
+    if ((s = nmz_net_trace_pass(net, &x, &t, &o, apply, NMZ_PASS_RECORD | NMZ_PASS_VIEWS, seq.layer, &p)) != NMZ_OK) {
+        api_lib_fail(e, s, apply ? "step" : "trace");
+        goto out;
+    }
+    seq.sv = p.sv.T ? &p.sv : NULL;
+    seq.grad_e = p.grad_e;
+    if ((s = nmz_explain_trace(p.rec, net, &eo, apply, &seq, view_line, text)) != NMZ_OK || text->oom) {
+        api_fail(e, NMZP_E_INTERNAL, "out of memory writing the view");
+        goto out;
+    }
+    nmzp_mw_kfloat(w, "loss", p.loss);
+    nmzp_mw_kint(w, "step", nmz_net_step(net));
+    nmzp_mw_kstr(w, "format", "text"); /* the view's lines, UTF-8 */
+    nmzp_mw_kint(w, "size", (long long)text->len);
+    r = 0;
+out:
+    nmz_trace_pass_free(&p);
+    nmz_tensor_free(&x);
+    nmz_tensor_free(&t);
     return r;
 }
 

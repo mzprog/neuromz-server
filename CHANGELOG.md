@@ -7,6 +7,25 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Trace views made here** (capability `trace-views`): `models.trace` and
+  `models.step` with `view` make the program's pass from its sample and
+  answer the lines its views print (the library's `nmz_explain_trace`), not
+  every recorded value: a 256-unit LSTM over 4 characters went from 49.7 MB
+  to 18 KB, a 256-unit dense net from 6.8 MB to 20 KB.
+  `models.survival` answers a comparison's numbers for one model (570 bytes
+  for two models, instead of 87 MB of traces).
+- **No fixed memory limits:** `[limits] max_layer_size` and
+  `max_dataset_memory_mb` are removed (a configuration that still sets them
+  starts, saying why). The library measures a model, training and a dataset
+  before anything is allocated, against the memory available; what does not
+  fit is `out_of_memory` with what it needs and what is available.
+  `server.info`'s limits give `memory_available_mb`, `server.capabilities`'
+  `datasets` `available_mb` (instead of `limit_mb`).
+- **Downloads stream from the file:** `models.download` and `jobs.model`
+  hash the file and send it in pieces read from disk, so the server's memory
+  does not grow with the model (GPT-2's 476 MB: a peak of 7.4 MB); a resumed
+  download (`offset`) reads from there. The request log's `bytes` include a
+  download's streamed bytes.
 - **`models.gates` and `models.attention`** (capability `model-inspect`):
   a character text model's gate activity and attention patterns over a
   text, or without one over its training data (the dataset of the job that

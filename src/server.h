@@ -336,8 +336,6 @@ void work_project(const char *project);
 /* nmz_model_new for the server: explanation lines into w (an array) */
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e);
 int work_load(const char *path, nmz_net **out, api_error *e);
-/* a train job's model fits the memory it needs to train (on_gpu: the GPU's): 0, else the error says it */
-int work_fits_training(nmz_net *net, int on_gpu, api_error *e);
 /* load a dataset for a net (CSV inputs from the net, text with its vocabulary) */
 int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out,
               api_error *e);
@@ -346,10 +344,11 @@ int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_
 int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *sel,
                  int inputs_only, nmz_dataset **out, api_error *e);
 /* A job's table dataset made ahead by another thread (a plan's next stage, while the stage before trains), as the
- * job's work_data_ex will make it, a lazy dataset's window scales computed too, and held: added to *list, unless it
- * would bring *bytes past max_bytes. n_inputs: the model's (when the request chooses no columns). 0 = added. */
+ * job's work_data_ex will make it, a lazy dataset's window scales computed too, and held: added to *list (the
+ * library refuses one that does not fit in the memory available). n_inputs: the model's (when the request
+ * chooses no columns). 0 = added. */
 typedef struct work_prepared work_prepared;
-int work_data_prepare(work_prepared **list, size_t *bytes, size_t max_bytes, const char *project, int n_inputs,
+int work_data_prepare(work_prepared **list, const char *project, int n_inputs,
                       const char *dataset, int limit, int header, const nmzp_val *req, int inputs_only);
 void work_prepared_free(work_prepared *list);
 /* this thread runs job_id next: its work_data_ex takes the datasets of list (this thread's now) that match */
@@ -409,6 +408,9 @@ int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, in
 /* models.step: one training step on the request's sample, applied to net; the trace's lines into out when
  * "trace" is true; the step's numbers into w (a map's fields) */
 int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, nmzp_mw *w, api_error *e);
+/* trace and step as the program prints them ("view": its choices; "x", "t": the sample): the pass made here and
+ * explained by the library (nmz_explain_trace), its lines into text; "loss", "step", "format", "size" into w */
+int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, nmzp_mw *w, api_error *e);
 /* models.gradcheck: the numerical gradient check of the request's sample, its fields into w */
 int work_gradcheck(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 /* training options (`options` or `args`) applied onto o; also validates */

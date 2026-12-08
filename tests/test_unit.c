@@ -108,6 +108,10 @@ static void test_config(void) {
           strstr(config_warnings(), "lim.conf:5: [limits] max_upload_mb is gone (the storage quota") &&
           strstr(config_warnings(), "lim.conf:6: [limits] max_import_mb is gone") &&
           strstr(config_warnings(), "lim.conf:3: [storage] client_model_hours is gone (client_model_retention = ttl:HOURS"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_layer_size = 16384\nmax_dataset_memory_mb = 4096\n", "mem.conf", err,
+                            sizeof err) == 0 &&
+          strstr(config_warnings(), "mem.conf:2: [limits] max_layer_size is gone (a model and a dataset are measured") &&
+          strstr(config_warnings(), "mem.conf:3: [limits] max_dataset_memory_mb is gone"));
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 65\n", "t.conf", err, sizeof err) != 0); /* 1..64 */
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 2\nmax_inflight_per_connection = 3\n[network]\nidle_timeout_s = 60\n",
                             "t.conf", err, sizeof err) == 0 &&

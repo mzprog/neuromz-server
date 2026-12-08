@@ -191,7 +191,7 @@ dataset_retention, model_retention, client_model_retention · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
 max_inflight_per_connection, upload_zstd_window_mb,
-max_dataset_memory_mb, max_layer_size, max_epochs · `[trace]` enabled,
+max_epochs · `[trace]` enabled,
 max_events · `[logging]` level, file, audit_file. Comments start with `#` or
 `;` at the start of a line; after a value only `#` (after a space) starts
 one.
@@ -201,8 +201,10 @@ one.
 `body_timeout_s`) are reported at start and ignored; `max_clients` still
 works and sets `max_connections`. The size limits `[storage] max_model_mb`,
 `[limits] max_upload_mb` and `max_import_mb` are gone too (the storage
-quota is the only limit on what is stored): a file that sets them starts,
-with one line each saying so. The tokens file, the models and the
+quota is the only limit on what is stored), and so are `max_layer_size`
+and `max_dataset_memory_mb` (models and datasets are measured against the
+memory available): a file that sets them starts, with one line each
+saying so. The tokens file, the models and the
 datasets are used as they are (an older store's model descriptions are
 rebuilt once from the `.nmz` files at the first start). Clients must speak
 the NeuroMZ protocol (the `neuromz` program's remote mode does).
@@ -427,10 +429,9 @@ the same machine. Jobs and `models.test` choose
 a series column, per-window `minmax`, `zscore` or `last` scaling), so one
 uploaded series serves every experiment. Windows are cut from one copy of
 the series when each batch needs them: memory is the series and one
-batch, not the windows. `[limits] max_dataset_memory_mb` (default 4096)
-bounds what one job holds (for windows: the series and their targets;
-every file of a run together), and `show server` reports it with the
-datasets the jobs hold now.
+batch, not the windows. A dataset is measured before it is made (for
+windows: the series and their targets) against the memory available, and
+`show server` reports that with the datasets the jobs hold now.
 
 ## Jobs, storage and the save policy
 
@@ -626,11 +627,13 @@ default. To serve other machines:
   quotas and the disk before the first byte, written to disk as they come,
   their SHA-256 at the end),
   connections (`max_connections`), requests in flight per connection,
-  the handshake and idle timeouts, epochs, trace events, the numbers in a
-  model description (`max_layer_size`), storage per user and per project
-  (`quota_mb`: the only limit on what is stored). A model that does not
-  fit in the server's memory, or in the GPU's to be trained, is refused
-  with what it needs and what is free: the machine's limit.
+  the handshake and idle timeouts, epochs, trace events, storage per user
+  and per project (`quota_mb`: the only limit on what is stored). Memory
+  has no fixed limits: the library measures a model from its description
+  or file, training and a dataset before anything is allocated, against
+  the memory available (MemAvailable, the available physical memory, the
+  GPU's free memory), and refuses what does not fit with what it needs and
+  what is available; an absurd description is refused, never wrapped.
 * Names of models and datasets are checked before they become file names:
   `[A-Za-z0-9._-]`, no separators, no `..`, no Windows device names — so no
   path traversal. Datasets registered by path must lie under a
@@ -640,8 +643,7 @@ default. To serve other machines:
   CI, the conformance suite sends malformed, truncated and hostile frames,
   and the integration test fuzzes the live server with mutated frames.
 * Users with `train` can make the server compute (that is what it is for):
-  give it to people you would let use the machine. Building a model takes
-  memory before its size is known exactly; `max_layer_size` bounds it.
+  give it to people you would let use the machine.
 
 ## Logs
 

@@ -76,8 +76,8 @@ int plat_exists(const char *path);                /* a regular file */
 int plat_is_dir(const char *path);
 long long plat_file_size(const char *path);       /* -1 if absent */
 long long plat_file_mtime(const char *path);      /* seconds since 1970, -1 if absent */
+int plat_fseek64(FILE *f, long long offset);      /* from the start, past 2 GiB too; 0 = ok */
 long long plat_disk_free(const char *path);       /* bytes free for this process on path's file system, -1 if unknown */
-long long plat_mem_available(void);               /* memory that can be used now without swapping, -1 if unknown */
 int plat_ftruncate(FILE *f, long long n);          /* an open file cut to n bytes; 0 = ok */
 /* read a whole file (max bytes at most): malloc'd, NUL-terminated; NULL on error */
 char *plat_read_file(const char *path, size_t max, size_t *n);

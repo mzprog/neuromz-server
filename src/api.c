@@ -101,6 +101,76 @@ static int page_args(const request *rq, long def, long *limit, const char **curs
     return 0;
 }
 
+/* a file's bytes from offset on as a download's stream (§8.2), read in chunks as they are sent: the server's
+ * memory does not grow with the file. The head (already written) says the whole file; END has the stream's
+ * size and SHA-256. 0 = its last frame went out; 1 = stopped (e: answer it); -1 = the client is gone */
+static int send_file_stream(request *rq, const nmzp_buf *head, FILE *f, long long offset, long long n, api_error *e) {
+    size_t chunk = conn_max_out(rq->conn) < CHUNK ? conn_max_out(rq->conn) : CHUNK;
+    unsigned char *buf = malloc(chunk), digest[32];
+    nmzp_sha256 sh;
+    nmzp_buf end;
+    nmzp_mw w;
+    long long sent = 0;
+    int r;
+    if (!buf) return api_fail(e, NMZP_E_INTERNAL, "out of memory"), 1;
+    if (plat_fseek64(f, offset)) {
+        free(buf);
+        return api_fail(e, NMZP_E_INTERNAL, "cannot read the model file"), 1;
+    }
+    if (conn_send(rq->conn, NMZP_RESPONSE, NMZP_MORE, rq->id, head->data, head->len)) {
+        free(buf);
+        return -1;
+    }
+    nmzp_sha256_init(&sh);
+    while (sent < n) {
+        size_t k = n - sent < (long long)chunk ? (size_t)(n - sent) : chunk;
+        if (rq->abort) {
+            free(buf);
+            return api_fail(e, NMZP_E_CANCELLED, "the download was aborted"), 1;
+        }
+        if (fread(buf, 1, k, f) != k) { /* the file is the one measured (still open): it cannot end early */
+            free(buf);
+            return api_fail(e, NMZP_E_INTERNAL, "cannot read the model file"), 1;
+        }
+        nmzp_sha256_update(&sh, buf, k);
+        if (conn_send(rq->conn, NMZP_DATA, NMZP_MORE, rq->id, buf, k)) {
+            free(buf);
+            return -1;
+        }
+        sent += (long long)k;
+        rq->streamed += k;
+    }
+    free(buf);
+    nmzp_sha256_final(&sh, digest);
+    nmzp_buf_init(&end);
+    nmzp_mw_init(&w, &end);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "size", n);
+    nmzp_mw_kbin(&w, "sha256", digest, 32);
+    nmzp_mw_end_map(&w);
+    r = conn_send(rq->conn, NMZP_END, 0, rq->id, end.data, end.len) ? -1 : 0;
+    nmzp_buf_free(&end);
+    return r;
+}
+
+/* an open file's size and SHA-256 (hex), read from its start in chunks; 0 = read */
+static int file_hash(FILE *f, long long *n, char hex[65]) {
+    unsigned char buf[1 << 16], d[32];
+    nmzp_sha256 sh;
+    size_t got;
+    *n = 0;
+    if (plat_fseek64(f, 0)) return -1;
+    nmzp_sha256_init(&sh);
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
+        nmzp_sha256_update(&sh, buf, got);
+        *n += (long long)got;
+    }
+    if (ferror(f)) return -1;
+    nmzp_sha256_final(&sh, d);
+    nmzp_hex(d, 32, hex);
+    return 0;
+}
+
 /* a temporary file in the datasets directory (uploads, traces) */
 static int temp_path(char *out, size_t n, const char *kind) {
     unsigned char rnd[6];
@@ -255,6 +325,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "training-settings"); /* models.set "settings" by name; its reply's "training" */
     nmzp_mw_str(w, "model-import"); /* models.import_offset, models.import_upload, models.import */
     nmzp_mw_str(w, "model-inspect"); /* models.gates, models.attention: what a text model does over a text, computed here */
+    if (g_srv.cfg.trace_enabled) nmzp_mw_str(w, "trace-views"); /* models.trace/models.step "view": the lines; models.survival */
     if (g_srv.cfg.chat_sessions_per_user > 0)
         nmzp_mw_str(w, "chat"); /* chat.open, chat.turn, chat.close; models.set chat_user, chat_agent */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
@@ -382,8 +453,7 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_key(w, "limits");
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "max_frame_mb", g_srv.cfg.max_frame_mb);
-    nmzp_mw_kint(w, "max_dataset_memory_mb", g_srv.cfg.max_dataset_memory_mb); /* a job's series and targets */
-    nmzp_mw_kint(w, "max_layer_size", g_srv.cfg.max_layer_size);
+    nmzp_mw_kfloat(w, "memory_available_mb", (double)nmz_memory_available() / 1048576.0); /* what models and data may take */
     nmzp_mw_kint(w, "max_epochs", g_srv.cfg.max_epochs);
     nmzp_mw_kint(w, "max_concurrent_jobs", g_srv.cfg.max_concurrent);
     nmzp_mw_kint(w, "queue_size", g_srv.cfg.queue_size);
@@ -667,11 +737,11 @@ static int request_error(const api_error *e) {
  * no parameter values) */
 static int stream_file(request *rq, const char *path, const char *name, long version, const char *storage,
                        const char *job, int optimizer, int structure, api_error *e) {
-    long long offset = 0, fsize;
-    size_t n;
-    char *data, tmp[CFG_PATH] = "";
+    long long offset = 0, n = 0;
+    char tmp[CFG_PATH] = "", hex[65];
     nmzp_buf head;
     nmzp_mw w;
+    FILE *f;
     int r;
     if (!optimizer || structure) {
         nmz_net *net = NULL;
@@ -690,18 +760,20 @@ static int stream_file(request *rq, const char *path, const char *name, long ver
         path = tmp;
         if (structure) optimizer = 0;
     }
-    fsize = plat_file_size(path);
-    data = plat_read_file(path, (size_t)-1 / 2, &n);
-    if (tmp[0]) plat_remove(tmp);
-    if (!data)
-        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the model file (%.1f MiB) cannot be read into this server's memory to be sent",
-                        fsize / 1048576.0), 1;
+    /* the file stays open from its hashing to its last byte sent: a new version written meanwhile replaces
+     * the name, not these bytes */
+    f = plat_fopen_shared(path, "rb");
+    if (tmp[0]) plat_remove(tmp); /* (open: its bytes stay readable) */
+    if (!f || file_hash(f, &n, hex)) {
+        if (f) fclose(f);
+        return api_fail(e, NMZP_E_INTERNAL, "cannot read the model file"), 1;
+    }
     /* "offset" resumes a download that broke off; the head says the whole file's size and SHA-256, the
      * stream is the bytes from offset on */
     if (!nmzp_is_nil(nmzp_get(rq->args, "offset")) &&
-        (!nmzp_get_int(rq->args, "offset", &offset) || offset < 0 || offset > (long long)n)) {
-        free(data);
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"offset\" is 0..%zu (the file's size)", n), 1;
+        (!nmzp_get_int(rq->args, "offset", &offset) || offset < 0 || offset > n)) {
+        fclose(f);
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"offset\" is 0..%lld (the file's size)", n), 1;
     }
     nmzp_buf_init(&head);
     nmzp_mw_init(&w, &head);
@@ -710,19 +782,15 @@ static int stream_file(request *rq, const char *path, const char *name, long ver
     nmzp_mw_kstr(&w, "name", name);
     if (version > 0) nmzp_mw_kint(&w, "version", version);
     if (storage) nmzp_mw_kstr(&w, "storage", storage);
-    nmzp_mw_kint(&w, "size", (long long)n);
-    {
-        char hex[65];
-        nmzp_sha256_hex(data, n, hex);
-        nmzp_mw_kstr(&w, "sha256", hex);
-        nmzp_mw_kint(&w, "offset", offset);
-    }
+    nmzp_mw_kint(&w, "size", n);
+    nmzp_mw_kstr(&w, "sha256", hex);
+    nmzp_mw_kint(&w, "offset", offset);
     nmzp_mw_kbool(&w, "optimizer", optimizer); /* what the file holds */
     if (structure) nmzp_mw_kbool(&w, "parameters", 0); /* names and shapes, no values */
     nmzp_mw_end_map(&w);
-    r = send_stream(rq, &head, data + offset, n - (size_t)offset, e);
+    r = send_file_stream(rq, &head, f, offset, n - offset, e);
     nmzp_buf_free(&head);
-    free(data);
+    fclose(f);
     return r;
 }
 
@@ -1090,7 +1158,22 @@ static int op_trace(request *rq, api_error *e) {
         return 1;
     nmzp_buf_init(&lines);
     nmzp_buf_init(&head);
-    if (!work_load(path, &net, e) && !work_trace(net, rq->args, &lines, &events, &truncated, e)) {
+    if (nmzp_get(rq->args, "view")) { /* the program's view, made here: only its lines go back */
+        if (!work_load(path, &net, e)) {
+            nmzp_mw_init(&w, &head);
+            nmzp_mw_map(&w);
+            if (!work_explain(net, rq->args, 0, &lines, &w, e)) {
+                work_device_done();
+                nmzp_mw_kstr(&w, "device", used);
+                nmzp_mw_end_map(&w);
+                r = send_stream(rq, &head, lines.data ? lines.data : "", lines.len, e);
+            } else {
+                work_device_done();
+            }
+        } else {
+            work_device_done();
+        }
+    } else if (!work_load(path, &net, e) && !work_trace(net, rq->args, &lines, &events, &truncated, e)) {
         work_device_done();
         nmzp_mw_init(&w, &head);
         nmzp_mw_map(&w);
@@ -1295,6 +1378,86 @@ out:
     return r;
 }
 
+/* models.survival (capability trace-views): a comparison's numbers for one model, computed here: "ids" the
+ * text (the program's encoding, at least 3), "layer" the recurrent layer from 1: how much of the last
+ * prediction's loss gradient reaches each step (nmz_net_survival) */
+static void doubles_or_nil(nmzp_mw *w, const char *k, const double *v, int n) {
+    int i;
+    if (!v) {
+        nmzp_mw_knil(w, k);
+        return;
+    }
+    nmzp_mw_key(w, k);
+    nmzp_mw_arr(w);
+    for (i = 0; i < n; i++) nmzp_mw_float(w, v[i]);
+    nmzp_mw_end_arr(w);
+}
+
+static int op_survival(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], used[8], proj[65];
+    const char *name, *device = nmzp_get_str(rq->args, "device");
+    const nmzp_val *iv = nmzp_get(rq->args, "ids");
+    long long layer = 1;
+    nmz_net *net = NULL;
+    nmz_survival sv;
+    double loss = 0;
+    int *ids = NULL, r = -1, i;
+    nmz_status s;
+    memset(&sv, 0, sizeof sv);
+    if (!g_srv.cfg.trace_enabled) return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)");
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e))
+        return -1;
+    if (!iv || iv->type != NMZP_ARRAY || iv->n < 3 || iv->n > 100000 ||
+        (!nmzp_is_nil(nmzp_get(rq->args, "layer")) && (!nmzp_get_int(rq->args, "layer", &layer) || layer < 1)))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is the text's ids (3 to 100000) and \"layer\" an int from 1");
+    if (!(ids = malloc(iv->n * sizeof *ids))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    for (i = 0; i < (int)iv->n; i++) {
+        long long v = -1;
+        nmzp_int(iv->items[i], &v);
+        ids[i] = (int)v;
+    }
+    if (work_device(device, used, sizeof used, e)) goto out;
+    if (work_load(path, &net, e)) goto done;
+    for (i = 0; i < (int)iv->n; i++)
+        if (!nmz_net_vocab(net) || ids[i] < 0 || ids[i] >= nmz_net_vocab(net)->size) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\"[%d] is not an id of the model's vocabulary", i);
+            goto done;
+        }
+    if ((s = nmz_net_survival(net, ids, (int)iv->n - 1, (int)layer, &sv, &loss)) != NMZ_OK) {
+        api_lib_fail(e, s, "compare");
+        goto done;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "kind", sv.kind);
+    nmzp_mw_kint(w, "layer", sv.layer);
+    nmzp_mw_kint(w, "steps", sv.T);
+    nmzp_mw_kint(w, "units", sv.units);
+    nmzp_mw_kfloat(w, "loss", loss);
+    doubles_or_nil(w, "h", sv.h, sv.T);
+    doubles_or_nil(w, "c", sv.c, sv.T);
+    doubles_or_nil(w, "gate_prod", sv.gate_prod, sv.T);
+    doubles_or_nil(w, "x", sv.x, sv.T);
+    if (sv.n_keep) {
+        nmzp_mw_key(w, "n_keep");
+        nmzp_mw_arr(w);
+        for (i = 0; i < sv.T; i++) nmzp_mw_int(w, sv.n_keep[i]);
+        nmzp_mw_end_arr(w);
+    } else {
+        nmzp_mw_knil(w, "n_keep");
+    }
+    nmzp_mw_kstr(w, "device", used);
+    nmzp_mw_end_map(w);
+    r = 0;
+done:
+    work_device_done();
+out:
+    nmz_survival_free(&sv);
+    nmz_net_free(net);
+    free(ids);
+    return r;
+}
+
 static int op_gates(request *rq, nmzp_mw *w, api_error *e) { return inspect(rq, 0, w, e); }
 static int op_attention(request *rq, nmzp_mw *w, api_error *e) { return inspect(rq, 1, w, e); }
 
@@ -1329,7 +1492,7 @@ static int op_step(request *rq, api_error *e) {
     long version = 0;
     int events = 0, truncated = 0, r = 1, want_trace = 0;
     nmzp_get_bool(rq->args, "trace", &want_trace);
-    if (want_trace && !g_srv.cfg.trace_enabled)
+    if ((want_trace || nmzp_get(rq->args, "view")) && !g_srv.cfg.trace_enabled)
         return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)"), 1;
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         store_model_file(proj, name, path, sizeof path, &version, storage, e) || work_gpu_driver(rq->args, e))
@@ -1341,14 +1504,18 @@ static int op_step(request *rq, api_error *e) {
     nmzp_mw_init(&w, &head);
     nmzp_mw_map(&w);
     if (work_device(device, used, sizeof used, e)) goto out;
-    if (!work_load(path, &net, e) && !work_step(net, rq->args, &lines, &events, &truncated, &w, e)) {
+    if (!work_load(path, &net, e) &&
+        !(nmzp_get(rq->args, "view") ? work_explain(net, rq->args, 1, &lines, &w, e)
+                                    : work_step(net, rq->args, &lines, &events, &truncated, &w, e))) {
         work_device_done();
         if (store_put_model(proj, name, &rq->u, storage, net, 3, claim, NULL, NULL, e)) goto out;
         nmzp_mw_kint(&w, "version", version);
-        nmzp_mw_kint(&w, "events", events);
-        nmzp_mw_kbool(&w, "truncated", truncated);
-        nmzp_mw_kstr(&w, "format", "jsonl");
-        nmzp_mw_kint(&w, "size", (long long)lines.len);
+        if (!nmzp_get(rq->args, "view")) { /* (the view's head has its format and size) */
+            nmzp_mw_kint(&w, "events", events);
+            nmzp_mw_kbool(&w, "truncated", truncated);
+            nmzp_mw_kstr(&w, "format", "jsonl");
+            nmzp_mw_kint(&w, "size", (long long)lines.len);
+        }
         nmzp_mw_kstr(&w, "device", used);
         nmzp_mw_end_map(&w);
         store_model_unclaim(proj, name, claim);
@@ -2147,6 +2314,7 @@ static const struct op {
              {"models.step", PERM_TRAIN, 0, NULL, op_step},
              {"models.gradcheck", PERM_READ, 0, op_gradcheck, NULL},
              {"models.gates", PERM_READ, 0, op_gates, NULL},
+             {"models.survival", PERM_READ, 0, op_survival, NULL},
              {"models.attention", PERM_READ, 0, op_attention, NULL},
              {"models.reinit", PERM_TRAIN, 0, op_reinit, NULL},
              {"models.set", PERM_TRAIN, 0, op_set, NULL},

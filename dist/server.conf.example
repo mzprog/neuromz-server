@@ -270,17 +270,6 @@ max_inflight_per_connection = 8
 # 0..2048
 upload_zstd_window_mb = 128
 
-# The largest dataset one job may hold in memory, in MiB: every file of a multi-file run
-# together; for windows cut from a series, the series and the targets (each batch's windows
-# are cut when needed, not kept).
-# 1..10000000
-max_dataset_memory_mb = 4096
-
-# The largest number in a model description (units, filters, kernel, embedding and input
-# sizes), checked before the model is built.
-# 1..100000000
-max_layer_size = 16384
-
 # The most epochs a job may run (its own options and the model's stored configuration).
 # 1..100000000
 max_epochs = 10000

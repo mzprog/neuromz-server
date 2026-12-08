@@ -384,8 +384,8 @@ static void keep_for_next(job *j, nmz_net **net) {
 
 /* The next training job's datasets, made while this one trains, so the GPU does not wait for them between the
  * stages: each table parsed into the dataset cache (as the job's own read would parse it), then the dataset made
- * from it as the job will make it, with a lazy dataset's window scales (work_data_prepare), within
- * max_dataset_memory_mb. Tables only: text and images are read by the job. Joined at the end of the job; the
+ * from it as the job will make it, with a lazy dataset's window scales (work_data_prepare), each when it fits
+ * in the memory available. Tables only: text and images are read by the job. Joined at the end of the job; the
  * datasets made go to this worker when it runs that job next (a kept net's stage), else they go. */
 typedef struct prefetch {
     plat_thread th;
@@ -405,7 +405,6 @@ static int prefetch_due(const prefetch *p, double now) { return !p->started && n
 static void prefetch_run(void *arg) {
     prefetch *p = (prefetch *)arg;
     nmzp_val *req = nmzp_decode(p->body, p->body_n, NULL, 0);
-    size_t bytes = 0, max = (size_t)g_srv.cfg.max_dataset_memory_mb << 20;
     long limit = 0;
     int k, header = -1, hb;
     long long lv;
@@ -424,7 +423,7 @@ static void prefetch_run(void *arg) {
         if (sha[0] && !dcache_get(sha, path, p->names[k], !strcmp(format, "nmzd"), &t, &ref, &e)) dcache_release(&ref);
     }
     for (k = 0; req && k < p->n; k++) /* then the datasets, as the job makes them (normalize_from: no limit) */
-        (void)work_data_prepare(&p->made, &bytes, max, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : (int)limit,
+        (void)work_data_prepare(&p->made, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : (int)limit,
                                 header, req, p->kinds[k] == WORK_DATA_VALIDATION ? WORK_DATA_VALIDATION : 0);
     nmzp_val_free(req);
 }
@@ -579,7 +578,6 @@ void run_job(job *j) {
     }
     nmz_net_free(kept); /* not this version's: the file was replaced since */
     kept = NULL;
-    if (!strcmp(j->type, "train") && work_fits_training(net, on_gpu, &e)) goto failed;
     tm_model = nmzp_clock();
     if (j->cancel) { /* a cancel during the setup ends it here, not after the data are read */
         api_fail(&e, NMZP_E_CANCELLED, "cancelled");
@@ -627,8 +625,7 @@ void run_job(job *j) {
         if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
     }
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
-    { /* every dataset of the run, from the parsed tables, within max_dataset_memory_mb (a series, not its windows) */
-        double bytes = 0, max = (double)g_srv.cfg.max_dataset_memory_mb * 1048576.0;
+    { /* every dataset of the run, from the parsed tables (each refused by the library when it does not fit) */
         const char *groups = nmzp_get_str(req, "normalize_groups");
         n_parts = j->n_sets ? j->n_sets : 1;
         if (!(parts = calloc((size_t)n_parts, sizeof *parts))) {
@@ -643,13 +640,6 @@ void run_job(job *j) {
             if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, 0, &parts[k], &e))
                 goto failed;
             if (k == 0) snprintf(data_src, sizeof data_src, "%s", dcache_last_source());
-            bytes += (double)nmz_dataset_bytes(parts[k]); /* windows: their series and targets */
-            if (bytes > max) {
-                api_fail(&e, NMZP_E_INVALID_ARGUMENT, "the run's datasets take more than max_dataset_memory_mb (%d MiB) in "
-                         "memory (at dataset %d of %d; for windows, their series)", g_srv.cfg.max_dataset_memory_mb, k + 1,
-                         n_parts);
-                goto failed;
-            }
         }
         ds = parts[0];
         if (j->cancel) {

@@ -178,13 +178,6 @@ static const key k_keys[] = {
      "of 2 is used, rounded down); each compressed upload being received holds at most this much (or\n"
      "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
      "uncompressed uploads only (the capability upload-zstd is not announced)."},
-    {"limits", "max_dataset_memory_mb", T_INT, "4096", 1, 10000000, NULL, F(max_dataset_memory_mb),
-     "The largest dataset one job may hold in memory, in MiB: every file of a multi-file run\n"
-     "together; for windows cut from a series, the series and the targets (each batch's windows\n"
-     "are cut when needed, not kept)."},
-    {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
-     "The largest number in a model description (units, filters, kernel, embedding and input\n"
-     "sizes), checked before the model is built."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
     {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
@@ -214,6 +207,7 @@ static char g_source[N_KEYS][CFG_PATH + 32];
  * reported (config_warnings) so an older file keeps working */
 #define K_HTTP "it was for HTTP; the server has no HTTP"
 #define K_QUOTA "the storage quota is the only limit on what is stored (quota_mb, [storage] quota_per_user_mb)"
+#define K_MEMORY "a model and a dataset are measured before they are made, against the memory available"
 static const struct {
     const char *section, *name, *now, *why; /* now: the key it is; why: why it went */
 } k_old[] = {{"network", "max_clients", "max_connections", NULL},
@@ -225,8 +219,10 @@ static const struct {
              {"storage", "client_model_hours", NULL, "client_model_retention = ttl:HOURS says it"},
              {"storage", "max_model_mb", NULL, K_QUOTA},
              {"limits", "max_upload_mb", NULL, K_QUOTA},
-             {"limits", "max_import_mb", NULL, K_QUOTA}};
-static char g_warnings[1024];
+             {"limits", "max_import_mb", NULL, K_QUOTA},
+             {"limits", "max_layer_size", NULL, K_MEMORY},
+             {"limits", "max_dataset_memory_mb", NULL, K_MEMORY}};
+static char g_warnings[4096]; /* a line for each old key a file sets */
 
 const char *config_warnings(void) { return g_warnings; }
 

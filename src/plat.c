@@ -571,6 +571,14 @@ long long plat_file_size(const char *path) {
     return n;
 }
 
+int plat_fseek64(FILE *f, long long offset) {
+#if defined(_WIN32)
+    return _fseeki64(f, offset, SEEK_SET) ? -1 : 0;
+#else
+    return fseeko(f, (off_t)offset, SEEK_SET) ? -1 : 0;
+#endif
+}
+
 long long plat_disk_free(const char *path) {
 #if defined(_WIN32)
     ULARGE_INTEGER avail;
@@ -582,25 +590,6 @@ long long plat_disk_free(const char *path) {
     struct statvfs st;
     if (statvfs(path, &st)) return -1;
     return (long long)st.f_bavail * (long long)st.f_frsize;
-#endif
-}
-
-long long plat_mem_available(void) {
-#if defined(_WIN32)
-    MEMORYSTATUSEX m;
-    m.dwLength = sizeof m;
-    return GlobalMemoryStatusEx(&m) ? (long long)m.ullAvailPhys : -1;
-#elif defined(__linux__)
-    char line[160];
-    long long kb = -1;
-    FILE *f = fopen("/proc/meminfo", "r"); /* MemAvailable: what can be used without swapping */
-    if (!f) return -1;
-    while (fgets(line, sizeof line, f))
-        if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
-    fclose(f);
-    return kb < 0 ? -1 : kb * 1024;
-#else
-    return -1; /* unknown here: the allocation itself says */
 #endif
 }
 

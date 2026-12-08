@@ -166,8 +166,7 @@ sharing `jobs_internal.h`.
   protocol's subset, 262 144 values, depth 32), an upload's size before its first byte and its
   SHA-256 at END, types, names, permissions, ownership, ranges (epochs ≤ `max_epochs`, a
   non-negative seed, sample indices, float32 inputs in whole samples, generation counts and lengths,
-  trace events ≤ `[trace] max_events`), a dataset's format at upload (content when loaded), every
-  number of a model description against `max_layer_size` before `nmz_model_new` allocates. The
+  trace events ≤ `[trace] max_events`), a dataset's format at upload (content when loaded). The
   library's own checks remain and their messages pass through.
 - **One storage limit: the quota.** Nothing else bounds what is stored: no largest model, upload or
   imported file. Everything a user stores counts against their `quota_mb` and the project's
@@ -176,13 +175,14 @@ sharing `jobs_internal.h`.
   limit. A transfer of known size is refused before its first byte (`store_room`), and a write is
   checked again when it is stored; the error gives the size, the use and what is free. Uploads go to
   disk as they arrive (an upload's own file, or a resumable one's), never whole into memory.
-- **The machine's limits are said, not configured.** A model file larger than the memory free now
-  is refused before it is read, a training job whose gradients and optimizer state do not fit (in
-  the server's memory, or on the GPU in the device's) before its first step, each with what it
-  needs and what is free; an allocation that fails says the same.
-- **`max_dataset_memory_mb`** (4096) bounds what one job holds: every file of a run; for windows,
-  the series and targets. `server.capabilities` has `limits.max_dataset_memory_mb` and `datasets`
-  (`held`, `mb`, `peak_mb`, `limit_mb`, `windows: "lazy"`), printed by `show server`.
+- **The machine's limits are measured, not configured.** The library measures before it allocates:
+  a model from its description or file (its layers shaped, nothing allocated), training (gradients,
+  the optimizer's state, a batch's activations) before the first step, a model's first pass on a
+  GPU, a dataset before its arrays, each against the memory available where it runs (MemAvailable,
+  the available physical memory, the GPU's free memory from CUDA); what does not fit is
+  `out_of_memory` with what it needs and what is available. `server.info`'s limits give
+  `memory_available_mb`; `server.capabilities`' `datasets` (`held`, `mb`, `peak_mb`, `available_mb`,
+  `windows: "lazy"`) is printed by `show server`.
 
 ## The store: models
 
@@ -232,6 +232,9 @@ sharing `jobs_internal.h`.
   what they print for a model of its own. Without a text they read the model's training data:
   the dataset of the job that wrote its current version (`store_model_job`, `jobs_dataset`), the
   first characters as the program takes of its file. Only `models.download` sends a model.
+  Traces too (capability `trace-views`): `models.trace` and `models.step` with `view` make the
+  program's pass from its sample (`nmz_net_trace_pass`) and send the lines its views print
+  (`nmz_explain_trace`), `models.survival` a comparison's numbers; every value goes only to `--out`.
 - **`models.create`:** `--data NAME` takes a CSV's vocabulary from its fields (the library knows
   rows by their header, as datasets are stored as `NAME.data`); the structured form takes `length`,
   `temperature`, `end` and `dataset` (the vocabulary's, `--vocab`) and answers `line` for a text
@@ -359,7 +362,7 @@ sharing `jobs_internal.h`.
   on a thread of its own, looked for again every 0.5 s while the job trains; then that thread makes
   the job's datasets from them, as the job's own read would (its request: columns, windows, limit,
   header), with a windowed dataset's per-window scales (`nmz_dataset_window_scales`), held and
-  counted like a job's, at most `max_dataset_memory_mb` of them. When the job ends, they go to its
+  counted like a job's, each when it fits in the memory available. When the job ends, they go to its
   worker if it runs the next job (a kept net's stage), else they are freed; that job's reads take
   them by dataset, content hash, limit, header and kind (timing `data=prepared`), and the rest are
   freed after its setup. Between three stages of a windowed forecaster on a GTX 1660 Ti the GPU's

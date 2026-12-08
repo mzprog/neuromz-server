@@ -341,20 +341,37 @@ static void t_malformed(void) {
         nmzp_client_close(&c);
     }
     free(big);
-    { /* sizes are checked before the library builds anything */
+    { /* a model is measured before the library allocates anything: one beyond the memory available is refused
+       * with what it needs and what is available (twelve layers of 46000 x 46000: about 190 GiB), an absurd one
+       * as too large, never wrapped */
         req r;
         nmzp_error e;
         nmzp_val *v = NULL;
+        int k;
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-huge");
         nmzp_mw_key(&r.w, "args");
         nmzp_mw_arr(&r.w);
         nmzp_mw_str(&r.w, "2");
-        nmzp_mw_str(&r.w, "1000000:relu");
+        for (k = 0; k < 13; k++) nmzp_mw_str(&r.w, "46000:relu");
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
-        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "max_layer_size"),
-              "a layer of a million units: %s %s", e.name, e.message);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "out_of_memory") && strstr(e.message, "GiB of memory;") &&
+                  strstr(e.message, "is available"),
+              "a model beyond the memory available: %s %s", e.name, e.message);
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-huge");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "2");
+        nmzp_mw_str(&r.w, "100000000:relu");
+        nmzp_mw_str(&r.w, "100000000:relu");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "100000000"),
+              "an absurd model: %s %s", e.name, e.message);
         nmzp_val_free(v);
         begin(&r, "models.describe");
         nmzp_mw_kstr(&r.w, "name", "it-huge");
