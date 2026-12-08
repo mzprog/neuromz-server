@@ -18,8 +18,9 @@ speaks has its own number (protocol 1,
   last one to end (`holding.sessions` counts them; `server.release` is
   `conflict` meanwhile). `models.set` stores the chat format
   (`chat_user`, `chat_agent`). SmolLM-135M, three turns of 128 tokens on a
-  GTX 1660 Ti: 100 to 112 tokens/s per turn, 4.2 s in all, against 17 to
-  26 tokens/s and 19.8 s on the server's CPU.
+  GTX 1660 Ti: 116 to 120 tokens/s per turn, 3.6 s in all, against 27.4 to
+  27.9 tokens/s and 14.1 s on the server's CPU (an Intel Core i5-8500),
+  which no longer slows down from turn to turn (the library at 216f03e).
 - **`models.set` takes the training settings by name** (capability
   `training-settings`): `settings`, `{"lr": "0.005", "shuffle": "off"}`,
   each checked by the library and all or nothing; the reply's `training`
