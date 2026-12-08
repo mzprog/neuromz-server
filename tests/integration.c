@@ -155,7 +155,7 @@ static void text_layers(req *r, const char *const *layers) {
 }
 
 /* a character Transformer for the prose dataset it-prose (18 characters) */
-static const char *const k_prose_gpt[] = {"128", "embed:32", "32:heads=4", "32:heads=4", "18:out", NULL};
+static const char *const k_prose_gpt[] = {"128", "32:embed", "32:heads=4", "32:heads=4", "18:out", NULL};
 
 /* one request on a connection of its own: 0 = answered (*v), 1 = an ERROR (e), -1 = no connection */
 static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
@@ -1921,7 +1921,7 @@ static void t_generate_stream(void) {
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-names-gpt");
         {
-            static const char *const gpt[] = {"32", "embed:32", "32:heads=4:ff=96:dropout=0.1", "32:heads=4:ff=96:dropout=0.1",
+            static const char *const gpt[] = {"32", "32:embed", "32:heads=4:ff=96:dropout=0.1", "32:heads=4:ff=96:dropout=0.1",
                                               "23:out", NULL};
             text_layers(&r, gpt);
         }
@@ -2827,7 +2827,7 @@ static int t_gpu(void) {
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-gpu");
         {
-            static const char *const gpt[] = {"32", "embed:32", "32:heads=4:ff=96:dropout=0.1", "32:heads=4:ff=96:dropout=0.1",
+            static const char *const gpt[] = {"32", "32:embed", "32:heads=4:ff=96:dropout=0.1", "32:heads=4:ff=96:dropout=0.1",
                                               "41:out", NULL};
             text_layers(&r, gpt);
         }
@@ -2837,7 +2837,7 @@ static int t_gpu(void) {
         begin(&r, "models.create");
         nmzp_mw_kstr(&r.w, "name", "it-cpu");
         {
-            static const char *const lstm[] = {"16", "embed:16", "64:lstm", "41:out", NULL};
+            static const char *const lstm[] = {"16", "16:embed", "64:lstm", "41:out", NULL};
             text_layers(&r, lstm);
         }
         nmzp_mw_kstr(&r.w, "dataset", "it-names");
@@ -3477,7 +3477,7 @@ static void t_text_rows(void) {
     nmzp_mw_arr(&r.w);
     nmzp_mw_str(&r.w, "text"); /* the text model syntax: text LENGTH ... */
     nmzp_mw_str(&r.w, "64");
-    nmzp_mw_str(&r.w, "embed:8");
+    nmzp_mw_str(&r.w, "8:embed");
     nmzp_mw_str(&r.w, "8:heads=2");
     nmzp_mw_str(&r.w, "26:out");
     nmzp_mw_str(&r.w, "--vocab");
