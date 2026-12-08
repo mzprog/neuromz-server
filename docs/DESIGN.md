@@ -84,8 +84,10 @@ sharing `jobs_internal.h`.
   (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`, `body_timeout_s`) are reported
   at start and by `--print-config`, then ignored, so old files keep working.
 - **Compute keys**, process-wide, set before any job or request:
-  - `cpu_kernels = fast | reference` (fast) for every CPU job and request; traces always run on the
-    reference; `server.capabilities` says which.
+  - `cpu_kernels = fast | reference` (fast) for every CPU job and request; `server.capabilities` says
+    which. The teaching views (`models.trace`, `models.step`, `models.gradcheck`, `models.survival`,
+    flagged `OP_REFERENCE` in `api.c`'s table) always run on the reference loops, on the request's
+    thread only, as the program's do.
   - `cpu_threads` (0 = OpenMP's default: `OMP_NUM_THREADS` if set at start, else every core) goes to
     `nmz_threads_set` and wins over `OMP_NUM_THREADS` (setting that in `main` is too late: the
     OpenMP runtime read it at load). Reported as the cpu backend's `threads`. Built with OpenMP when

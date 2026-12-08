@@ -32,6 +32,12 @@ speaks has its own number (protocol 1,
   to 18 KB, a 256-unit dense net from 6.8 MB to 20 KB.
   `models.survival` answers a comparison's numbers for one model (570 bytes
   for two models, instead of 87 MB of traces).
+- **Fixed: the teaching views compute as the program's do.** `models.trace`,
+  `models.step`, `models.gradcheck` and `models.survival` use the library's
+  reference CPU loops whatever `cpu_kernels` says, as the program does
+  locally and as the design said: a `step` on the server's CPU gives the same
+  weights as the program's, where 472 of a small Transformer's values
+  differed in their last digits.
 - **No fixed memory limits:** `[limits] max_layer_size` and
   `max_dataset_memory_mb` are removed (a configuration that still sets them
   starts, saying why). The library measures a model, training and a dataset

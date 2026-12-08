@@ -2291,10 +2291,15 @@ static int op_job_output(request *rq, api_error *e) {
 typedef int (*op_fn)(request *rq, nmzp_mw *w, api_error *e);
 typedef int (*stream_fn)(request *rq, api_error *e); /* 0 = its last frame went out, 1 = answer e, -1 = gone */
 
+enum {
+    OP_UPLOAD = 1,   /* takes a stream (§8.1) */
+    OP_REFERENCE = 2 /* a teaching view: the reference CPU loops, as the program's, whatever cpu_kernels says */
+};
+
 static const struct op {
     const char *name;
     unsigned perm;
-    int upload; /* takes a stream (§8.1) */
+    unsigned flags; /* OP_UPLOAD, OP_REFERENCE */
     op_fn fn;
     stream_fn stream;
 } k_ops[] = {{"health", PERM_READ, 0, op_health, NULL},
@@ -2305,7 +2310,7 @@ static const struct op {
              {"models.list", PERM_READ, 0, op_list_models, NULL},
              {"models.describe", PERM_READ, 0, op_describe, NULL},
              {"models.delete", PERM_TRAIN, 0, op_delete_model, NULL},
-             {"models.upload", PERM_TRAIN, 1, op_upload_model, NULL},
+             {"models.upload", PERM_TRAIN, OP_UPLOAD, op_upload_model, NULL},
              {"models.download", PERM_READ, 0, NULL, op_download},
              {"models.parameters", PERM_READ, 0, NULL, op_parameters},
              {"models.predict", PERM_READ, 0, op_predict, NULL},
@@ -2315,20 +2320,20 @@ static const struct op {
              {"chat.open", PERM_READ, 0, op_chat_open, NULL},
              {"chat.turn", PERM_READ, 0, NULL, op_chat_turn},
              {"chat.close", PERM_READ, 0, op_chat_close, NULL},
-             {"models.trace", PERM_READ, 0, NULL, op_trace},
-             {"models.step", PERM_TRAIN, 0, NULL, op_step},
-             {"models.gradcheck", PERM_READ, 0, op_gradcheck, NULL},
+             {"models.trace", PERM_READ, OP_REFERENCE, NULL, op_trace},
+             {"models.step", PERM_TRAIN, OP_REFERENCE, NULL, op_step},
+             {"models.gradcheck", PERM_READ, OP_REFERENCE, op_gradcheck, NULL},
              {"models.gates", PERM_READ, 0, op_gates, NULL},
-             {"models.survival", PERM_READ, 0, op_survival, NULL},
+             {"models.survival", PERM_READ, OP_REFERENCE, op_survival, NULL},
              {"models.attention", PERM_READ, 0, op_attention, NULL},
              {"models.reinit", PERM_TRAIN, 0, op_reinit, NULL},
              {"models.set", PERM_TRAIN, 0, op_set, NULL},
-             {"datasets.upload", PERM_TRAIN, 1, op_upload_dataset, NULL},
+             {"datasets.upload", PERM_TRAIN, OP_UPLOAD, op_upload_dataset, NULL},
              {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},
              {"models.import_offset", PERM_TRAIN, 0, op_import_offset, NULL},
-             {"models.import_upload", PERM_TRAIN, 1, op_import_upload, NULL},
+             {"models.import_upload", PERM_TRAIN, OP_UPLOAD, op_import_upload, NULL},
              {"models.import", PERM_TRAIN, 0, op_import, NULL},
-             {"datasets.derive", PERM_TRAIN, 1, op_derive_dataset, NULL},
+             {"datasets.derive", PERM_TRAIN, OP_UPLOAD, op_derive_dataset, NULL},
              {"datasets.register", PERM_TRAIN, 0, op_register_dataset, NULL},
              {"datasets.list", PERM_READ, 0, op_list_datasets, NULL},
              {"storage.usage", PERM_READ, 0, op_storage_usage, NULL},
@@ -2380,7 +2385,7 @@ static const struct op *find_op(const char *name) {
 
 int api_takes_stream(const char *op) {
     const struct op *o = find_op(op);
-    return o ? o->upload : -1;
+    return o ? (o->flags & OP_UPLOAD) != 0 : -1;
 }
 
 unsigned api_permission(const char *op) {
@@ -2394,10 +2399,11 @@ void api_run(request *rq) {
     nmzp_buf out;
     nmzp_mw w;
     double t0 = nmzp_clock();
-    int r, done = 0, gone = 0;
+    int r, done = 0, gone = 0, ref = o && (o->flags & OP_REFERENCE);
     memset(&e, 0, sizeof e);
     nmzp_buf_init(&out);
     nmzp_mw_init(&w, &out);
+    if (ref) nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE); /* this request only: other threads keep theirs */
     if (!o) {
         api_fail(&e, NMZP_E_UNKNOWN_OPERATION, "no operation '%s'", rq->op);
     } else if (o->stream) {
@@ -2420,6 +2426,7 @@ void api_run(request *rq) {
     } else if (!e.code) {
         api_fail(&e, NMZP_E_INTERNAL, "the operation failed without saying why");
     }
+    if (ref) nmz_cpu_kernels_set_thread(-1);
     if (!done && !gone) conn_send_error(rq->conn, rq->id, &e);
     log_line(e.code && e.code >= 500 && e.code < 600 && e.code != NMZP_E_UNAVAILABLE ? LOG_ERROR : LOG_INFO, "request",
              "session=%s id=%lu user=%s op=%s result=%s bytes=%lu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,
