@@ -7,6 +7,13 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Chat sessions** (capability `chat`): `chat.open` loads a text model
+  for the connection with its attention cache, `chat.turn` streams an
+  answer and keeps the cache, so a turn encodes only its new text;
+  `chat.close`, the connection's end or `[chat] idle_minutes` (15) end a
+  session; `[chat] sessions_per_user` (4; 0 = none) bounds them. Sessions
+  run on the CPU. `models.set` stores the chat format (`chat_user`,
+  `chat_agent`).
 - **`models.set` takes the training settings by name** (capability
   `training-settings`): `settings`, `{"lr": "0.005", "shuffle": "off"}`,
   each checked by the library and all or nothing; the reply's `training`

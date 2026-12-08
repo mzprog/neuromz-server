@@ -295,6 +295,19 @@ max_layer_size = 16384
 # 1..100000000
 max_epochs = 10000
 
+[chat]
+
+# Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its
+# attention cache between turns, on the CPU. 0 = no chat sessions (the capability chat is not
+# announced).
+# 0..1000
+sessions_per_user = 4
+
+# A chat session unused this many minutes ends (its connection closing ends it too); 0 = only
+# chat.close or the connection's end.
+# 0..100000
+idle_minutes = 15
+
 [trace]
 
 # Allow models.trace (one sample forward and backward, every value).

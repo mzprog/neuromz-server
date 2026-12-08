@@ -252,6 +252,8 @@ void api_capability_list(nmzp_mw *w) {
                                           * syntax; models.create "line" */
     nmzp_mw_str(w, "hold-limits"); /* max_held_per_user; held jobs count against max_queued_jobs; batches.create jobs */
     nmzp_mw_str(w, "training-settings"); /* models.set "settings" by name; its reply's "training" */
+    if (g_srv.cfg.chat_sessions_per_user > 0)
+        nmzp_mw_str(w, "chat"); /* chat.open, chat.turn, chat.close; models.set chat_user, chat_agent */
     if (g_srv.cfg.auth_enabled && accounts_users_mode()) {
         nmzp_mw_str(w, "users");
         nmzp_mw_str(w, "projects");
@@ -907,6 +909,7 @@ typedef struct gen_stream {
     int started, gone;
     char used[8];
     const mcache_ref *ref;
+    int chat, reused, cached; /* a chat turn: END says what the session's cache gave and holds */
 } gen_stream;
 
 static int gen_head(gen_stream *gs) {
@@ -942,6 +945,37 @@ static int gen_piece(void *arg, const char *p, size_t n) {
     return 0;
 }
 
+/* after the generation (failed: it returned an error): END {size, sha256[, reused, cached]}, or the error when
+ * nothing was sent yet. 0 sent, 1 an error to answer, -1 the stream stops here */
+static int gen_finish(gen_stream *gs, int failed, api_error *e) {
+    request *rq = gs->rq;
+    unsigned char digest[32];
+    nmzp_buf end;
+    nmzp_mw w;
+    int r;
+    if (failed) return gs->started ? -1 : 1; /* after the head, END cannot be sent truthfully */
+    if (gs->gone) return -1;
+    if (rq->abort) {
+        api_fail(e, NMZP_E_CANCELLED, "the generation was aborted");
+        return gs->started ? -1 : 1; /* after the head, an ERROR cannot follow its stream: the client aborted anyway */
+    }
+    if (!gs->started && gen_head(gs)) return -1;
+    nmzp_sha256_final(&gs->sha, digest);
+    nmzp_buf_init(&end);
+    nmzp_mw_init(&w, &end);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "size", (long long)gs->size);
+    nmzp_mw_kbin(&w, "sha256", digest, 32);
+    if (gs->chat) {
+        nmzp_mw_kint(&w, "reused", gs->reused);
+        nmzp_mw_kint(&w, "cached", gs->cached);
+    }
+    nmzp_mw_end_map(&w);
+    r = conn_send(rq->conn, NMZP_END, 0, rq->id, end.data, end.len) ? -1 : 0;
+    nmzp_buf_free(&end);
+    return r;
+}
+
 static int op_generate_stream(request *rq, api_error *e) {
     char path[CFG_PATH], proj[65];
     nmz_net *net = NULL;
@@ -964,36 +998,81 @@ static int op_generate_stream(request *rq, api_error *e) {
     work_device_keep(keep);
     if (!mcache_load(proj, name, path, stamp, gs.used, &net, &ref, e)) {
         gs.ref = &ref;
-        if (!work_generate_stream(net, rq->args, gen_piece, &gs, e)) {
-            if (gs.gone) {
-                r = -1;
-            } else if (rq->abort) {
-                api_fail(e, NMZP_E_CANCELLED, "the generation was aborted");
-                r = gs.started ? -1 : 1; /* after the head, an ERROR cannot follow its stream: the client aborted anyway */
-            } else if (!gs.started && gen_head(&gs)) {
-                r = -1;
-            } else {
-                unsigned char digest[32];
-                nmzp_buf end;
-                nmzp_mw w;
-                nmzp_sha256_final(&gs.sha, digest);
-                nmzp_buf_init(&end);
-                nmzp_mw_init(&w, &end);
-                nmzp_mw_map(&w);
-                nmzp_mw_kint(&w, "size", (long long)gs.size);
-                nmzp_mw_kbin(&w, "sha256", digest, 32);
-                nmzp_mw_end_map(&w);
-                r = conn_send(rq->conn, NMZP_END, 0, rq->id, end.data, end.len) ? -1 : 0;
-                nmzp_buf_free(&end);
-            }
-        } else if (gs.started) { /* failed after the head: END cannot be sent truthfully; the stream stops here */
-            r = -1;
-        }
+        r = gen_finish(&gs, work_generate_stream(net, rq->args, gen_piece, &gs, e) != 0, e);
         /* a generation the client stopped ended cleanly (the library resets the net): the net stays usable */
         mcache_done(&ref, net, keep, r == 0 || rq->abort || gs.gone || (!gs.started && request_error(e)));
     }
     work_device_done();
     return r;
+}
+
+/* chat.open: the model loaded for this connection with its generation session (chat.c); a text model with its
+ * chat format */
+static int op_chat_open(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[65], id[40];
+    const char *name;
+    nmz_net *net = NULL;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_load(path, &net, e))
+        return -1;
+    if ((!nmz_net_vocab(net) && !nmz_net_tokenizer(net)) || !nmz_net_is_sequence(net)) {
+        nmz_net_free(net);
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "chat needs a text model (a vocabulary or a BPE tokenizer)");
+    }
+    if (!nmz_net_chat_user(net) || !nmz_net_chat_agent(net)) {
+        nmz_net_free(net);
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "model '%s' has no chat format: set its chat_user and chat_agent "
+                                                     "(models.set) to the format it was trained on",
+                        name);
+    }
+    if (g_srv.cfg.chat_sessions_per_user < 1) {
+        nmz_net_free(net);
+        return api_fail(e, NMZP_E_FORBIDDEN, "chat sessions are off on this server ([chat] sessions_per_user = 0)");
+    }
+    if (chat_open(rq->session, rq->u.name, net, id, sizeof id, e)) {
+        nmz_net_free(net);
+        return -1;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "session", id);
+    nmzp_mw_kstr(w, "device", "cpu");
+    nmzp_mw_kint(w, "idle_minutes", g_srv.cfg.chat_idle_minutes);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* chat.turn: the answer to the conversation in "prime" as a download while it is generated (as
+ * models.generate_stream); END adds "reused" and "cached" */
+static int op_chat_turn(request *rq, api_error *e) {
+    const char *sid = nmzp_get_str(rq->args, "session");
+    nmz_net *net = NULL;
+    nmz_gen_session *gen = NULL;
+    chat_session *cs;
+    gen_stream gs;
+    int r;
+    memset(&gs, 0, sizeof gs);
+    gs.rq = rq;
+    gs.chat = 1;
+    nmzp_sha256_init(&gs.sha);
+    if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one chat.open returned"), 1;
+    if (!(cs = chat_take(sid, rq->session, &net, &gen, e))) return 1;
+    if (work_device("cpu", gs.used, sizeof gs.used, e)) {
+        chat_give_back(cs);
+        return 1;
+    }
+    r = gen_finish(&gs, work_chat_turn(net, gen, rq->args, gen_piece, &gs, &gs.reused, &gs.cached, e) != 0, e);
+    work_device_done();
+    chat_give_back(cs);
+    return r;
+}
+
+static int op_chat_close(request *rq, nmzp_mw *w, api_error *e) {
+    const char *sid = nmzp_get_str(rq->args, "session");
+    if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one chat.open returned");
+    if (chat_close(sid, rq->session, e)) return -1;
+    nmzp_mw_map(w);
+    nmzp_mw_end_map(w);
+    return 0;
 }
 
 static int op_trace(request *rq, api_error *e) {
@@ -1154,12 +1233,18 @@ static int op_reinit(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 /* models.set's generation settings: "length" (0: none), "temperature" (0: none, generation uses 0.7), "end"
- * ("": none) */
+ * ("": none), and the chat format "chat_user", "chat_agent" ("": none) */
 static int set_generation(nmz_net *net, const nmzp_val *a, api_error *e) {
     double d;
-    const nmzp_val *ev = nmzp_get(a, "end");
+    const nmzp_val *ev = nmzp_get(a, "end"), *cu = nmzp_get(a, "chat_user"), *ca = nmzp_get(a, "chat_agent");
     if (!nmz_net_vocab(net) && !nmz_net_tokenizer(net))
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "length, temperature and end are a text model's generation settings");
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT,
+                        "length, temperature, end, chat_user and chat_agent are a text model's generation settings");
+    if ((!nmzp_is_nil(cu) && !nmzp_str(cu)) || (!nmzp_is_nil(ca) && !nmzp_str(ca)))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"chat_user\" and \"chat_agent\" are str (\"\": none)");
+    if ((!nmzp_is_nil(cu) && nmz_net_set_chat_user(net, *nmzp_str(cu) ? nmzp_str(cu) : NULL) != NMZ_OK) ||
+        (!nmzp_is_nil(ca) && nmz_net_set_chat_agent(net, *nmzp_str(ca) ? nmzp_str(ca) : NULL) != NMZ_OK))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
     if (!nmzp_is_nil(nmzp_get(a, "length"))) {
         if (!nmzp_get_num(a, "length", &d) || d != (double)(long)d || d < 0 || d > 100000000)
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"length\" is an integer 0 .. 100000000 (0: none)");
@@ -1217,12 +1302,13 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
         store_model_file(proj, name, path, sizeof path, NULL, storage, e))
         return -1;
     if (writable_model(name, e)) return -1;
-    int gen = !nmzp_is_nil(nmzp_get(rq->args, "length")) || !nmzp_is_nil(nmzp_get(rq->args, "temperature")) ||
+    int chat = !nmzp_is_nil(nmzp_get(rq->args, "chat_user")) || !nmzp_is_nil(nmzp_get(rq->args, "chat_agent"));
+    int gen = chat || !nmzp_is_nil(nmzp_get(rq->args, "length")) || !nmzp_is_nil(nmzp_get(rq->args, "temperature")) ||
               !nmzp_is_nil(nmzp_get(rq->args, "end"));
     const nmzp_val *settings = nmzp_get(rq->args, "settings");
     if (!nmzp_get(rq->args, "options") && !nmzp_get(rq->args, "args") && !settings && !norm && !gen)
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"settings\" (or \"options\", \"args\"), \"normalize\", or "
-                                               "\"length\", \"temperature\", \"end\": what to set");
+                                               "\"length\", \"temperature\", \"end\", \"chat_user\", \"chat_agent\": what to set");
     if (change_begin(proj, name, "set", claim, e)) return -1;
     if (!work_load(path, &net, e)) {
         nmz_train_opts o = *nmz_net_train_config(net);
@@ -1252,6 +1338,13 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
                         nmzp_mw_kfloat(w, "temperature", nmz_net_gen_temperature(net) > 0 ? nmz_net_gen_temperature(net)
                                                                                           : NMZ_GEN_TEMPERATURE);
                         nmzp_mw_kstr(w, "end", nmz_net_gen_end(net) ? nmz_net_gen_end(net) : "");
+                        nmzp_mw_end_map(w);
+                    }
+                    if (chat) { /* the turn format as stored */
+                        nmzp_mw_key(w, "chat");
+                        nmzp_mw_map(w);
+                        nmzp_mw_kstr(w, "user", nmz_net_chat_user(net) ? nmz_net_chat_user(net) : "");
+                        nmzp_mw_kstr(w, "agent", nmz_net_chat_agent(net) ? nmz_net_chat_agent(net) : "");
                         nmzp_mw_end_map(w);
                     }
                     nmzp_mw_end_map(w);
@@ -1639,6 +1732,9 @@ static const struct op {
              {"models.test", PERM_READ, 0, op_test, NULL},
              {"models.generate", PERM_READ, 0, op_generate, NULL},
              {"models.generate_stream", PERM_READ, 0, NULL, op_generate_stream},
+             {"chat.open", PERM_READ, 0, op_chat_open, NULL},
+             {"chat.turn", PERM_READ, 0, NULL, op_chat_turn},
+             {"chat.close", PERM_READ, 0, op_chat_close, NULL},
              {"models.trace", PERM_READ, 0, NULL, op_trace},
              {"models.step", PERM_TRAIN, 0, NULL, op_step},
              {"models.gradcheck", PERM_READ, 0, op_gradcheck, NULL},

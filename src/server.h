@@ -358,6 +358,23 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
                          api_error *e);
+/* chat.turn: one answer of a chat session, each piece to on_text as it is produced; *reused: positions of the
+ * prime taken from the session's cache, *cached: positions it holds after */
+int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
+                   void *arg, int *reused, int *cached, api_error *e);
+
+/* chat.c: chat sessions (capability chat): a text model and its generation session kept for one connection.
+ * chat_open takes the net (on success); chat_take marks a session busy and gives its net and session (NULL with
+ * the error set), chat_give_back ends the turn; a session ends with chat_close, its connection's end
+ * (chat_conn_closed) or [chat] idle_minutes unused (chat_sweep) */
+typedef struct chat_session chat_session;
+int chat_open(const char *conn, const char *owner, nmz_net *net, char *id, size_t idn, api_error *e);
+chat_session *chat_take(const char *id, const char *conn, nmz_net **net, nmz_gen_session **gen, api_error *e);
+void chat_give_back(chat_session *s);
+int chat_close(const char *id, const char *conn, api_error *e);
+void chat_conn_closed(const char *conn);
+void chat_sweep(double now);
+
 /* the trace as JSON lines into out; *events, *truncated */
 int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, api_error *e);
 /* models.step: one training step on the request's sample, applied to net; the trace's lines into out when

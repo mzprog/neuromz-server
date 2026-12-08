@@ -38,6 +38,8 @@ typedef struct server_config {
     int model_cache_mb, model_cache_idle_minutes;
     /* [trace] */
     int trace_enabled, trace_max_events;
+    /* [chat] sessions one user may hold (0: none), minutes unused before one ends (0: never) */
+    int chat_sessions_per_user, chat_idle_minutes;
     /* [logging] */
     char log_level[8], log_file[CFG_PATH], audit_file[CFG_PATH];
     /* where the values came from */

@@ -188,6 +188,13 @@ static const key k_keys[] = {
      "sizes), checked before the model is built; a built model above max_model_mb is refused too."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
+    {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
+     "Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its\n"
+     "attention cache between turns, on the CPU. 0 = no chat sessions (the capability chat is not\n"
+     "announced)."},
+    {"chat", "idle_minutes", T_INT, "15", 0, 100000, NULL, F(chat_idle_minutes),
+     "A chat session unused this many minutes ends (its connection closing ends it too); 0 = only\n"
+     "chat.close or the connection's end."},
     {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow models.trace (one sample forward and backward, every value)."},
     {"trace", "max_events", T_INT, "2000", 1, 10000000, NULL, F(trace_max_events), "Events per trace at most."},
     {"logging", "level", T_ENUM, "info", 0, 0, "debug|info|warn|error", F(log_level),

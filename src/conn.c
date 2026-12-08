@@ -866,6 +866,7 @@ static void serve(void *arg) {
         plat_cond_wait(&c->cv, &c->mu, 100);
     }
     plat_unlock(&c->mu);
+    chat_conn_closed(c->session); /* its chat sessions end with it */
     log_line(LOG_INFO, "connection", "session=%s ip=%s user=%s message=%s", c->session, c->peer, log_quote(c->u.name),
              log_quote("closed"));
     nmzp_close_graceful(c->s, 500); /* the client reads the last frame before the connection goes */
@@ -911,6 +912,7 @@ int conn_run(char *err, size_t errn) {
         if (nmzp_clock() - last_gpu_check > 10) { /* the GPU's idle release */
             work_gpu_idle_check();
             mcache_idle_check(); /* the model cache's idle release */
+            chat_sweep(nmzp_clock()); /* chat sessions unused for [chat] idle_minutes */
             last_gpu_check = nmzp_clock();
         }
         if (nmzp_clock() - last_sweep > 60) {

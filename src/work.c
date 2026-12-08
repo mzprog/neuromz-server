@@ -1179,6 +1179,47 @@ int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void 
     return 0;
 }
 
+/* chat.turn: the prime is the conversation so far (the program builds it); the session's cache keeps what it
+ * shares with the last turn's, so only the new text is encoded. A chat ends at the end of a text too. */
+int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
+                   void *arg, int *reused, int *cached, api_error *e) {
+    nmz_gen_opts g;
+    const char *stops[NMZ_GEN_MAX_STOPS];
+    long count;
+    uint64_t seed;
+    int length_set;
+    char *out = NULL;
+    nmz_status s;
+    char *bytes = NULL;
+    size_t n = 0;
+    const unsigned char *b = nmzp_bin(nmzp_get(req, "prime"), &n);
+    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
+    if (count > 1) return api_fail(e, NMZP_E_BAD_REQUEST, "a chat turn is one answer (count 1)");
+    if (b) { /* the conversation as bytes: a byte-level model's answers need not be valid UTF-8 */
+        if (memchr(b, 0, n)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"prime\" has a zero byte");
+        if (!(bytes = malloc(n + 1))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        memcpy(bytes, b, n);
+        bytes[n] = '\0';
+        g.prime = bytes;
+    }
+    if (!g.prime || !*g.prime) {
+        free(bytes);
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"prime\" is required (a str, or bin): the conversation so far, ending "
+                                               "with the agent prefix");
+    }
+    g.seed = seed;
+    g.stop_at_end = 1;
+    g.on_text = on_text;
+    g.user = arg;
+    s = nmz_gen_session_generate(gen, &g, &out, NULL);
+    free(bytes);
+    if (s != NMZ_OK) return api_lib_fail(e, s, "chat");
+    free(out);
+    *reused = nmz_gen_session_reused(gen);
+    *cached = nmz_gen_session_cached(gen);
+    return 0;
+}
+
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];

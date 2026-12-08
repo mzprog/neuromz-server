@@ -605,7 +605,51 @@ static void test_settings_queue(void) {
     accounts_shutdown();
 }
 
+/* a text model for the chat sessions */
+static nmz_net *chat_net(void) {
+    char *a[] = {"text", "8", "4:embed", "4", "96:out", "--seed", "1"};
+    nmz_net *net = NULL;
+    return nmz_model_new(7, a, NULL, &net) == NMZ_OK ? net : NULL;
+}
+
+/* chat sessions: the per-user limit, the connection that owns one, one turn at a time, and the three ends
+ * (chat.close, the connection's end, idle_minutes unused) */
+static void test_chat_sessions(void) {
+    char id1[40], id2[40], id3[40];
+    nmz_net *net, *n2;
+    nmz_gen_session *gen;
+    chat_session *s;
+    api_error e;
+    g_srv.cfg.chat_sessions_per_user = 2;
+    g_srv.cfg.chat_idle_minutes = 15;
+    memset(&e, 0, sizeof e);
+    CHECK(chat_open("c1", "ann", chat_net(), id1, sizeof id1, &e) == 0 && strlen(id1) == 32);
+    CHECK(chat_open("c1", "ann", chat_net(), id2, sizeof id2, &e) == 0 && strcmp(id1, id2));
+    net = chat_net();
+    CHECK(chat_open("c1", "ann", net, id3, sizeof id3, &e) != 0 && e.code == NMZP_E_QUOTA_EXCEEDED &&
+          strstr(e.message, "sessions_per_user = 2")); /* the third of one user */
+    nmz_net_free(net);                                  /* still the caller's */
+    CHECK(chat_open("c2", "bob", chat_net(), id3, sizeof id3, &e) == 0); /* another user */
+    CHECK(!chat_take(id1, "c2", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND); /* not from another connection */
+    s = chat_take(id1, "c1", &n2, &gen, &e);
+    CHECK(s && n2 && gen);
+    CHECK(!chat_take(id1, "c1", &n2, &gen, &e) && e.code == NMZP_E_CONFLICT); /* one turn at a time */
+    CHECK(chat_close(id1, "c1", &e) == 0);  /* closed during its turn: freed when the turn ends */
+    if (s) chat_give_back(s);
+    CHECK(!chat_take(id1, "c1", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
+    CHECK(chat_close(id1, "c1", &e) != 0 && e.code == NMZP_E_NOT_FOUND);
+    chat_conn_closed("c2"); /* bob's connection ends: his session with it */
+    CHECK(!chat_take(id3, "c2", &n2, &gen, &e));
+    chat_sweep(nmzp_clock() + 14 * 60.0); /* used less than 15 minutes ago: kept */
+    s = chat_take(id2, "c1", &n2, &gen, &e);
+    CHECK(s != NULL);
+    if (s) chat_give_back(s);
+    chat_sweep(nmzp_clock() + 16 * 60.0); /* unused for 16 minutes: ended */
+    CHECK(!chat_take(id2, "c1", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
+}
+
 int main(void) {
+    test_chat_sessions();
     test_config();
     test_auth();
     test_paths();
