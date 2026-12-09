@@ -1603,8 +1603,8 @@ int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, n
     seq.pos = view_int(vw, "pos", -1);
     seq.head = view_int(vw, "head", -1);
     seq.attn_n = view_int(vw, "attn_n", 1);
-    /* the pass and its view, as the program makes them for a model of its own */
-    if ((s = nmz_net_trace_pass(net, &x, &t, &o, apply, NMZ_PASS_RECORD | NMZ_PASS_VIEWS, seq.layer, &p)) != NMZ_OK) {
+    /* the pass and its view, as the program makes them for a model of its own: what the view prints recorded */
+    if ((s = nmz_net_trace_view(net, &x, &t, &o, apply, &eo, &seq, &p)) != NMZ_OK) {
         api_lib_fail(e, s, apply ? "step" : "trace");
         goto out;
     }

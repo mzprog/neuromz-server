@@ -23,8 +23,15 @@ speaks has its own number (protocol 1,
   `models.gradcheck` and `models.trace` take the up-front memory check of a
   training job, on the CPU and the GPU, under `compute.max_ram_mb` and
   `compute.max_vram_mb` too; a trace counts what it records as well. With
-  SmolLM-135M under 1,200 MB: "a traced training pass (…) needs 5.7 GiB of
-  memory; 685.0 MiB is available" where it ended in "trace: out of memory".
+  SmolLM-135M over 15 positions under 1,200 MB: "a traced training pass
+  (…) needs 2.2 GiB of memory; 683.9 MiB is available" where it ended in
+  "trace: out of memory".
+- **`models.trace` and `models.step` record what they answer:** the pass
+  keeps the values its view prints (of each weight's update, the rows its
+  table shows; all of them with `full`) and nothing more; the lines are
+  the same. SmolLM-135M's trace over 15 positions: a peak of 2,961 MiB
+  instead of 7,256 MiB on the CPU (2,983 instead of 7,278 on the GPU), in
+  7.1 s instead of 46 s; the up-front check asks 2.2 GiB instead of 5.7.
 - **An upload's named SHA-256 is checked for every whole upload**, not only
   a compressed one: a dataset whose bytes are not the file it names is
   `integrity_error`, nothing stored.
