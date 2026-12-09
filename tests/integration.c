@@ -3713,7 +3713,8 @@ static void t_model_ops(void) {
  * models.attention and models.step, and the answers name tokens */
 static void t_token_model(void) {
     char text_path[1100], model_path[1100], vocab_arg[1100];
-    char *args[11] = {"text", "32", "16:embed", "16:heads=2", "300:out", "--vocab", NULL, "--bpe", "300", "--seed", "4"};
+    /* 280 tokens: 256 bytes and 24 merges (its text below gives 34 at most) */
+    char *args[11] = {"text", "32", "16:embed", "16:heads=2", "280:out", "--vocab", NULL, "--bpe", "280", "--seed", "4"};
     const char *sample = "the cat sat on the mat and the dog ate the bone";
     nmz_model_env env;
     nmz_net *net = NULL;
@@ -3738,7 +3739,7 @@ static void t_token_model(void) {
     snprintf(vocab_arg, sizeof vocab_arg, "%s", text_path);
     args[6] = vocab_arg;
     memset(&env, 0, sizeof env);
-    CHECK(nmz_model_new(11, args, &env, &net) == NMZ_OK && nmz_net_unit_count(net) == 300, "a BPE model: %s",
+    CHECK(nmz_model_new(11, args, &env, &net) == NMZ_OK && nmz_net_unit_count(net) == 280, "a BPE model: %s",
           nmz_last_error());
     CHECK(net && nmz_net_save(net, model_path) == NMZ_OK, "saved");
     nmz_net_free(net);
@@ -3753,7 +3754,7 @@ static void t_token_model(void) {
     {
         const nmzp_val *nx = nmzp_get(v, "next");
         const nmzp_val *first = nx && nx->type == NMZP_ARRAY && nx->n == 10 ? nx->items[0] : NULL;
-        CHECK(first && nmzp_get_str(first, "token") && nmzp_get_int(first, "id", &id) && id >= 0 && id < 300 &&
+        CHECK(first && nmzp_get_str(first, "token") && nmzp_get_int(first, "id", &id) && id >= 0 && id < 280 &&
                   !nmzp_get(first, "char"),
               "ten next tokens, each its text and id (the first: %s, %lld)",
               first && nmzp_get_str(first, "token") ? nmzp_get_str(first, "token") : "?", id);
