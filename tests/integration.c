@@ -1686,6 +1686,31 @@ static const char *zupload(const char *name, const char *data, size_t total, siz
     return out;
 }
 
+/* a plain upload (no resume, no encoding) that names its file's SHA-256: the error name or "ok" */
+static const char *upload_named(const char *name, const char *data, size_t n, const char *sha) {
+    req r;
+    nmzp_client c;
+    nmzp_error e;
+    nmzp_val *v = NULL;
+    static char out[40];
+    int rc;
+    begin(&r, "datasets.upload");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "format", "csv");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    nmzp_mw_kint(&r.w, "size", (long long)n);
+    nmzp_mw_kstr(&r.w, "sha256", sha);
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    rc = nmzp_call_upload_mem(&c, &r.b, data, n, &v, &e);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    nmzp_val_free(v);
+    snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    if (rc) printf("  %s: %s\n", name, e.message);
+    return out;
+}
+
 /* a raw upload with "encoding": "zstd" and the given stream bytes: the error name or "ok" */
 static const char *zraw(const char *name, size_t size, const void *stream, size_t n) {
     req r;
@@ -1752,6 +1777,10 @@ static void t_zstd_upload(void) {
         bad[0] = bad[0] == 'a' ? 'b' : 'a';
         CHECK(!strcmp(zupload("it-z-badsha", csv, n, 0, 0, bad, 3, NULL, NULL), "integrity_error"), "a wrong sha256: refused");
         CHECK(!dataset_exists("it-z-badsha"), "and not stored");
+        /* the same plain (1.1): the bytes received are checked against the name too */
+        CHECK(!strcmp(upload_named("it-p-badsha", csv, n, bad), "integrity_error"), "plain, a wrong sha256: refused");
+        CHECK(!dataset_exists("it-p-badsha"), "and not stored");
+        CHECK(!strcmp(upload_named("it-p-sha", csv, n, sha), "ok") && dataset_exists("it-p-sha"), "plain, its sha256: taken");
     }
     /* resumable and compressed: cut after part of the stream; the server holds decoded bytes */
     {

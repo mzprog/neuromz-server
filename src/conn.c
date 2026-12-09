@@ -760,12 +760,17 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         }
     }
     close_file(f, 0); /* all its bytes are in the file */
-    if (zstd && !f->resume) { /* a whole compressed file: its SHA-256, when the request names it, is the decoded bytes' */
-        const char *want = nmzp_get_str(f->rq.args, "sha256");
+    if (!f->resume && nmzp_get_str(f->rq.args, "sha256")) { /* a whole file: its SHA-256, when the request names it, is
+                                                              * the stored bytes' (compressed: the decoded file's) */
         char hex[65];
-        if (want && (file_sha256(f->ppath, hex) || strcmp(hex, want))) {
+        if (zstd) {
+            if (file_sha256(f->ppath, hex)) hex[0] = '\0';
+        } else {
+            nmzp_hex(digest, 32, hex); /* the bytes received are the file */
+        }
+        if (strcmp(hex, nmzp_get_str(f->rq.args, "sha256"))) {
             plat_remove(f->ppath);
-            drop_upload(c, f, NMZP_E_INTEGRITY, "the decoded file is not the one the upload named (its SHA-256 differs)");
+            drop_upload(c, f, NMZP_E_INTEGRITY, "the file is not the one the upload named (its SHA-256 differs)");
             return 0;
         }
     }
