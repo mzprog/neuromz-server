@@ -7,6 +7,21 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **Requests and answers larger than a frame (protocol 1.1, capability
+  `large-messages`):** a request over `max_frame_mb` arrives as a stream of
+  its map and an answer over the client's frame leaves as one, up to
+  `[limits] max_message_mb` (256 by default; 0 turns the capability off).
+  The request's size is checked against that and against the memory
+  available before its first byte (twice its size: the bytes and their
+  decoded map), and its map's `op` must be the one its first frame named.
+  A trace of a long text, a prediction of more than a million inputs, a
+  generation prime or a `models.gates` text past 4 MiB, and an answer past
+  it, worked locally and were refused here.
+- **A view's target as classes:** `models.trace` and `models.step` take
+  `t` as `{"shape", "ids": bin (i32)}` and make the one-hot rows here; a
+  SmolLM trace of 132 tokens sends 528 bytes of targets instead of 26.0 MB.
+  `models.survival` takes its `ids` and answers its numbers as binary
+  arrays, without the cap of 100,000 ids.
 - **The views for every text model:** `models.attention`, `models.gates`,
   `models.trace`, `models.step` and `models.survival` take a model that
   reads BPE tokens (SmolLM, GPT-2): the text goes through its tokenizer and

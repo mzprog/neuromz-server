@@ -154,6 +154,7 @@ keep_finished_hours = 0     # finished jobs stay until `jobs delete` (or after N
 
 [limits]
 max_frame_mb = 4                     # the largest frame a client may send (files go in chunks)
+max_message_mb = 256                 # a larger request or answer goes as a stream, up to this (0 = none)
 max_inflight_per_connection = 8      # requests at once on one connection
 max_epochs = 10000
 
@@ -190,7 +191,7 @@ allowed_save, quota_per_user_mb,
 dataset_retention, model_retention, client_model_retention · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
-max_inflight_per_connection, upload_zstd_window_mb,
+max_message_mb, max_inflight_per_connection, upload_zstd_window_mb,
 max_epochs · `[trace]` enabled,
 max_events · `[logging]` level, file, audit_file. Comments start with `#` or
 `;` at the start of a line; after a value only `#` (after a space) starts
@@ -622,8 +623,10 @@ default. To serve other machines:
   over the tunnel, or with `--create-admin` on the machine itself.
 * Strict limits, checked before memory is committed: frames (from their
   header, before the payload is read: 64 KiB in the handshake,
-  `max_frame_mb` after), payloads (the protocol's MessagePack subset, at
-  most 262 144 values, 32 levels), uploads (their `size` against the
+  `max_frame_mb` after), requests and answers larger than a frame, as
+  streams (`max_message_mb`; a request's size against it and the memory
+  available before its first byte), payloads (the protocol's MessagePack
+  subset, at most 262 144 values, 32 levels), uploads (their `size` against the
   quotas and the disk before the first byte, written to disk as they come,
   their SHA-256 at the end),
   connections (`max_connections`), requests in flight per connection,

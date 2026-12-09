@@ -82,8 +82,9 @@ sharing `jobs_internal.h`.
   `%ProgramData%\NeuroMZ\server.conf`. State in `~/.local/share/neuromz` (root: `/var/lib/neuromz`;
   systemd's StateDirectory when set) or `%ProgramData%\NeuroMZ`.
 - **Network keys.** `[network] max_connections` (`max_clients` accepted), `idle_timeout_s`,
-  `handshake_timeout_s`; `[limits] max_frame_mb` (bounds a request's arguments; files travel in
-  chunks) and `max_inflight_per_connection`. Durations end in `_s`. Keys of the old HTTP server
+  `handshake_timeout_s`; `[limits] max_frame_mb` (one frame; files travel in chunks),
+  `max_message_mb` (a larger request or answer as a stream of its map) and
+  `max_inflight_per_connection`. Durations end in `_s`. Keys of the old HTTP server
   (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`, `body_timeout_s`) are reported
   at start and by `--print-config`, then ignored, so old files keep working.
 - **Compute keys**, process-wide, set before any job or request:

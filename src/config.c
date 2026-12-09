@@ -172,8 +172,13 @@ static const key k_keys[] = {
      "GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over\n"
      "it, device auto runs on the CPU and device cuda waits for the next day."},
     {"limits", "max_frame_mb", T_INT, "4", 1, 64, NULL, F(max_frame_mb),
-     "The largest frame a client may send, in MiB: a request's arguments must fit in one\n"
-     "frame (files and datasets travel in chunks, bounded by the storage quota)."},
+     "The largest frame a client may send, in MiB: a request larger than that travels as a\n"
+     "stream (max_message_mb); files and datasets travel in chunks, bounded by the storage quota."},
+    {"limits", "max_message_mb", T_INT, "256", 0, 4096, NULL, F(max_message_mb),
+     "A request or an answer larger than a frame travels as a stream of its map (a long text, a\n"
+     "large sample or answer): the largest one, in MiB, each way. One being received is held in\n"
+     "memory, and checked against the memory available before its first byte. 0 = every request\n"
+     "and answer within a frame (the capability large-messages is not announced)."},
     {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
     {"limits", "upload_zstd_window_mb", T_INT, "128", 0, 2048, NULL, F(upload_zstd_window_mb),

@@ -101,6 +101,8 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = "network.idle_timeout_s=10";
     argv[a++] = "--set";
     argv[a++] = "limits.max_frame_mb=1";
+    argv[a++] = "--set";
+    argv[a++] = "limits.max_message_mb=4";
     if (!extra_key || strcmp(extra_key, "compute.max_ram_mb")) { /* the room it computes in, whatever the machine
                                                                   * has free: the same refusals everywhere */
         argv[a++] = "--set";
@@ -383,16 +385,37 @@ static void t_malformed(void) {
         nmzp_mw_kstr(&r.w, "name", "it-huge");
         CHECK(!strcmp(result(g_admin, &r), "not_found"), "a refused model is not stored");
     }
-    { /* a request over the frame limit (1 MiB here) */
+    { /* a request over the frame limit (1 MiB here) travels as a stream of its map, up to max_message (4 MiB
+       * here); a larger one is refused before it is sent */
         req r;
-        size_t k;
+        nmzp_val *v = NULL;
+        nmzp_error e;
+        size_t k, n = 0;
+        float *x = malloc(1200000 * sizeof *x);
         begin(&r, "models.predict");
         nmzp_mw_kstr(&r.w, "name", "it-xor");
         nmzp_mw_key(&r.w, "inputs");
         nmzp_mw_arr(&r.w);
-        for (k = 0; k < 200000; k++) nmzp_mw_float(&r.w, 0.5); /* 1.8 MB of floats */
+        for (k = 0; k < 80000; k++) { /* 80000 samples of two float64: 1.5 MB in 240000 values (at most 262144) */
+            nmzp_mw_arr(&r.w);
+            nmzp_mw_float(&r.w, 0.5);
+            nmzp_mw_float(&r.w, 0.5);
+            nmzp_mw_end_arr(&r.w);
+        }
         nmzp_mw_end_arr(&r.w);
-        CHECK(!strcmp(result(g_admin, &r), "payload_too_large"), "a request over max_frame");
+        CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_bin(nmzp_get(v, "outputs"), &n) && n == 320000,
+              "a request over max_frame is answered: %s, %zu bytes of outputs", v ? "answered" : e.message, n);
+        nmzp_val_free(v);
+        CHECK(x != NULL, "memory for the next request");
+        if (x) {
+            for (k = 0; k < 1200000; k++) x[k] = 0.5f;
+            begin(&r, "models.predict");
+            nmzp_mw_kstr(&r.w, "name", "it-xor");
+            nmzp_mw_key(&r.w, "inputs");
+            nmzp_mw_f32(&r.w, x, 1200000); /* 4.8 MB */
+            CHECK(!strcmp(result(g_admin, &r), "payload_too_large"), "a request over max_message");
+        }
+        free(x);
     }
     CHECK(server_alive(), "the server survived the malformed input");
 }

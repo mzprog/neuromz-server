@@ -1538,23 +1538,46 @@ out:
     return r;
 }
 
-/* a tensor of a request: {"shape": [int, ...], "data": bin of float32}, the program's own sample */
-static int request_tensor(const nmzp_val *req, const char *key, nmz_tensor *out, api_error *e) {
+/* a tensor of a request, the program's own sample: {"shape": [int, ...], "data": bin of float32}; with classes (the
+ * model's outputs), a target may give classes instead, {"shape": [int, ...], "ids": bin of int32}: one-hot over the
+ * classes, of shape + [classes], all zero where the id is -1 (PROTOCOL §12.6) */
+static int request_tensor(const nmzp_val *req, const char *key, int classes, nmz_tensor *out, api_error *e) {
     const nmzp_val *m = nmzp_get(req, key), *sh = nmzp_get(m, "shape");
-    const unsigned char *d;
-    size_t n = 0, i;
-    int shape[NMZ_MAX_RANK];
-    if (!m || !sh || sh->type != NMZP_ARRAY || sh->n < 1 || sh->n > NMZ_MAX_RANK || !(d = nmzp_bin(nmzp_get(m, "data"), &n)))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" is {\"shape\": [int], \"data\": bin of float32}", key);
+    size_t n = 0, ni = 0, i;
+    const unsigned char *d = nmzp_bin(nmzp_get(m, "data"), &n),
+                        *ids = classes > 0 ? nmzp_bin(nmzp_get(m, "ids"), &ni) : NULL;
+    int shape[NMZ_MAX_RANK], rank;
+    nmz_status s;
+    if (!m || !sh || sh->type != NMZP_ARRAY || sh->n < 1 || sh->n > (size_t)NMZ_MAX_RANK - (ids != NULL) ||
+        (!d && !ids))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" is {\"shape\": [int], \"data\": bin of float32}%s", key,
+                        classes > 0 ? " or {\"shape\": [int], \"ids\": bin of int32}" : "");
     for (i = 0; i < sh->n; i++) {
         long long v = 0;
         if (!nmzp_int(sh->items[i], &v) || v < 1 || v > 100000000)
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": its shape is whole numbers from 1", key);
         shape[i] = (int)v;
     }
-    if (nmz_tensor_init(out, (int)sh->n, shape) != NMZ_OK || out->size * 4 != n)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of data for its shape", key, n);
-    nmzp_f32_read(d, out->size, out->data);
+    rank = (int)sh->n;
+    if (ids) shape[rank++] = classes;
+    if ((s = nmz_tensor_init(out, rank, shape)) != NMZ_OK)
+        return s == NMZ_ERR_NOMEM ? api_lib_fail(e, s, key)
+                                  : api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %s", key, nmz_last_error());
+    if (!ids) {
+        if (out->size * 4 != n) return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of data for its shape", key, n);
+        nmzp_f32_read(d, out->size, out->data);
+        return 0;
+    }
+    if (out->size / (size_t)classes * 4 != ni)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of ids for its shape", key, ni);
+    for (i = 0; i < out->size / (size_t)classes; i++) { /* nmz_tensor_init zeroed the rest */
+        int32_t id;
+        nmzp_i32_read(ids + 4 * i, 1, &id);
+        if (id < -1 || id >= classes)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": the id %ld is no class of the model's %d (or -1)", key,
+                            (long)id, classes);
+        if (id >= 0) out->data[i * (size_t)classes + (size_t)id] = 1.0f;
+    }
     return 0;
 }
 
@@ -1581,7 +1604,7 @@ int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, n
     memset(&p, 0, sizeof p);
     if (!vw || vw->type != NMZP_MAP) return api_fail(e, NMZP_E_BAD_REQUEST, "\"view\" is a map (the view's choices)");
     if ((nmzp_get(req, "options") || nmzp_get(req, "args")) && work_options(req, &o, e)) return -1;
-    if (request_tensor(req, "x", &x, e) || request_tensor(req, "t", &t, e)) goto out;
+    if (request_tensor(req, "x", 0, &x, e) || request_tensor(req, "t", nmz_net_output_size(net), &t, e)) goto out;
     eo.ascii = nmzp_get_bool(vw, "ascii", &b) && b;
     eo.legend = nmzp_get_bool(vw, "legend", &b) && b;
     eo.full = nmzp_get_bool(vw, "full", &b) && b;

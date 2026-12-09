@@ -4,6 +4,7 @@
  * reaches the library, the operation runs, and its answer
  * goes out: one RESPONSE, a download (RESPONSE, DATA, END), a subscription
  * (RESPONSE, EVENTs), or an ERROR with the protocol's code. */
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -317,6 +318,8 @@ void api_capability_list(nmzp_mw *w) {
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
+    if (g_srv.cfg.max_message_mb > 0)
+        nmzp_mw_str(w, "large-messages"); /* a request or an answer larger than a frame as a stream of its map */
     nmzp_mw_str(w, "datasets-derive"); /* datasets.derive: a new CSV dataset with columns added or replaced */
     nmzp_mw_str(w, "job-warnings"); /* epoch events' and job objects' "warnings": collapse checks of training */
     nmzp_mw_str(w, "generate-settings"); /* a text model's length, temperature, end: models.set, models.generate; new text's
@@ -453,6 +456,7 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_key(w, "limits");
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "max_frame_mb", g_srv.cfg.max_frame_mb);
+    nmzp_mw_kint(w, "max_message_mb", g_srv.cfg.max_message_mb);
     nmzp_mw_kfloat(w, "memory_available_mb", (double)nmz_memory_available() / 1048576.0); /* what models and data may take */
     nmzp_mw_kint(w, "max_epochs", g_srv.cfg.max_epochs);
     nmzp_mw_kint(w, "max_concurrent_jobs", g_srv.cfg.max_concurrent);
@@ -1384,52 +1388,45 @@ out:
 }
 
 /* models.survival (capability trace-views): a comparison's numbers for one model, computed here: "ids" the
- * text (the program's encoding, at least 3), "layer" the recurrent layer from 1: how much of the last
- * prediction's loss gradient reaches each step (nmz_net_survival) */
+ * text (the program's encoding, a bin of int32, at least 3), "layer" the recurrent layer from 1: how much of the
+ * last prediction's loss gradient reaches each step (nmz_net_survival), each a bin of one number per step */
 static void doubles_or_nil(nmzp_mw *w, const char *k, const double *v, int n) {
-    int i;
-    if (!v) {
-        nmzp_mw_knil(w, k);
-        return;
-    }
     nmzp_mw_key(w, k);
-    nmzp_mw_arr(w);
-    for (i = 0; i < n; i++) nmzp_mw_float(w, v[i]);
-    nmzp_mw_end_arr(w);
+    if (v) nmzp_mw_f64(w, v, (size_t)n);
+    else nmzp_mw_nil(w);
 }
 
 static int op_survival(request *rq, nmzp_mw *w, api_error *e) {
     char path[CFG_PATH], used[8], proj[65];
     const char *name, *device = nmzp_get_str(rq->args, "device");
-    const nmzp_val *iv = nmzp_get(rq->args, "ids");
+    size_t ni = 0;
+    const unsigned char *ib = nmzp_bin(nmzp_get(rq->args, "ids"), &ni);
     long long layer = 1;
     nmz_net *net = NULL;
     nmz_survival sv;
     double loss = 0;
-    int *ids = NULL, r = -1, i;
+    int32_t *ids = NULL;
+    int r = -1, i, n = (int)(ni / 4);
     nmz_status s;
     memset(&sv, 0, sizeof sv);
     if (!g_srv.cfg.trace_enabled) return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)");
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e))
         return -1;
-    if (!iv || iv->type != NMZP_ARRAY || iv->n < 3 || iv->n > 100000 ||
+    if (!ib || ni % 4 || ni / 4 < 3 || ni / 4 > (size_t)INT_MAX ||
         (!nmzp_is_nil(nmzp_get(rq->args, "layer")) && (!nmzp_get_int(rq->args, "layer", &layer) || layer < 1)))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is the text's ids (3 to 100000) and \"layer\" an int from 1");
-    if (!(ids = malloc(iv->n * sizeof *ids))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
-    for (i = 0; i < (int)iv->n; i++) {
-        long long v = -1;
-        nmzp_int(iv->items[i], &v);
-        ids[i] = (int)v;
-    }
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is the text's ids (a bin of int32, at least 3) and \"layer\" "
+                                               "an int from 1");
+    if (!(ids = malloc(ni))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %d ids", n);
+    nmzp_i32_read(ib, (size_t)n, ids);
     if (work_device(device, used, sizeof used, e)) goto out;
     if (work_load(path, &net, e)) goto done;
-    for (i = 0; i < (int)iv->n; i++)
+    for (i = 0; i < n; i++)
         if (ids[i] < 0 || ids[i] >= nmz_net_unit_count(net)) {
             api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\"[%d] is not an id of the model's vocabulary or tokenizer", i);
             goto done;
         }
-    if ((s = nmz_net_survival(net, ids, (int)iv->n - 1, (int)layer, &sv, &loss)) != NMZ_OK) {
+    if ((s = nmz_net_survival(net, ids, n - 1, (int)layer, &sv, &loss)) != NMZ_OK) {
         api_lib_fail(e, s, "compare");
         goto done;
     }
@@ -1443,14 +1440,9 @@ static int op_survival(request *rq, nmzp_mw *w, api_error *e) {
     doubles_or_nil(w, "c", sv.c, sv.T);
     doubles_or_nil(w, "gate_prod", sv.gate_prod, sv.T);
     doubles_or_nil(w, "x", sv.x, sv.T);
-    if (sv.n_keep) {
-        nmzp_mw_key(w, "n_keep");
-        nmzp_mw_arr(w);
-        for (i = 0; i < sv.T; i++) nmzp_mw_int(w, sv.n_keep[i]);
-        nmzp_mw_end_arr(w);
-    } else {
-        nmzp_mw_knil(w, "n_keep");
-    }
+    nmzp_mw_key(w, "n_keep");
+    if (sv.n_keep) nmzp_mw_i32(w, sv.n_keep, (size_t)sv.T);
+    else nmzp_mw_nil(w);
     nmzp_mw_kstr(w, "device", used);
     nmzp_mw_end_map(w);
     r = 0;
@@ -2414,12 +2406,26 @@ void api_run(request *rq) {
     } else if (o->fn(rq, &w, &e) == 0) {
         if (rq->abort) api_fail(&e, NMZP_E_CANCELLED, "the request was aborted");
         else if (nmzp_mw_done(&w)) api_fail(&e, NMZP_E_INTERNAL, "the answer could not be written (out of memory?)");
-        else if (out.len > conn_max_out(rq->conn))
+        else if (out.len > conn_max_out(rq->conn) && out.len > conn_max_message_out(rq->conn))
             api_fail(&e, NMZP_E_PAYLOAD_TOO_LARGE,
-                     "the answer (%lu bytes) is over the client's frame limit (%lu): ask for less (fewer samples, a "
-                     "bin of float32 instead of arrays)",
-                     (unsigned long)out.len, (unsigned long)conn_max_out(rq->conn));
-        else {
+                     "the answer (%llu bytes) is over the client's limit (%llu bytes%s): ask for less",
+                     (unsigned long long)out.len,
+                     (unsigned long long)(conn_max_message_out(rq->conn) ? conn_max_message_out(rq->conn)
+                                                                         : conn_max_out(rq->conn)),
+                     conn_max_message_out(rq->conn) ? "" : "; it takes no answer as a stream");
+        else if (out.len > conn_max_out(rq->conn)) { /* as a stream of its map (§8.3) */
+            nmzp_buf head;
+            nmzp_mw hw;
+            nmzp_buf_init(&head);
+            nmzp_mw_init(&hw, &head);
+            nmzp_mw_map(&hw);
+            nmzp_mw_kint(&hw, "response_size", (long long)out.len);
+            nmzp_mw_end_map(&hw);
+            r = send_stream(rq, &head, out.data, out.len, &e);
+            nmzp_buf_free(&head);
+            if (r < 0) gone = 1;
+            else if (r == 0) done = 1;
+        } else {
             if (conn_send(rq->conn, NMZP_RESPONSE, 0, rq->id, out.data, out.len)) gone = 1;
             done = 1;
         }
@@ -2431,7 +2437,7 @@ void api_run(request *rq) {
     log_line(e.code && e.code >= 500 && e.code < 600 && e.code != NMZP_E_UNAVAILABLE ? LOG_ERROR : LOG_INFO, "request",
              "session=%s id=%lu user=%s op=%s result=%s bytes=%lu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,
              log_quote(rq->u.name), rq->op, gone ? "gone" : done ? "ok" : api_error_name(&e),
-             (unsigned long)(out.len + rq->streamed),
+             (unsigned long)(rq->streamed ? rq->streamed : out.len), /* a stream's bytes, or the answer's */
              (nmzp_clock() - t0) * 1000, e.code && !done ? " message=" : "", e.code && !done ? log_quote(e.message) : "");
     nmzp_buf_free(&out);
 }
