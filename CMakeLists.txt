@@ -28,7 +28,7 @@ set(NMZ_LIBRARY_REF "16134928e0c7ffa47c0d44416b5532aa416c3613" CACHE STRING
     "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "e79bba6faba094bab916edd66b963caec9ea596d" CACHE STRING
+set(NMZP_REF "eb5690619cff2bdd108d83d6b6d7002ce11d8940" CACHE STRING
     "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")

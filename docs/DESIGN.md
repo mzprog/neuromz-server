@@ -58,7 +58,10 @@ sharing `jobs_internal.h`.
 - **A thread per connection, a thread per request, both bounded.** Only the connection's thread
   reads its frames (no input locks). Each REQUEST runs in its own thread, so answers go out in any
   order (PROTOCOL.md, requests). An upload's DATA is collected by the reader and the request starts
-  once END checks out (resumable and compressed uploads write as they come). Frames go out whole
+  once END checks out (resumable and compressed uploads write as they come). A frame holds the
+  reader while it is handled: a disk that holds back a write (seconds, while another large file is
+  written) holds it too, so a connection that uploads has a thread that sends PING every second
+  while the reader is held (PROTOCOL.md §10), and the client waits. Frames go out whole
   under the send lock (interleaved, never mixed); a request's last frame frees its id before it is
   sent. `max_connections` (more get `too_many_connections` instead of a greeting) and
   `max_inflight_per_connection` (more get `too_many_requests`). No event loop: a server has tens of

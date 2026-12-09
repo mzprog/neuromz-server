@@ -33,6 +33,13 @@ speaks has its own number (protocol 1,
   values, and keeps it as it was sent; it is loaded when it is used. A
   broken file is still refused, saying why. Uploading GPT-2: a peak of 8 MB
   instead of 1.9 GB.
+- **An upload on a busy disk is not a lost connection:** while a frame
+  holds a connection's reader (an upload's bytes written to a disk that
+  holds back writes, a file checked at END), the server sends PING every
+  second (protocol 1.1, §10). Before, the reader read nothing while a write
+  waited on the disk (up to 23 s on this machine's, during a save), the
+  client's send waited and the client gave up after 10 s. A 2.1 client
+  waits while the server pings; a 2.0 client can still give up.
 - **A model's structure and its slim file without loading it:**
   `models.download` with `parameters: false` (every remote `show`) or
   `optimizer: false` (`save --no-optimizer`) copies the stored file without

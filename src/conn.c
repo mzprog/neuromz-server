@@ -53,6 +53,8 @@ typedef struct conn {
     volatile int dead; /* sending failed: the client is gone */
     uint32_t max_in, max_out;
     double last_rx;
+    double held_since; /* the reader handling a frame (an upload's bytes to the disk) since then; 0 = reading */
+    int watched, ending; /* a thread tells the client the server lives while the reader is held; the end */
 } conn;
 
 /* --------------------------------------------------------------- sending */
@@ -411,6 +413,57 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
     return 0;
 }
 
+/* ------------------------------------------------------------ a held reader */
+
+/* While the reader handles a frame it reads nothing more: an upload's bytes written to a disk that holds back writes
+ * (seconds, on a busy disk), its file checked at END. The client's sends wait meanwhile, and it waits for frames: a
+ * PING every HELD_PING_S tells it the server lives (PROTOCOL.md §10). A thread per connection that uploads, from its
+ * first upload to the connection's end. */
+#define HELD_PING_S 1.0
+
+static void watch_thread(void *arg) {
+    conn *c = (conn *)arg;
+    double pinged = 0;
+    plat_lock(&c->mu);
+    while (!c->ending) {
+        double now = nmzp_clock();
+        if (c->held_since > 0 && now - c->held_since >= HELD_PING_S && now - pinged >= HELD_PING_S) {
+            pinged = now;
+            plat_unlock(&c->mu);
+            conn_send(c, NMZP_PING, 0, 0, "", 0);
+            plat_lock(&c->mu);
+        } else {
+            plat_cond_wait(&c->cv, &c->mu, 250);
+        }
+    }
+    c->n_threads--;
+    plat_cond_broadcast(&c->cv);
+    plat_unlock(&c->mu);
+}
+
+static void watch(conn *c) {
+    int start;
+    plat_lock(&c->mu);
+    start = !c->watched;
+    if (start) {
+        c->watched = 1;
+        c->n_threads++;
+    }
+    plat_unlock(&c->mu);
+    if (start && plat_thread_detached(watch_thread, c)) { /* none: as before, the reader alone */
+        plat_lock(&c->mu);
+        c->watched = 0;
+        c->n_threads--;
+        plat_unlock(&c->mu);
+    }
+}
+
+static void hold(conn *c, int held) {
+    plat_lock(&c->mu);
+    c->held_since = held ? nmzp_clock() : 0;
+    plat_unlock(&c->mu);
+}
+
 /* -------------------------------------------------------------- requests */
 
 static void request_thread(void *arg) {
@@ -645,7 +698,8 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     f->linked = 1;
     c->n_inflight++;
     plat_unlock(&c->mu);
-    if (!stream) start(c, f);
+    if (stream) watch(c);
+    else start(c, f);
     return 0;
 }
 
@@ -816,6 +870,7 @@ static void serve(void *arg) {
         for (;;) {
             int r = read_frame(c, &rx, 0, &h, &pl), bad = 0;
             if (r <= 0) break;
+            hold(c, 1);
             switch (h.type) {
             case NMZP_REQUEST: bad = on_request(c, &h, &pl); break;
             case NMZP_DATA: bad = on_data(c, &h, &pl); break;
@@ -833,11 +888,14 @@ static void serve(void *arg) {
                 bad = fatal(c, NMZP_E_PROTOCOL, msg);
             }
             }
+            hold(c, 0);
             if (bad || c->dead) break;
         }
     }
     /* the end: requests stop, their threads finish, then the socket goes */
     plat_lock(&c->mu);
+    c->ending = 1;
+    plat_cond_broadcast(&c->cv);
     {
         inflight *f = c->reqs, *next;
         c->reqs = NULL;
