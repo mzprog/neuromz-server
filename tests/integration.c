@@ -120,7 +120,7 @@ static int start_server(const char *extra_key, const char *extra_value) {
         path_in(out, sizeof out, "server.out");
         if (proc_start(&g_proc, argv, out)) return -1;
     }
-    for (i = 0; i < 200; i++) { /* 10 s for the port file */
+    for (i = 0; i < 1200; i++) { /* 60 s for the port file (a first start after a reboot reads its folder cold) */
         size_t n;
         char *t = plat_read_file(g_port_file, 64, &n);
         if (t) {
@@ -130,6 +130,7 @@ static int start_server(const char *extra_key, const char *extra_value) {
         }
         if (proc_wait(&g_proc, 50, NULL) == 0) return -1; /* it exited */
     }
+    proc_kill(&g_proc); /* not left running past the test (it would hold ctest's output until its timeout) */
     return -1;
 }
 
@@ -4137,16 +4138,18 @@ int main(int argc, char **argv) {
         nmzp_sha256_hex(g_admin, strlen(g_admin), h1);
         snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n", h1, g_reader);
         plat_write_file(tokens, text, strlen(text));
-        /* a fresh start: no models or datasets from an earlier run */
+        /* a fresh start: no models, datasets or jobs from an earlier run (every start reads the jobs folder: a
+         * day of runs left 765 jobs there, and a job running when the last run's server stopped) */
         path_in(models, sizeof models, "models");
         path_in(sets, sizeof sets, "datasets");
         {
-            static char dirs[3][1100];
+            static char dirs[4][1100];
             int d;
             snprintf(dirs[0], sizeof dirs[0], "%s", models);
             snprintf(dirs[1], sizeof dirs[1], "%s", sets);
             plat_join(dirs[2], sizeof dirs[2], sets, ".partial"); /* and no interrupted upload's bytes */
-            for (d = 0; d < 3; d++) {
+            path_in(dirs[3], sizeof dirs[3], "jobs");
+            for (d = 0; d < 4; d++) {
                 plat_mkdirs(dirs[d]);
                 plat_list_dir(dirs[d], "", remove_in, dirs[d]); /* a failed run must not leave models behind */
             }
