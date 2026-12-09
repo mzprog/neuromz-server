@@ -3709,6 +3709,86 @@ static void t_model_ops(void) {
     nmzp_buf_free(&lines);
 }
 
+/* a model that reads BPE tokens (built here, uploaded): its text goes through its tokenizer in models.predict,
+ * models.attention and models.step, and the answers name tokens */
+static void t_token_model(void) {
+    char text_path[1100], model_path[1100], vocab_arg[1100];
+    char *args[11] = {"text", "32", "16:embed", "16:heads=2", "300:out", "--vocab", NULL, "--bpe", "300", "--seed", "4"};
+    const char *sample = "the cat sat on the mat and the dog ate the bone";
+    nmz_model_env env;
+    nmz_net *net = NULL;
+    nmzp_val *v = NULL, *head = NULL;
+    nmzp_error e;
+    nmzp_buf lines;
+    nmzp_client c;
+    FILE *f;
+    req r;
+    long long n = 0, id = -1, step = 0;
+    size_t len = 0;
+    char *file;
+    int i;
+    printf("a model that reads tokens: predict, attention and step on a text\n");
+    path_in(text_path, sizeof text_path, "it-bpe.txt");
+    path_in(model_path, sizeof model_path, "it-bpe.nmz");
+    f = fopen(text_path, "wb");
+    CHECK(f != NULL, "write %s", text_path);
+    if (!f) return;
+    for (i = 0; i < 200; i++) fprintf(f, "%s while the bird sang.\n", sample);
+    fclose(f);
+    snprintf(vocab_arg, sizeof vocab_arg, "%s", text_path);
+    args[6] = vocab_arg;
+    memset(&env, 0, sizeof env);
+    CHECK(nmz_model_new(11, args, &env, &net) == NMZ_OK && nmz_net_unit_count(net) == 300, "a BPE model: %s",
+          nmz_last_error());
+    CHECK(net && nmz_net_save(net, model_path) == NMZ_OK, "saved");
+    nmz_net_free(net);
+    file = plat_read_file(model_path, (size_t)64 << 20, &len);
+    CHECK(file && !strcmp(upload(g_admin, "models.upload", "it-bpe", NULL, file, len, NULL), "ok"), "uploaded");
+    free(file);
+    /* predict: the next token */
+    begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", "it-bpe");
+    nmzp_mw_kstr(&r.w, "text", sample);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.predict on a text: %s", e.message);
+    {
+        const nmzp_val *nx = nmzp_get(v, "next");
+        const nmzp_val *first = nx && nx->type == NMZP_ARRAY && nx->n == 10 ? nx->items[0] : NULL;
+        CHECK(first && nmzp_get_str(first, "token") && nmzp_get_int(first, "id", &id) && id >= 0 && id < 300 &&
+                  !nmzp_get(first, "char"),
+              "ten next tokens, each its text and id (the first: %s, %lld)",
+              first && nmzp_get_str(first, "token") ? nmzp_get_str(first, "token") : "?", id);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    /* attention: its length in tokens */
+    begin(&r, "models.attention");
+    nmzp_mw_kstr(&r.w, "name", "it-bpe");
+    nmzp_mw_kstr(&r.w, "text", sample);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.attention on a text: %s", e.message);
+    CHECK(nmzp_get_int(v, "tokens", &n) && n > 1 && n < (long long)strlen(sample) && !nmzp_get(v, "characters"),
+          "its length in tokens (%lld)", n);
+    nmzp_val_free(v);
+    v = NULL;
+    /* step: one training step on the text, its trace with it */
+    begin(&r, "models.step");
+    nmzp_mw_kstr(&r.w, "name", "it-bpe");
+    nmzp_mw_kstr(&r.w, "text", sample);
+    nmzp_mw_kbool(&r.w, "trace", 1);
+    nmzp_mw_end_map(&r.w);
+    nmzp_buf_init(&lines);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &lines, &e) == 0, "models.step on a text: %s",
+          e.message);
+    nmzp_client_close(&c);
+    nmzp_buf_free(&r.b);
+    nmzp_get_int(head, "step", &step);
+    CHECK(step == 1 && lines.len > 0, "step 1 with its trace (%lu bytes)", (unsigned long)lines.len);
+    nmzp_val_free(head);
+    nmzp_buf_free(&lines);
+    plat_remove(text_path);
+    plat_remove(model_path);
+}
+
 /* a cancelled training job does not take the read-only jobs queued behind it; a running job asked to stop
  * says "cancelling" */
 static void t_cancel_readonly(void) {
@@ -4153,6 +4233,7 @@ int main(int argc, char **argv) {
     t_fuzz();
     t_structure();
     t_model_ops();
+    t_token_model();
     t_text_rows();
     t_cancel_readonly();
     t_private_files();

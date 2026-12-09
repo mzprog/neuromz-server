@@ -1337,16 +1337,16 @@ static int inspect(request *rq, int attention, nmzp_mw *w, api_error *e) {
     if (inspect_text(rq, proj, name, attention ? 4000 : 20000, &text, &len, source, sizeof source, e)) return -1;
     if (work_device(device, used, sizeof used, e)) goto out;
     if (work_load(path, &net, e)) goto done;
-    if (!nmz_net_vocab(net)) {
-        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' is not a text model with a character vocabulary", name);
+    if (!nmz_net_unit_count(net)) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' is not a text model (no vocabulary or tokenizer)", name);
         goto done;
     }
-    if (nmz_vocab_encode(nmz_net_vocab(net), text, len, &ids, &n, NULL) != NMZ_OK) {
+    if (nmz_net_encode(net, text, len, &ids, &n, NULL) != NMZ_OK) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
         goto done;
     }
     nmzp_mw_map(w);
-    nmzp_mw_kint(w, "characters", n);
+    nmzp_mw_kint(w, nmz_net_unit_name(net, 1), n); /* the text's length in the model's units: "characters", "tokens" */
     nmzp_mw_kstr(w, "dataset", source[0] ? source : NULL); /* the training data's, when no text was sent */
     nmzp_mw_kstr(w, "device", used);
     if (attention) {
@@ -1425,8 +1425,8 @@ static int op_survival(request *rq, nmzp_mw *w, api_error *e) {
     if (work_device(device, used, sizeof used, e)) goto out;
     if (work_load(path, &net, e)) goto done;
     for (i = 0; i < (int)iv->n; i++)
-        if (!nmz_net_vocab(net) || ids[i] < 0 || ids[i] >= nmz_net_vocab(net)->size) {
-            api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\"[%d] is not an id of the model's vocabulary", i);
+        if (ids[i] < 0 || ids[i] >= nmz_net_unit_count(net)) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\"[%d] is not an id of the model's vocabulary or tokenizer", i);
             goto done;
         }
     if ((s = nmz_net_survival(net, ids, (int)iv->n - 1, (int)layer, &sv, &loss)) != NMZ_OK) {

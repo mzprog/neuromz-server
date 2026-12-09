@@ -16,8 +16,9 @@
  *   - Stale entries are never served: the lookup wants the stamp the store
  *     has now, and every write calls mcache_forget, which frees the idle
  *     entries of that model (a busy one is freed when it comes back).
- *   - A kept net only infers: its gradients and optimizer state are freed
- *     (nmz_net_drop_training_state), so it holds its parameters alone.
+ *   - A kept net only infers (nmz_net_drop_training_state): it holds its
+ *     parameters alone, and what a request's backward pass or optimizer
+ *     step stored (gradients, optimizer state) is freed.
  *   - Bounds: model_cache_mb (the nets' host memory, measured by
  *     nmz_net_host_bytes when they come back; least recently used idle
  *     entries go first; 0 = no cache); model_cache_idle_minutes (an entry
@@ -147,7 +148,7 @@ void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
     if (!net) return;
     /* the store's stamp now: a model written while this request computed is not kept */
     if (store_model_stamp(ref->project, ref->name, &current)) current = 0;
-    /* a net the cache may keep only infers: its gradients and optimizer state go (GPT-2 small: 1.9 GiB -> 0.5) */
+    /* a net the cache may keep only infers: gradients or optimizer state a request stored go */
     if (ok && !x && mcache_enabled()) nmz_net_drop_training_state(net);
     bytes = nmz_net_host_bytes(net);
     if (gpu) plat_lock(&g_devmu); /* a GPU net kept while a job runs gives its device copy back here */

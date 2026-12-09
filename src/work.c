@@ -829,39 +829,28 @@ static int numbers(const nmzp_val *v, const char *what, int width, int max_rows,
     return 0;
 }
 
-/* the ids of text under the model's vocabulary (normalised as the model does) */
-static int encode_text(nmz_net *net, const char *text, int **ids, int *n, api_error *e) {
-    const nmz_vocab *v = nmz_net_vocab(net);
-    uint32_t *cp = NULL;
-    size_t m = 0, k;
-    if (!v) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "this model has no vocabulary (it is not a text model)");
-    if (nmz_utf8_decode(text, strlen(text), &cp, &m, NULL) != NMZ_OK)
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text is not valid UTF-8");
-    m = nmz_text_normalize(cp, m, v->normalize);
-    if (m == 0 || m > 100000) {
-        free(cp);
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text needs 1 to 100000 characters");
-    }
-    *ids = malloc(m * sizeof **ids);
-    if (!*ids) {
-        free(cp);
-        return api_fail(e, NMZP_E_INTERNAL, "out of memory");
-    }
-    for (k = 0; k < m; k++) {
-        int id = nmz_vocab_index(v, cp[k]);
-        if (id < 0) {
+/* the ids of a text in the model's units: its vocabulary's characters (read as a text file is, normalised as the
+ * model does) or its tokenizer's tokens; `least` to `most` of them */
+static int encode_text(nmz_net *net, const char *text, int least, int most, int **ids, int *n, api_error *e) {
+    uint32_t bad = 0;
+    nmz_status s;
+    *ids = NULL;
+    *n = 0;
+    if (!nmz_net_unit_count(net))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "this model is not a text model (no vocabulary or tokenizer)");
+    if ((s = nmz_net_encode(net, text, strlen(text), ids, n, &bad)) != NMZ_OK) {
+        if (bad) {
             char u[8] = {0};
-            nmz_utf8_encode(cp[k], u);
-            free(cp);
-            free(*ids);
-            *ids = NULL;
-            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' (U+%04X) is not in the model's vocabulary", u,
-                            (unsigned)cp[k]);
+            nmz_utf8_encode(bad, u);
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' (U+%04X) is not in the model's vocabulary", u, (unsigned)bad);
         }
-        (*ids)[k] = id;
+        return api_lib_fail(e, s, "reading the text");
     }
-    free(cp);
-    *n = (int)m;
+    if (*n < least || *n > most) {
+        free(*ids);
+        *ids = NULL;
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text needs %d to %d %s", least, most, nmz_net_unit_name(net, 1));
+    }
     return 0;
 }
 
@@ -896,14 +885,14 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const char *text = nmzp_get_str(req, "text"), *dataset = nmzp_get_str(req, "dataset");
     int nin = nmz_net_input_size(net), nout = nmz_net_output_size(net), bad = 0;
     nmz_status s;
-    if (text) { /* the next character of a text */
+    if (text) { /* the next unit of a text (character or token) */
         int *ids = NULL, n = 0, i, V, order[10], k;
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
         int shape[2];
         if (!nmz_net_is_sequence(net))
             return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"text\" is for text models; this one takes \"inputs\"");
-        if (encode_text(net, text, &ids, &n, e)) return -1;
+        if (encode_text(net, text, 1, 100000, &ids, &n, e)) return -1;
         shape[0] = 1;
         shape[1] = n;
         if (nmz_tensor_init(&x, 2, shape) != NMZ_OK) {
@@ -916,7 +905,7 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         nmz_tensor_free(&x);
         if (s != NMZ_OK) return api_lib_fail(e, s, "predict");
         V = nout;
-        { /* the 10 most likely next characters at the last position */
+        { /* the 10 most likely next units at the last position */
             const float *p = y->data + (size_t)(n - 1) * V;
             int m = V < 10 ? V : 10, j;
             for (k = 0; k < m; k++) {
@@ -932,10 +921,15 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
             nmzp_mw_key(w, "next");
             nmzp_mw_arr(w);
             for (k = 0; k < m; k++) {
-                char u[8] = {0};
-                nmz_utf8_encode(nmz_net_vocab(net)->codepoints[order[k]], u);
+                char u[64] = {0};
                 nmzp_mw_map(w);
-                nmzp_mw_kstr(w, "char", u);
+                if (nmz_net_vocab(net)) { /* a character model: the character */
+                    nmz_utf8_encode(nmz_net_vocab(net)->codepoints[order[k]], u);
+                    nmzp_mw_kstr(w, "char", u);
+                } else { /* a model that reads tokens: the token as the views show it, and its id */
+                    nmzp_mw_kstr(w, "token", nmz_net_unit_label(net, order[k], 0, u, sizeof u));
+                    nmzp_mw_kint(w, "id", order[k]);
+                }
                 nmzp_mw_kfloat(w, "p", p[order[k]]);
                 nmzp_mw_end_map(w);
             }
@@ -1341,15 +1335,11 @@ static int request_sample(nmz_net *net, const nmzp_val *req, int last_only, nmz_
     int nin = nmz_net_input_size(net), nout = nmz_net_output_size(net), k, rank = 1, shape[NMZ_MAX_RANK + 1];
     if (!l0) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model has no layers");
     if (!l0) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model has no layers");
-    if (nmz_net_is_sequence(net)) { /* the text: inputs = all but the last character, targets = the next ones */
+    if (nmz_net_is_sequence(net)) { /* the text: inputs = all but its last unit, targets = the next ones */
         const char *text = nmzp_get_str(req, "text");
         int *ids = NULL, m = 0, V = nout, s2[3];
         if (!text) return api_fail(e, NMZP_E_BAD_REQUEST, "a text model takes \"text\"");
-        if (encode_text(net, text, &ids, &m, e)) return -1;
-        if (m < 2 || m > 10000) {
-            free(ids);
-            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text needs 2 to 10000 characters (each predicts the next)");
-        }
+        if (encode_text(net, text, 2, 10000, &ids, &m, e)) return -1; /* each predicts the next */
         shape[0] = 1;
         shape[1] = m - 1;
         s2[0] = 1;
@@ -1450,42 +1440,25 @@ static int trace_lines(nmz_trace_recorder *rec, nmzp_buf *out, int *events, int 
 
 int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, api_error *e) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
-    nmz_trace_recorder *rec = NULL;
-    nmz_train_opts o = *nmz_net_train_config(net);
+    nmz_trace_pass p;
     nmz_status s;
-    int last_only = 0;
+    int last_only = 0, r = -1;
+    memset(&p, 0, sizeof p);
     *events = *truncated = 0;
     nmzp_get_bool(req, "last_only", &last_only);
-    if (request_sample(net, req, last_only && nmz_net_is_sequence(net), &x, &t, e)) goto fail;
-    if (nmz_trace_recorder_create(&rec) != NMZ_OK) {
-        api_fail(e, NMZP_E_INTERNAL, "out of memory");
-        goto fail;
-    }
-    /* the program's trace: an evaluation pass, every gradient, the update previewed (nothing changes) */
-    nmz_net_set_trace(net, nmz_trace_recorder_fn, rec);
-    s = nmz_net_forward_mode(net, &x, 0, NULL);
-    if (s == NMZ_OK) s = nmz_net_backward(net, &t, NULL);
-    if (s == NMZ_OK && o.clip_norm > 0) s = nmz_net_clip_gradients(net, o.clip_norm, NULL, NULL);
-    if (s == NMZ_OK) s = nmz_net_optimizer_preview(net, &o, o.learning_rate);
-    nmz_net_set_trace(net, NULL, NULL);
-    if (s != NMZ_OK) {
+    if (request_sample(net, req, last_only && nmz_net_is_sequence(net), &x, &t, e)) goto out;
+    /* the program's trace: an evaluation pass, every gradient, the update previewed (nothing changes); its memory and
+     * the trace's checked first */
+    if ((s = nmz_net_trace_pass(net, &x, &t, nmz_net_train_config(net), 0, NMZ_PASS_RECORD, -1, &p)) != NMZ_OK) {
         api_lib_fail(e, s, "trace");
-        goto fail;
+        goto out;
     }
-    if (nmz_trace_recorder_status(rec) != NMZ_OK) {
-        api_fail(e, NMZP_E_INTERNAL, "out of memory while recording the trace");
-        goto fail;
-    }
-    if (trace_lines(rec, out, events, truncated, e)) goto fail;
-    nmz_trace_recorder_free(rec);
+    r = trace_lines(p.rec, out, events, truncated, e) ? -1 : 0;
+out:
+    nmz_trace_pass_free(&p);
     nmz_tensor_free(&x);
     nmz_tensor_free(&t);
-    return 0;
-fail:
-    nmz_trace_recorder_free(rec);
-    nmz_tensor_free(&x);
-    nmz_tensor_free(&t);
-    return -1;
+    return r;
 }
 
 /* every parameter after the other (a host copy): the size of a step's update */
