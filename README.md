@@ -388,6 +388,14 @@ may read it. The GPU's idle release gives back the cached models' GPU
 copies too. `neuromz show server` prints the cache (models held, MiB,
 hits); a remote `generate` says whether the model came from memory.
 
+**What the server keeps idle never causes a refusal**: before a request or
+job is refused for memory, the server gives back what nothing uses — on the
+GPU the per-thread states of requests that ended and the cached models' GPU
+copies, on the host the cached models no request uses — and the check
+looks again; the log says so (`event=memory message=reclaimed`). An open
+chat session's model and cache, a running job and a request in progress
+keep theirs: a pass that does not fit beside them is still refused.
+
 Every thread that computes on the GPU (each request runs on a thread of
 its own) uses a *per-thread GPU state*: a CUDA stream, a cuBLAS handle and
 buffers, ~8 MiB. They are as many as threads compute at once and are

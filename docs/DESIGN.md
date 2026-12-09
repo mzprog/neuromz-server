@@ -502,6 +502,14 @@ sharing `jobs_internal.h`.
   returned net keeps no device copy. Always, because a job's need is unknown before it allocates and
   an unused cached model (GPT-2 small holds ~480 MiB) must not make it fail; the cost is one
   parameter upload, no file read, at the next GPU request.
+- **A pass short of memory gets the idle memory back first** (`work.c`'s `memory_reclaim`,
+  registered with `nmz_memory_set_reclaim`): the library, before it refuses, tears down the
+  per-thread GPU states no thread holds, then calls it on the pass's thread; on the GPU the cached
+  nets no request uses give their device copies back (`mcache_release_device_unused`, as for a
+  job), on the host they are freed (`mcache_free_unused`); the check looks again. Chat sessions'
+  and jobs' nets are never the cache's, and a busy entry is skipped, so nothing in use goes. Lock
+  order as everywhere: `g_devmu`, then the cache's lock; no code holds either while it calls a
+  check (loads run outside them). Logged `event=memory message=reclaimed`.
 - **Idle release:** a shared card should not stay occupied by an idle server. Every 10 s the
   listener checks; after `gpu_idle_release_minutes` (5; 0 = never) with nothing on the GPU and no
   `keep_alive` pending it releases the GPU under the lock, cached device copies first. A chat

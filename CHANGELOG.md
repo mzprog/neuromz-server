@@ -7,6 +7,20 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **A server's own idle memory no longer causes a refusal:** before the
+  library refuses a pass for memory, the server gives back what it keeps
+  idle and the library looks again: on the GPU the per-thread states of
+  requests that ended (the library's) and the GPU copies of the cached
+  models no request uses (their host copies stay: the next GPU request
+  uploads again), on the host those cached models. An open chat session's
+  model and cache and a running job's net are never the cache's: they
+  stay, and a pass that does not fit beside them is refused as before.
+  Logged as `event=memory message=reclaimed memory=gpu|host need_mb=...
+  available_mb=... cached_models=N freed_mb=...`. Under a GPU cap of
+  791 MiB, `compare` on SmolLM-135M after a `generate` of the same model
+  was refused (169.9 MiB available beside the cached copy); it now gives
+  the cached copy's 617.1 MiB back and runs, and the same on the CPU under
+  `max_ram_mb` (516.4 MiB given back).
 - **Requests and answers larger than a frame (protocol 1.1, capability
   `large-messages`):** a request over `max_frame_mb` arrives as a stream of
   its map and an answer over the client's frame leaves as one, up to

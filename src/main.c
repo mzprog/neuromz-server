@@ -181,6 +181,7 @@ int server_run(int service_mode) {
         nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
         nmz_backend_select_thread(NULL);
     }
+    work_memory_reclaim_init(); /* before a refusal for memory, what the server keeps idle there goes */
     /* a new admin token is shown once, on a terminal: a service, systemd's journal or a
      * redirected stderr would keep it in a log, so there the tokens file must exist. In
      * users mode the tokens file is only read (and imported) when it exists. */

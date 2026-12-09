@@ -307,6 +307,8 @@ void work_dataset_hold(const nmz_dataset *ds);
 void work_dataset_free(nmz_dataset *ds);
 void work_datasets_json(nmzp_mw *w);
 size_t mcache_gpu_job_begin(double *freed_mb); /* a job starts on the GPU: the cached nets' device copies go */
+size_t mcache_release_device_unused(double *freed_mb); /* the same, for a pass short of GPU memory */
+size_t mcache_free_unused(double *freed_mb);           /* the idle cached nets, for a pass short of memory */
 void mcache_gpu_job_end(void);
 void mcache_stats(nmzp_mw *w);
 void mcache_shutdown(void);
@@ -378,6 +380,7 @@ void work_gpu_note(const char *after, int always); /* the per-thread GPU states 
 int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e);
 void work_device_keep(long seconds);
 void work_gpu_idle_check(void);
+void work_memory_reclaim_init(void);
 /* a chat session opened on the GPU (+1) or ended there (-1): while any is open the GPU is not released */
 void work_gpu_hold(int delta);
 int work_gpu_release(size_t *freed, size_t *held, api_error *e);

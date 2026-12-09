@@ -688,6 +688,21 @@ void work_gpu_idle_check(void) {
     plat_unlock(&g_gmu);
 }
 
+/* a pass about to be refused for memory (the library's checks, nmz_memory_set_reclaim, on the pass's thread; on
+ * the GPU the library already gave back the states of requests that ended): what the model cache keeps idle goes,
+ * on the GPU the device copies of the cached models no request uses, on the host those models, and the check looks
+ * again. An open chat session's model and cache and a running job's net are their own, never the cache's: they
+ * stay. */
+static void memory_reclaim(int device, size_t need, size_t available, void *user) {
+    double freed = -1;
+    size_t nets = device ? mcache_release_device_unused(&freed) : mcache_free_unused(&freed);
+    (void)user;
+    log_line(LOG_INFO, "memory", "message=reclaimed memory=%s need_mb=%.1f available_mb=%.1f cached_models=%zu "
+             "freed_mb=%.1f", device ? "gpu" : "host", need / 1048576.0, available / 1048576.0, nets, freed);
+}
+
+void work_memory_reclaim_init(void) { nmz_memory_set_reclaim(memory_reclaim, NULL); }
+
 /* server.release (an admin): now, unless something computes on the GPU */
 int work_gpu_release(size_t *freed, size_t *held, api_error *e) {
     int r;

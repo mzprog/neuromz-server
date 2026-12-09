@@ -30,6 +30,10 @@
  *     give their device copies back the same way, and while any job
  *     computes on the GPU a net that a GPU request gives back keeps no
  *     device copy either, so cached models never squeeze a job's memory.
+ *   - A pass that the library would refuse for memory gets what the
+ *     cache keeps idle first (work.c's reclaim), and the library looks
+ *     again: for the GPU's memory, the device copies of the cached nets no
+ *     request uses, as for a job; for the host's, those nets themselves.
  *   - Access: the lookup comes after the request's project and role checks
  *     and the store's lookup, under the same project and name, so a cached
  *     net is only ever handed to a request that may read that model. */
@@ -262,20 +266,15 @@ size_t mcache_release_device_begin(void) {
 
 void mcache_release_device_end(void) { plat_unlock(&g_devmu); }
 
-/* a job starts on the GPU (jobs_run.c, on its thread, the cuda backend selected): the cached nets give their
- * device copies back now, so the job has all the card that max_vram_mb allows. Their host copies stay:
- * the next GPU request uploads the parameters again, without reading the file. Until the job's
- * mcache_gpu_job_end, a net that a GPU request gives back keeps no device copy either (mcache_done). A net in
- * use now gives its copy back when its request ends. Returns the nets released; *freed_mb the library's GPU
- * memory that went (-1 when it could not be read). */
-size_t mcache_gpu_job_begin(double *freed_mb) {
+/* the device copies of the cached nets no request uses go (g_devmu and g_mu held); their host copies stay: the
+ * next GPU request uploads the parameters again, without reading the file. A net in use now gives its copy back
+ * when its request ends. Returns the nets released; *freed_mb the library's GPU memory that went (0 for none, -1
+ * when it could not be read). */
+static size_t release_unused_copies(double *freed_mb) {
     mc_entry *x;
     size_t n = 0;
     nmz_device_info di;
     double before = -1, after = -1;
-    plat_lock(&g_devmu);
-    plat_lock(&g_mu);
-    g_gpu_jobs++;
     for (x = g_list; x; x = x->next)
         if (x->on_device && !x->busy) {
             if (!n && nmz_backend_query("cuda", &di) == NMZ_OK) before = (double)di.mem_used;
@@ -284,9 +283,53 @@ size_t mcache_gpu_job_begin(double *freed_mb) {
             n++;
         }
     if (n && before >= 0 && nmz_backend_query("cuda", &di) == NMZ_OK) after = (double)di.mem_used;
+    *freed_mb = !n ? 0 : before >= 0 && after >= 0 ? (before - after) / 1048576.0 : -1;
+    return n;
+}
+
+/* a job starts on the GPU (jobs_run.c, on its thread, the cuda backend selected): the cached nets give their
+ * device copies back now, so the job has all the card that max_vram_mb allows. Until the job's
+ * mcache_gpu_job_end, a net that a GPU request gives back keeps no device copy either (mcache_done). */
+size_t mcache_gpu_job_begin(double *freed_mb) {
+    size_t n;
+    plat_lock(&g_devmu);
+    plat_lock(&g_mu);
+    g_gpu_jobs++;
+    n = release_unused_copies(freed_mb);
     plat_unlock(&g_mu);
     plat_unlock(&g_devmu);
-    *freed_mb = before >= 0 && after >= 0 ? (before - after) / 1048576.0 : -1;
+    return n;
+}
+
+/* a pass the library would refuse for the GPU's memory (work.c's reclaim, on the pass's thread): the same now */
+size_t mcache_release_device_unused(double *freed_mb) {
+    size_t n;
+    plat_lock(&g_devmu);
+    plat_lock(&g_mu);
+    n = release_unused_copies(freed_mb);
+    plat_unlock(&g_mu);
+    plat_unlock(&g_devmu);
+    return n;
+}
+
+/* a pass the library would refuse for the host's memory (work.c's reclaim): the cached nets no request uses go.
+ * Returns how many; *freed_mb their host memory */
+size_t mcache_free_unused(double *freed_mb) {
+    mc_entry **pp, *victims = NULL, **vt = &victims;
+    size_t n = 0, bytes = 0;
+    plat_lock(&g_mu);
+    for (pp = &g_list; *pp;) {
+        if ((*pp)->busy) {
+            pp = &(*pp)->next;
+            continue;
+        }
+        bytes += (*pp)->bytes;
+        n++;
+        unlink_entry(pp, &vt);
+    }
+    plat_unlock(&g_mu);
+    free_victims(victims, "reclaim");
+    *freed_mb = (double)bytes / 1048576.0;
     return n;
 }
 
