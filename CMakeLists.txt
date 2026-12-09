@@ -24,7 +24,7 @@ if(NOT _nmzs_h STREQUAL "#define SERVER_VERSION \"${NMZS_VERSION_STRING}\""
   message(FATAL_ERROR "src/server.h (${_nmzs_h}) does not match the version here (${PROJECT_VERSION}, ${NMZS_VERSION_STRING})")
 endif()
 
-set(NMZ_LIBRARY_REF "6b20d6b0459d03787dff647bd28a9428dd5db3b6" CACHE STRING
+set(NMZ_LIBRARY_REF "1dd94677e60451bc92d2390c19102d413fed07a5" CACHE STRING
     "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")

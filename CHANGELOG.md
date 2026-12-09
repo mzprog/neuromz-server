@@ -22,6 +22,10 @@ speaks has its own number (protocol 1,
   SmolLM trace of 132 tokens sends 528 bytes of targets instead of 26.0 MB.
   `models.survival` takes its `ids` and answers its numbers as binary
   arrays, without the cap of 100,000 ids.
+- **Predict jobs of a model whose output has several rows** (a dense layer
+  on `[H, W]` inputs) wrote numbers from uninitialised memory after the
+  first samples of each chunk: the library's batch prediction, in 2.0.0
+  too, fixed by the library pinned here. `models.predict` was right.
 - **The views for every text model:** `models.attention`, `models.gates`,
   `models.trace`, `models.step` and `models.survival` take a model that
   reads BPE tokens (SmolLM, GPT-2): the text goes through its tokenizer and
