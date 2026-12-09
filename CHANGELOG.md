@@ -7,6 +7,27 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **The views for every text model:** `models.attention`, `models.gates`,
+  `models.trace`, `models.step` and `models.survival` take a model that
+  reads BPE tokens (SmolLM, GPT-2): the text goes through its tokenizer and
+  the count is answered as `tokens`; the views name tokens. Before, they
+  refused such a model ("not a text model with a character vocabulary").
+  `models.step`, `models.gradcheck` and `models.trace` take its `text`
+  through the tokenizer too, and `models.predict` with `text` answers the
+  ten most likely next tokens (`token`, `id`, `p`).
+- **A model kept between requests holds its weights only:** training's
+  gradients and optimizer state are allocated by the job that trains it and
+  given back after; a model file's optimizer state is read from the file
+  when training resumes.
+- **Every training pass is checked first:** `models.step`,
+  `models.gradcheck` and `models.trace` take the up-front memory check of a
+  training job, on the CPU and the GPU, under `compute.max_ram_mb` and
+  `compute.max_vram_mb` too; a trace counts what it records as well. With
+  SmolLM-135M under 1,200 MB: "a traced training pass (…) needs 5.7 GiB of
+  memory; 685.0 MiB is available" where it ended in "trace: out of memory".
+- **An upload's named SHA-256 is checked for every whole upload**, not only
+  a compressed one: a dataset whose bytes are not the file it names is
+  `integrity_error`, nothing stored.
 - **Uploads are checked as they arrive, not loaded:** `models.upload` reads
   the file once — its layout, every size, its checksum — without holding its
   values, and keeps it as it was sent; it is loaded when it is used. A
@@ -37,7 +58,9 @@ speaks has its own number (protocol 1,
   reference CPU loops whatever `cpu_kernels` says, as the program does
   locally and as the design said: a `step` on the server's CPU gives the same
   weights as the program's, where 472 of a small Transformer's values
-  differed in their last digits.
+  differed in their last digits. A Transformer's numbers in these views
+  differ from server 2.0.0's in the last digits: the library's reference
+  attention gradients now round a score row once (its changelog).
 - **No fixed memory limits:** `[limits] max_layer_size` and
   `max_dataset_memory_mb` are removed (a configuration that still sets them
   starts, saying why). The library measures a model, training and a dataset
