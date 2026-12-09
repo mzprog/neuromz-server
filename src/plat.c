@@ -301,14 +301,11 @@ static int win_private(const wchar_t *wp, int is_dir, int *was_open) {
 /* POSIX: what the server creates is its own: files 0600, directories 0700 (plat_private_init sets the
  * umask, so the library's own writes of models and tables are covered too; a file opened for writing is
  * set to 0600 even when it existed with a wider mode, so a rewrite or an atomic replace keeps it private) */
+#if !defined(_WIN32)
 static void private_fd(FILE *f, const char *mode) {
-#if defined(_WIN32)
-    (void)f;
-    (void)mode;
-#else
     if (f && (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+'))) (void)fchmod(fileno(f), 0600);
-#endif
 }
+#endif
 
 void plat_private_init(void) {
 #if !defined(_WIN32)

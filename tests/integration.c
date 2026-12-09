@@ -3248,11 +3248,11 @@ static void t_gpu_chat(void) {
     static const char *const devs[2] = {"cuda", "cpu"};
     char *text = malloc(20000);
     size_t w = 0;
-    int d, i;
+    int d;
     req r;
     CHECK(text != NULL, "out of memory");
     if (!text) return;
-    for (i = 0; w < 18000; i++)
+    while (w < 18000)
         w += (size_t)snprintf(text + w, 20000 - w, "the cat sat on the mat and the dog ate the bone while the bird sang. ");
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-chat-prose", "text", text, w, NULL), "ok"), "upload prose");
     free(text);

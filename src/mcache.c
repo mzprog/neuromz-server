@@ -53,7 +53,7 @@ static plat_mutex g_devmu = PLAT_MUTEX_INIT; /* GPU memory given back: one at a 
 static mc_entry *g_list; /* most recently used first */
 static size_t g_bytes;   /* every entry's, busy ones included */
 static int g_gpu_jobs;   /* jobs computing on the GPU now: no cached net keeps a device copy meanwhile */
-static long long g_hits, g_misses, g_loads_s_ms, g_evicted;
+static long long g_hits, g_misses, g_evicted;
 
 static size_t limit_bytes(void) { return (size_t)g_srv.cfg.model_cache_mb << 20; }
 
@@ -133,9 +133,6 @@ int mcache_load(const char *project, const char *name, const char *path, unsigne
     }
     if (work_load(path, net, e)) return -1;
     ref->load_s = nmzp_clock() - t0;
-    plat_lock(&g_mu);
-    g_loads_s_ms += (long long)(ref->load_s * 1000.0);
-    plat_unlock(&g_mu);
     return 0;
 }
 
