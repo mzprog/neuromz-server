@@ -955,6 +955,98 @@ int store_delete_model(const char *project, const char *name, const user *u, int
     return r;
 }
 
+/* a file to its new place: renamed, or (another file system) copied and the original removed */
+static int move_file(const char *from, const char *to) {
+    if (!plat_rename_replace(from, to)) return 0;
+    if (nmz_file_copy(from, to, 0) != NMZ_OK) {
+        plat_remove(to);
+        return -1;
+    }
+    plat_remove(from);
+    return 0;
+}
+
+/* model name and every saved version of it (name@LABEL) become to and to@LABEL, kept in the storage area given
+ * ("server" or "client"). All or nothing: every record is checked first (its owner, a training claim, no model
+ * of the new name), then the files are moved, each one moved back if a later one fails; the metadata is written
+ * under the new names last. w gets [{"from", "to"}] for each. */
+int store_rename_model(const char *project, const char *name, const char *to, const user *u, const char *storage,
+                       nmzp_mw *w, api_error *e) {
+    mrec *m, **list = NULL;
+    char (*from_path)[CFG_PATH] = NULL, (*to_path)[CFG_PATH] = NULL;
+    size_t len = strlen(name);
+    int r = 0, n = 0, k, moved = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->project, project) && (!strcmp(m->name, name) || version_of(m->name, name))) n++;
+    if (!n || !find_model(project, name)) {
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+        goto out;
+    }
+    list = calloc((size_t)n, sizeof *list);
+    from_path = calloc((size_t)n, sizeof *from_path);
+    to_path = calloc((size_t)n, sizeof *to_path);
+    if (!list || !from_path || !to_path) {
+        r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        goto out;
+    }
+    for (k = 0, m = g_models; m && !r; m = m->next) {
+        mrec moved_to;
+        char dir[CFG_PATH];
+        if (strcmp(m->project, project) || (strcmp(m->name, name) && !version_of(m->name, name))) continue;
+        moved_to = *m;
+        snprintf(moved_to.name, sizeof moved_to.name, "%s%s", to, m->name + len); /* NAME@LABEL: TO@LABEL */
+        snprintf(moved_to.storage, sizeof moved_to.storage, "%s", storage);
+        if (strlen(to) + strlen(m->name + len) > 64 || !store_model_name_valid(moved_to.name))
+            r = api_fail(e, NMZP_E_INVALID_NAME, "'%s%s' is not a valid model name (64 characters in all)", to, m->name + len);
+        else if (!may_change(u, project, m->owner))
+            r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", m->name, m->owner);
+        else if (m->busy[0])
+            r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", m->name, m->busy);
+        else if (find_model(project, moved_to.name))
+            r = api_fail(e, NMZP_E_CONFLICT, "a model named '%s' exists in project %s", moved_to.name, project);
+        else if (model_path(m, from_path[k], sizeof from_path[k]) || model_path(&moved_to, to_path[k], sizeof to_path[k]) ||
+                 model_dir(&moved_to, dir, sizeof dir))
+            r = api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
+        else if (plat_mkdirs(dir))
+            r = api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
+        list[k++] = m;
+    }
+    for (moved = 0; !r && moved < n; moved++)
+        if (move_file(from_path[moved], to_path[moved]))
+            r = api_fail(e, NMZP_E_INTERNAL, "cannot move the file of model '%s'", list[moved]->name);
+    if (r) {
+        while (moved-- > 0) move_file(to_path[moved], from_path[moved]); /* back as it was */
+        goto out;
+    }
+    if (w) nmzp_mw_arr(w);
+    for (k = 0; k < n; k++) {
+        char dir[CFG_PATH], meta[CFG_PATH], old_name[65];
+        m = list[k];
+        snprintf(old_name, sizeof old_name, "%s", m->name);
+        if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, meta, sizeof meta)) plat_remove(meta);
+        mcache_forget(project, old_name); /* a loaded copy under the old name is never served again */
+        snprintf(m->name, sizeof m->name, "%s%s", to, old_name + len);
+        snprintf(m->storage, sizeof m->storage, "%s", storage);
+        m->updated = nmzp_now();
+        m->stamp = ++g_stamp;
+        write_model_meta(m);
+        if (w) {
+            nmzp_mw_map(w);
+            nmzp_mw_kstr(w, "from", old_name);
+            nmzp_mw_kstr(w, "to", m->name);
+            nmzp_mw_end_map(w);
+        }
+    }
+    if (w) nmzp_mw_end_arr(w);
+out:
+    plat_unlock(&g_mu);
+    free(list);
+    free(from_path);
+    free(to_path);
+    return r;
+}
+
 /* name's newest saved version (the last written: updated, then the write's number) into out, "" when it
  * has none; with its storage area of name, and the version's upload hash and job. 0 = name exists */
 int store_newest_version(const char *project, const char *name, char *out, size_t n, char storage[8], char upload_sha[65],

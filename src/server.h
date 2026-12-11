@@ -207,6 +207,8 @@ int store_put_model(const char *project, const char *name, const user *u, const 
 int derive_csv(const char *base, size_t bn, const char *cols, size_t cn, nmzp_buf *out, nmzp_mw *w, long long *rows,
                api_error *e);
 int store_delete_model(const char *project, const char *name, const user *u, int all, nmzp_mw *w, api_error *e);
+int store_rename_model(const char *project, const char *name, const char *to, const user *u, const char *storage,
+                       nmzp_mw *w, api_error *e);
 int store_newest_version(const char *project, const char *name, char *out, size_t n, char storage[8], char upload_sha[65],
                          char job[24], api_error *e);
 void store_model_set_job(const char *project, const char *name, const char *job);

@@ -309,6 +309,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "model-versions");  /* "as" in jobs.train; MODEL@LABEL, read-only */
     nmzp_mw_str(w, "train-validations"); /* jobs.train "validations": several validation datasets, joined */
     nmzp_mw_str(w, "model-delete");    /* models.delete: a model with its versions, "latest", "deleted" */
+    nmzp_mw_str(w, "model-rename");    /* models.rename: a model with its versions */
     nmzp_mw_str(w, "importance-partial"); /* jobs.importance sample, targets_ci95, a cancel's repeats */
     nmzp_mw_str(w, "storage");         /* storage.usage; datasets.list "sha256"; nothing deleted by default */
     nmzp_mw_str(w, "job-metrics");     /* checkpoint_every, "checkpoint"; val_auc in epoch events; jobs.status history */
@@ -702,6 +703,32 @@ static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
 out:
     nmz_net_free(net);
     return r;
+}
+
+/* models.rename: a model and every saved version of it (NAME@LABEL: NEW@LABEL), stored where "save" says (the
+ * server's default without it); refused while a job uses any of them, and when a model of a new name exists */
+static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name, *to;
+    char proj[65], save[8], job[24];
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        name_arg(rq, "new_name", "model", &to, e) || save_arg(rq, save, e))
+        return -1;
+    if (strchr(name, '@') || strchr(to, '@'))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "models.rename takes a model's name and its new name, not a saved "
+                        "version (%s): the versions go with their model", strchr(name, '@') ? name : to);
+    if (!strcmp(name, to)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' is the model's name already", name);
+    if (jobs_using_model(proj, name, 1, job, sizeof job))
+        return api_fail(e, NMZP_E_CONFLICT, "job %s uses %s or one of its saved versions: cancel it or wait for it to end",
+                        job, name);
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "renamed");
+    if (store_rename_model(proj, name, to, &rq->u, save, w, e)) return -1;
+    nmzp_mw_key(w, "model");
+    if (store_model_json(proj, to, 0, w, e)) nmzp_mw_nil(w); /* deleted meanwhile */
+    nmzp_mw_end_map(w);
+    if (rq->u.perms & PERM_ADMIN)
+        audit_line("model_renamed", "by=%s project=%s model=%s to=%s", log_quote(rq->u.name), proj, name, to);
+    return 0;
 }
 
 static int op_upload_model(request *rq, nmzp_mw *w, api_error *e) {
@@ -2302,6 +2329,7 @@ static const struct op {
              {"models.list", PERM_READ, 0, op_list_models, NULL},
              {"models.describe", PERM_READ, 0, op_describe, NULL},
              {"models.delete", PERM_TRAIN, 0, op_delete_model, NULL},
+             {"models.rename", PERM_TRAIN, 0, op_rename_model, NULL},
              {"models.upload", PERM_TRAIN, OP_UPLOAD, op_upload_model, NULL},
              {"models.download", PERM_READ, 0, NULL, op_download},
              {"models.parameters", PERM_READ, 0, NULL, op_parameters},

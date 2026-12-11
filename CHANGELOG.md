@@ -7,6 +7,15 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **`models.rename` (capability `model-rename`):** a model and every saved
+  version of it under a new name (`NAME@LABEL` becomes `NEW@LABEL`), kept
+  where `save` says: a client model renamed with `"save": "server"` moves
+  into the server's store. All or nothing, under the store's lock: each
+  record is checked first (owner, a training claim, a model of the new
+  name), then the files are moved (copied and removed across file
+  systems), each moved back if a later one fails; the version numbers, the
+  owner and each version's job stay. `conflict` while a job uses any of
+  them. An admin's rename is audited (`model_renamed`).
 - **A server's own idle memory no longer causes a refusal:** before the
   library refuses a pass for memory, the server gives back what it keeps
   idle and the library looks again: on the GPU the per-thread states of

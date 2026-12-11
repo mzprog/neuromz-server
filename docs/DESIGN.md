@@ -221,6 +221,12 @@ sharing `jobs_internal.h`.
   keyed by name, `abc@stage1` never waits behind `abc`'s training. Operations that change a model
   refuse `@` (`jobs.train` as its model too); `@` is valid in file names on Linux and Windows.
   Versions count against the quota.
+- **Renaming a model renames its versions:** `models.rename NAME NEW` moves `NAME` and every
+  `NAME@*` to `NEW` and `NEW@*`, all or nothing under the store's lock: every record is checked
+  first (owner, claim, no model of a new name), the files are moved (`rename`, or copy and remove
+  across file systems), each moved back if a later one fails, then the metadata is written under
+  the new names and the old names' cached copies are dropped. `save` places them (`server` moves a
+  client model into the store). A job that uses any of them makes it `conflict`, as for a delete.
 - **Deleting a model deletes its versions:** `models.delete NAME` removes it and every `NAME@*`, all
   or nothing (owner and claims checked under the store's lock first); `NAME@LABEL` removes one.
   `latest` stores the newest version (by `updated`, then `write_seq`, a store write counter, so
