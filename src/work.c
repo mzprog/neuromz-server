@@ -693,10 +693,10 @@ void work_gpu_idle_check(void) {
  * on the GPU the device copies of the cached models no request uses, on the host those models, and the check looks
  * again. An open chat session's model and cache and a running job's net are their own, never the cache's: they
  * stay. */
-static void memory_reclaim(int device, size_t need, size_t available, void *user) {
+static void memory_reclaim(int device, size_t need, size_t available, void *arg) {
     double freed = -1;
     size_t nets = device ? mcache_release_device_unused(&freed) : mcache_free_unused(&freed);
-    (void)user;
+    (void)arg;
     log_line(LOG_INFO, "memory", "message=reclaimed memory=%s need_mb=%.1f available_mb=%.1f cached_models=%zu "
              "freed_mb=%.1f", device ? "gpu" : "host", need / 1048576.0, available / 1048576.0, nets, freed);
 }
