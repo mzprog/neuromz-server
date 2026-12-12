@@ -7,6 +7,48 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+### Release notes
+
+**New**
+
+- Chat sessions, imports (GGUF, PyTorch, ONNX, safetensors), model renames
+  and saved versions, job tags, several validation datasets, dataset
+  derivation, and the attention and gate views computed on the server.
+- Requests and answers of any size (protocol 1.1).
+- Uploads stream to disk as they arrive, and downloads stream from the
+  file: the server's memory no longer grows with a model or a dataset.
+
+**Changed**
+
+- No fixed memory limits: a model, a job or a view that does not fit is
+  refused before it starts, after the server gives back what it keeps
+  idle. `[limits] max_layer_size`, `max_dataset_memory_mb` and
+  `max_upload_mb` and `[storage] max_model_mb` are gone; the storage quota
+  is the only limit on what is stored.
+- Nothing is deleted by default: retention is `keep` and finished jobs stay
+  until deleted.
+- Presets are the program's: the server takes a preset's arguments.
+- New models start from random weights.
+
+**Fixed**
+
+- Uploads to a busy disk no longer look like a lost connection to a 2.1
+  client; the teaching views compute as the program's do.
+
+**Upgrading**
+
+- Transformer blocks of width 128 or more written without `heads=` now
+  get more heads, one per 64 of the width (256 → 4); the parameter count
+  is the same, and stored models keep the heads they were saved with.
+- 2.0 programs and servers can still stall on uploads to a busy disk:
+  the fix needs both sides at 2.1.
+- The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
+  each other, and what 2.1 adds is announced as capabilities.
+- A configuration that still sets a removed key starts, with one log line
+  for each saying why; remove them.
+
+### Every change
+
 - **A training job's `config` is the schedule it follows:** its warm-up
   in batches and its end rate worked out for the job's rate and updates
   (the library's `nmz_train_resolve`), as a local `train --verbose`

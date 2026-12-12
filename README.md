@@ -15,8 +15,8 @@ server has no HTTP at all. It listens on port 6769 by default (N-R-M-Z on
 a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
-This is neuromz-server 2.0.0, released on 2026-12-02 (development
-continues on the `2.1.0-dev` branch).
+This is neuromz-server 2.1.0-dev, the development of 2.1.0 (2.0.0 was
+released on 2026-12-02), on the `2.1.0-dev` branch.
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -51,7 +51,7 @@ library, through which a web application will use this server).
 A longer guide with real commands and outputs — configuration, accounts
 and tokens, the queue and batches, remote training, the caches, GPU
 settings, services and troubleshooting — is
-[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/v2.0.0/docs/SERVER.md) in neuromz-cli.
+[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/SERVER.md) in neuromz-cli.
 
 ## Quick start
 
@@ -77,7 +77,9 @@ one admin token and shows the token once (it stores only its SHA-256):
 ```
 neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin token (it is stored hashed; keep it now):
   nmz_3f6c…
-ts=2026-11-27T14:00:00Z level=info event=start version=2.0.0 build="…" protocol=1.0 library=2.0.0 library_build="…" device=cuda ...
+ts=2026-11-27T14:00:00Z level=info event=accounts mode=tokens users=0 tokens=0 projects=1 file=/home/me/.local/share/neuromz/accounts.json
+ts=2026-11-27T14:00:00Z level=info event=store models=0 datasets=0 models_dir=/home/me/.local/share/neuromz/models datasets_dir=…
+ts=2026-11-27T14:00:00Z level=info event=start version=2.1.0 build="…" protocol=1.0 library=2.1.0 library_build="…" device=cuda ...
 ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=6769 protocol=1.0
 ```
 
@@ -328,7 +330,7 @@ neuromz quota set 2048 --user alice           # admin: alice's own limit
 neuromz quota set 500 --project forecasts     # the project's owner: tighter still
 neuromz settings set max_concurrent_jobs 1 --project forecasts
 neuromz retention set datasets delete_after_training,ttl:168 --project forecasts
-neuromz retention set client-models downloaded,ttl:12   # within the system's ttl:24
+neuromz retention set client-models downloaded,ttl:12   # the project default's client models
 neuromz settings set quota_mb inherit --project forecasts      # back to the level above
 ```
 
@@ -695,7 +697,7 @@ SHA-256, errors with stable numeric codes.
   quotas per project and per user, the queue's state machine across an
   in-process restart (117 checks).
 * `integration` — the server as a separate process on a random port: the
-  protocol's conformance suite against it (31 areas, among them bad magic,
+  protocol's conformance suite against it (48 areas, among them bad magic,
   versions, HTTP, wrong tokens, replayed proofs, oversized, truncated and
   unknown frames, interleaved requests, aborts, upload integrity,
   disconnects in streams, the idle timeout), then malformed input (bytes
@@ -705,7 +707,7 @@ SHA-256, errors with stable numeric codes.
   cancelling, a restart (server and client models and datasets survive, an
   older store's metadata is rebuilt), the log, and a fuzz phase of mutated
   frames (`NMZS_FUZZ`, default 300) after which the server must still
-  answer (293 checks, the suite's 31 areas among them).
+  answer (293 checks, the suite's 48 areas among them).
 * `accounts` — users mode: a tokens-mode store migrated, password logins,
   fake salts for unknown names, the lockout, isolation between users,
   roles, settings and quotas, API tokens, a password change, the audit
