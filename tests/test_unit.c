@@ -255,8 +255,8 @@ static void test_paths(void) {
     nmzp_buf_free(&b);
     store_shutdown();
     accounts_shutdown();
-    plat_remove(file);
     plat_remove("test_unit_outside.csv");
+    CHECK(plat_remove_tree(base) == 0 && !plat_is_dir(base)); /* the test leaves nothing behind */
 }
 
 /* files deeper than Windows' MAX_PATH (260 characters): directories made, a file written (a temporary name and
@@ -639,6 +639,7 @@ static void test_settings_queue(void) {
     nmzp_buf_free(&b);
     store_shutdown();
     accounts_shutdown();
+    CHECK(plat_remove_tree(base) == 0 && !plat_is_dir(base)); /* the test leaves nothing behind */
 }
 
 /* a text model for the chat sessions */

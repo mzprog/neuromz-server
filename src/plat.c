@@ -534,6 +534,60 @@ int plat_rmdir(const char *path) {
 #endif
 }
 
+int plat_remove_tree(const char *path) {
+    char full[1100];
+    int rc = 0;
+#if defined(_WIN32)
+    char pattern[1100], name[600];
+    wchar_t *wp;
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    if (!plat_is_dir(path)) return plat_remove(path);
+    if (plat_join(pattern, sizeof pattern, path, "*") || !(wp = wpath(pattern))) return -1;
+    h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const wchar_t *n = fd.cFileName;
+            if (n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2]))) continue;
+            if (narrow(n, name, sizeof name) || plat_join(full, sizeof full, path, name)) {
+                rc = -1;
+                continue;
+            }
+            /* a link to a directory (a junction) is removed itself, never followed */
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                if (plat_remove_tree(full)) rc = -1;
+            } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? plat_rmdir(full) : plat_remove(full)) {
+                rc = -1;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+#else
+    struct stat st;
+    DIR *d;
+    struct dirent *e;
+    if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return plat_remove(path);
+    if ((d = opendir(path)) != NULL) {
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            if (plat_join(full, sizeof full, path, e->d_name)) {
+                rc = -1;
+                continue;
+            }
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) { /* a symbolic link is removed itself, never followed */
+                if (plat_remove_tree(full)) rc = -1;
+            } else if (plat_remove(full)) {
+                rc = -1;
+            }
+        }
+        closedir(d);
+    }
+#endif
+    return plat_rmdir(path) ? -1 : rc;
+}
+
 int plat_rename_replace(const char *from, const char *to) {
 #if defined(_WIN32)
     wchar_t *wf = wpath(from), *wt = wpath(to);

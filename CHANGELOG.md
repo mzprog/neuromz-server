@@ -49,6 +49,11 @@ speaks has its own number (protocol 1,
 
 ### Every change
 
+- **The unit test leaves nothing behind:** its stores (`test_unit_store`,
+  `test_unit_settings-*`, each with accounts, datasets, models and a job
+  queue) stayed in the build folder after every run, one more per run;
+  they are removed at the end and the test checks that they are gone
+  (`plat_remove_tree`: a folder and everything in it, links not followed).
 - **The sanitizer build at `-O1`:** `NMZS_SANITIZE` compiles with `-O1 -g` and
   the frame pointers, as the library does there.
 - **A training job's `config` is the schedule it follows:** its warm-up
