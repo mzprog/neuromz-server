@@ -714,18 +714,15 @@ void run_job(job *j) {
     if (!nmz_net_is_sequence(net)) prefetch_next(j, &pf); /* a text model's data are not tables */
     {
         char cfg[600];
-        int k2, per_epoch = 0;
-        for (k2 = 0; k2 < n_parts; k2++) { /* the mini-batches of an epoch, known before the first one ends */
-            int n = parts[k2]->n_samples, nv = !vds && o.val_fraction > 0 ? (int)((double)n * o.val_fraction) : 0, bs;
-            n -= nv;
-            bs = o.batch_size < n ? o.batch_size : n;
-            if (bs < 1) continue;
-            per_epoch += ((o.carry_state ? n / bs * bs : n) + bs - 1) / bs;
-        }
-        nmz_train_describe(&o, cfg, sizeof cfg);
+        /* the mini-batches of an epoch, known before the first one ends, and the schedule of this run (its end
+         * rate and warm-up worked out from the run's rate and updates), as the library will train */
+        long per_epoch = nmz_train_batches(&o, (const nmz_dataset *const *)parts, n_parts, vds);
+        nmz_train_opts run = o;
+        nmz_train_resolve(&run, per_epoch * o.max_epochs);
+        nmz_train_describe(&run, cfg, sizeof cfg);
         plat_lock(&g_mu);
         snprintf(j->config, sizeof j->config, "%s", cfg);
-        if (per_epoch > 0) j->batches = per_epoch;
+        if (per_epoch > 0) j->batches = (int)per_epoch;
         j->epochs = o.max_epochs;
         j->target_loss = o.target_loss;
         j->model_version = version; /* what a resume after a restart checks */

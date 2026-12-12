@@ -7,6 +7,13 @@ speaks has its own number (protocol 1,
 
 ## 2.1.0 — unreleased
 
+- **A training job's `config` is the schedule it follows:** its warm-up
+  in batches and its end rate worked out for the job's rate and updates
+  (the library's `nmz_train_resolve`), as a local `train --verbose`
+  prints it; an epoch's batches are counted by the library
+  (`nmz_train_batches`), no longer by a copy of its rules. A model whose
+  end rate and warm-up are shares of the run (a Transformer from `new`,
+  `--min-lr 10%`, `--warmup 5%`) follows the job's `lr`.
 - **`models.rename` (capability `model-rename`):** a model and every saved
   version of it under a new name (`NAME@LABEL` becomes `NEW@LABEL`), kept
   where `save` says: a client model renamed with `"save": "server"` moves
