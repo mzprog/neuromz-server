@@ -47,6 +47,7 @@ typedef struct inflight {
 typedef struct conn {
     nmzp_socket s;
     char peer[64], session[24], client[80];
+    char protocol[16]; /* the version both sides speak ("1.1"): the smaller minor of the two (§5.4) */
     user u;
     plat_mutex send_mu, mu;
     plat_cond cv; /* a request thread ended */
@@ -130,6 +131,8 @@ int conn_send_error(void *cv, uint32_t id, const api_error *e) {
 }
 
 uint32_t conn_max_out(void *cv) { return ((conn *)cv)->max_out; }
+
+const char *conn_protocol(void *cv) { return ((conn *)cv)->protocol; }
 
 uint64_t conn_max_message_out(void *cv) { return ((conn *)cv)->msg_out; }
 
@@ -274,6 +277,8 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
                  log_quote(msg));
         return -1;
     }
+    snprintf(c->protocol, sizeof c->protocol, "%d.%d", NMZP_PROTOCOL_MAJOR,
+             minor < NMZP_PROTOCOL_MINOR ? minor : NMZP_PROTOCOL_MINOR);
     if (!(v = nmzp_decode(pl->data + NMZP_PREFIX, pl->len - NMZP_PREFIX, err, sizeof err))) {
         char msg[300];
         snprintf(msg, sizeof msg, "the HELLO's map cannot be read: %s", err);
@@ -392,7 +397,7 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         nmzp_buf_init(&out);
         nmzp_mw_init(&w, &out);
         nmzp_mw_map(&w);
-        nmzp_mw_kstr(&w, "protocol", NMZP_PROTOCOL);
+        nmzp_mw_kstr(&w, "protocol", c->protocol);
         nmzp_mw_kstr(&w, "user", c->u.name);
         nmzp_mw_key(&w, "permissions");
         nmzp_mw_arr(&w);

@@ -214,10 +214,10 @@ static int send_stream(request *rq, const nmzp_buf *head, const void *data, size
 /* -------------------------------------------------------- the server */
 
 static int op_health(request *rq, nmzp_mw *w, api_error *e) {
-    (void)rq, (void)e;
+    (void)e;
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "status", g_srv.stop ? "stopping" : "ok");
-    nmzp_mw_kstr(w, "protocol", NMZP_PROTOCOL);
+    nmzp_mw_kstr(w, "protocol", conn_protocol(rq->conn));
     nmzp_mw_end_map(w);
     return 0;
 }
@@ -236,7 +236,7 @@ static int op_info(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kstr(w, "name", SERVER_NAME);
     nmzp_mw_kstr(w, "version", SERVER_VERSION);
     nmzp_mw_kstr(w, "build", server_build_id()); /* "SHA DATE" */
-    nmzp_mw_kstr(w, "protocol", NMZP_PROTOCOL);
+    nmzp_mw_kstr(w, "protocol", conn_protocol(rq->conn));
     nmzp_mw_kstr(w, "library", NMZ_VERSION_STRING);
     nmzp_mw_kstr(w, "library_build", nmz_build_id());
     nmzp_mw_kstr(w, "protocol_build", nmzp_build_id());
@@ -418,7 +418,7 @@ static void backend_mp(nmzp_mw *w, const char *name) {
 static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     (void)e;
     nmzp_mw_map(w);
-    nmzp_mw_kstr(w, "protocol", NMZP_PROTOCOL);
+    nmzp_mw_kstr(w, "protocol", conn_protocol(rq->conn));
     nmzp_mw_kstr(w, "version", SERVER_VERSION);
     nmzp_mw_kstr(w, "build", server_build_id()); /* the server's build: older ones send none */
     nmzp_mw_kstr(w, "library_build", nmz_build_id());

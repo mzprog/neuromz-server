@@ -34,6 +34,9 @@ speaks has its own number (protocol 1,
 
 - Uploads to a busy disk no longer look like a lost connection to a 2.1
   client; the teaching views compute as the program's do.
+- WELCOME, `health`, `server.info` and `server.capabilities` say the
+  protocol version the connection speaks (1.1 with a 2.1 client, 1.0 with
+  a 2.0 one); they said "1.0" to every client.
 
 **Upgrading**
 
@@ -49,6 +52,13 @@ speaks has its own number (protocol 1,
 
 ### Every change
 
+- **The protocol version of a connection:** the handshake's minor is 1
+  (protocol 1.1, neuromz-protocol's `NMZP_PROTOCOL`); a connection speaks
+  the smaller of the client's minor and the server's (PROTOCOL §5.4), and
+  WELCOME, `health`, `server.info` and `server.capabilities` give that
+  version (`conn_protocol`). The integration test `t_protocol_version`
+  checks a 1.0 HELLO (answered "1.0"), a later minor (answered at the
+  server's) and this client ("1.1").
 - **The unit test leaves nothing behind:** its stores (`test_unit_store`,
   `test_unit_settings-*`, each with accounts, datasets, models and a job
   queue) stayed in the build folder after every run, one more per run;

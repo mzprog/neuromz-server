@@ -307,7 +307,111 @@ static const char *first_error(nmzp_socket s, int ms) {
     return name;
 }
 
+/* the next whole frame on s within ms: 1 = its head in *h and its payload in *pl, 0 = none */
+static int raw_frame(nmzp_socket s, nmzp_buf *rx, int ms, nmzp_frame_head *h, nmzp_buf *pl) {
+    double end = nmzp_clock() + ms / 1000.0;
+    while (nmzp_clock() < end) {
+        char tmp[8192];
+        const unsigned char *p;
+        size_t used;
+        int code, r = nmzp_frame_next(rx->data ? rx->data : "", rx->len, 0x7fffffffu, h, &p, &used, &code);
+        long k;
+        if (r == 1) {
+            nmzp_buf_clear(pl);
+            nmzp_buf_add(pl, p, h->length);
+            nmzp_buf_consume(rx, used);
+            return 1;
+        }
+        if (r < 0) return 0;
+        k = nmzp_recv(s, tmp, sizeof tmp, 200);
+        if (k == -2) continue;
+        if (k <= 0) return 0;
+        nmzp_buf_add(rx, tmp, (size_t)k);
+    }
+    return 0;
+}
+
 /* --------------------------------------------------------------- tests */
+
+/* a handshake as the admin whose HELLO carries the given minor; out: WELCOME's and health's "protocol" */
+static void hello_minor(int minor, char welcome[16], char health[16]) {
+    char err[200];
+    nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
+    nmzp_buf rx, pl, hello;
+    nmzp_frame_head h;
+    nmzp_val *g = NULL, *v = NULL;
+    welcome[0] = health[0] = '\0';
+    nmzp_buf_init(&rx);
+    nmzp_buf_init(&pl);
+    nmzp_buf_init(&hello);
+    if (s != NMZP_NO_SOCKET && raw_frame(s, &rx, 3000, &h, &pl) && h.type == NMZP_GREETING && pl.len > NMZP_PREFIX &&
+        (g = nmzp_decode(pl.data + NMZP_PREFIX, pl.len - NMZP_PREFIX, NULL, 0)) != NULL) {
+        size_t nn = 0;
+        const unsigned char *ns = nmzp_bin(nmzp_get(g, "nonce"), &nn);
+        unsigned char pre[NMZP_PREFIX], key[32], kid[8], nc[32], proof[32];
+        nmzp_mw w;
+        memset(nc, 7, sizeof nc);
+        nmzp_auth_key(g_admin, strlen(g_admin), key);
+        nmzp_auth_key_id(key, kid);
+        if (ns && nn == 32) nmzp_auth_proof(key, 0, ns, nc, proof);
+        nmzp_prefix_put(pre, NMZP_PROTOCOL_MAJOR, minor);
+        nmzp_buf_add(&hello, pre, sizeof pre);
+        nmzp_mw_init(&w, &hello);
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "client", "integration");
+        nmzp_mw_kstr(&w, "version", "0");
+        nmzp_mw_kstr(&w, "auth", "hmac-sha256");
+        nmzp_mw_kbin(&w, "nonce", nc, 32);
+        nmzp_mw_kbin(&w, "key_id", kid, 8);
+        nmzp_mw_kbin(&w, "proof", proof, 32);
+        nmzp_mw_end_map(&w);
+        if (ns && nn == 32 && !nmzp_mw_done(&w) && !nmzp_frame_send(s, NMZP_HELLO, 0, 0, hello.data, hello.len) &&
+            raw_frame(s, &rx, 3000, &h, &pl) && h.type == NMZP_WELCOME && (v = nmzp_decode(pl.data, pl.len, NULL, 0))) {
+            snprintf(welcome, 16, "%s", nmzp_get_str(v, "protocol") ? nmzp_get_str(v, "protocol") : "?");
+            nmzp_val_free(v);
+            nmzp_buf_clear(&hello);
+            nmzp_mw_init(&w, &hello);
+            nmzp_mw_map(&w);
+            nmzp_mw_kstr(&w, "op", "health");
+            nmzp_mw_end_map(&w);
+            if (!nmzp_mw_done(&w) && !nmzp_frame_send(s, NMZP_REQUEST, 0, 1, hello.data, hello.len) &&
+                raw_frame(s, &rx, 3000, &h, &pl) && h.type == NMZP_RESPONSE &&
+                (v = nmzp_decode(pl.data, pl.len, NULL, 0)) != NULL) {
+                snprintf(health, 16, "%s", nmzp_get_str(v, "protocol") ? nmzp_get_str(v, "protocol") : "?");
+                nmzp_val_free(v);
+            }
+        }
+    }
+    nmzp_val_free(g);
+    nmzp_buf_free(&rx);
+    nmzp_buf_free(&pl);
+    nmzp_buf_free(&hello);
+    if (s != NMZP_NO_SOCKET) nmzp_close(s);
+}
+
+/* the version both sides speak: the smaller minor (§5.4), said by WELCOME, health and server.info */
+static void t_protocol_version(void) {
+    char welcome[16], health[16], agreed[16];
+    nmzp_client c;
+    nmzp_val *v;
+    hello_minor(0, welcome, health); /* a 1.0 client, as NeuroMZ 2.0's */
+    CHECK(!strcmp(welcome, "1.0") && !strcmp(health, "1.0"), "a 1.0 hello: WELCOME says '%s', health '%s'", welcome,
+          health);
+    hello_minor(NMZP_PROTOCOL_MINOR + 1, welcome, health); /* a later minor is spoken at the server's */
+    CHECK(!strcmp(welcome, NMZP_PROTOCOL) && !strcmp(health, NMZP_PROTOCOL), "a 1.%d hello: '%s', '%s'",
+          NMZP_PROTOCOL_MINOR + 1, welcome, health);
+    if (open_raw(1, &c) != NMZP_NO_SOCKET) {
+        snprintf(agreed, sizeof agreed, "%d.%d", c.major, c.minor);
+        CHECK(!strcmp(agreed, NMZP_PROTOCOL), "this client and server agree on %s", agreed);
+        nmzp_client_close(&c);
+    } else
+        CHECK(0, "the handshake failed");
+    v = get("server.info", NULL, NULL);
+    CHECK(v && nmzp_get_str(v, "protocol") && !strcmp(nmzp_get_str(v, "protocol"), NMZP_PROTOCOL),
+          "server.info says protocol %s", v && nmzp_get_str(v, "protocol") ? nmzp_get_str(v, "protocol") : "?");
+    nmzp_val_free(v);
+    printf("protocol: a 1.0 hello speaks 1.0, this client %s\n", NMZP_PROTOCOL);
+}
 
 static void t_malformed(void) {
     nmzp_client c;
@@ -4243,6 +4347,7 @@ int main(int argc, char **argv) {
         for (k = 0; k < 300 && strcmp(job_state(id, st, sizeof st), "succeeded"); k++) nmzp_sleep_ms(100);
         CHECK(!strcmp(st, "succeeded"), "train it-xor: %s", st);
     }
+    t_protocol_version();
     t_malformed();
     t_concurrent_clients();
     t_inflight();

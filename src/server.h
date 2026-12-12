@@ -531,6 +531,7 @@ void api_run(request *rq);
 int conn_send(void *conn, int type, int flags, uint32_t id, const void *payload, size_t n);
 int conn_send_error(void *conn, uint32_t id, const api_error *e);
 uint32_t conn_max_out(void *conn); /* the largest payload the client takes */
+const char *conn_protocol(void *conn); /* the protocol version both sides speak on it ("1.1") */
 uint64_t conn_max_message_out(void *conn); /* the largest answer it takes as a stream of its map (§8.3); 0 = none */
 
 /* ---------------------------------------------------------------- the listener */
