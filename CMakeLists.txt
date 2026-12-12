@@ -24,11 +24,11 @@ if(NOT _nmzs_h STREQUAL "#define SERVER_VERSION \"${NMZS_VERSION_STRING}\""
   message(FATAL_ERROR "src/server.h (${_nmzs_h}) does not match the version here (${PROJECT_VERSION}, ${NMZS_VERSION_STRING})")
 endif()
 
-set(NMZ_LIBRARY_REF "6bacb3afa0536d957b193008a098b48c581aa4d9" CACHE STRING
+set(NMZ_LIBRARY_REF "7469d46e58e06b2aa89dfeaef912bbc536ba5484" CACHE STRING
     "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "13ddd5a785bed024c6143abf80136b9b8c0c57ca" CACHE STRING
+set(NMZP_REF "50b62c396569c2a0cb9fbbe1c06079f3c422769d" CACHE STRING
     "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")
@@ -44,7 +44,9 @@ if(NMZS_SANITIZE)
   if(MSVC)
     message(FATAL_ERROR "NMZS_SANITIZE is for GCC/Clang")
   endif()
-  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  # -O1, with the debug information and the frame pointers kept: the sanitizers' usual level, several times faster
+  # than none, with whole stacks
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -O1 -g)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(NMZ_CUDA)

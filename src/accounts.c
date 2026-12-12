@@ -383,11 +383,12 @@ static int set_member(a_project *p, const char *who, int role) { /* lock held */
     return 0;
 }
 
-/* a free project name for a user's own project: NAME, NAME-2, ... (lock held) */
+/* a free project name for a user's own project: NAME, NAME-2, ... (lock held); NAME cut to 52 bytes leaves room for
+   any "-K" in the 64 */
 static void free_project_name(const char *base, char *out, size_t n) {
     int k;
     snprintf(out, n, "%s", base);
-    for (k = 2; find_project(out) && k < 1000; k++) snprintf(out, n, "%.58s-%d", base, k);
+    for (k = 2; find_project(out) && k < 1000; k++) snprintf(out, n, "%.52s-%d", base, k);
 }
 
 /* ------------------------------------------------------------ start */

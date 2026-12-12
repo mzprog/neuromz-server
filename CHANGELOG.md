@@ -49,6 +49,8 @@ speaks has its own number (protocol 1,
 
 ### Every change
 
+- **The sanitizer build at `-O1`:** `NMZS_SANITIZE` compiles with `-O1 -g` and
+  the frame pointers, as the library does there.
 - **A training job's `config` is the schedule it follows:** its warm-up
   in batches and its end rate worked out for the job's rate and updates
   (the library's `nmz_train_resolve`), as a local `train --verbose`
