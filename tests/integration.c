@@ -3100,9 +3100,13 @@ static double flat_job(long long epochs) {
     return el;
 }
 
+/* an epoch of the fixed workload (16 batches of 64 rows through 128-256-64-1 on the GPU: about 8 ms on a GTX 1660
+ * Ti): a job of 101 epochs less a job of 1, over 100 epochs. What a job costs besides its epochs (preparing, setup)
+ * is in both and cancels; what varies from job to job is small beside the 100 epochs (about 0.8 s). With 20 epochs
+ * (about 0.16 s) it was not: the check failed with -0.0002 -> 0.0086 s and 0.0126 -> 0.0337 s. */
 static double flat_epoch(void) {
-    double one = flat_job(1), many = flat_job(21);
-    return one < 0 || many < 0 ? -1 : (many - one) / 20.0;
+    double one = flat_job(1), many = flat_job(101);
+    return one < 0 || many < 0 ? -1 : (many - one) / 100.0;
 }
 
 /* the cuda backend's figures from server.capabilities: 0 = found */
@@ -3170,6 +3174,7 @@ static void t_gpu_flat(void) {
         plat_thread_start(&t[i], flat_predicts, &a[i]);
     }
     for (i = 0; i < CLIENTS; i++) plat_thread_join(&t[i]);
+    CHECK(flat_job(1) >= 0, "a first training job (what the first one sets up is not in the reference)");
     e0 = flat_epoch();
     CHECK(flat_figures(&s0, &f0, &u0) == 0, "server.capabilities has the cuda backend's thread_states and memory");
     for (wave = 0; wave < WAVES; wave++) {
@@ -3196,6 +3201,7 @@ static void t_gpu_flat(void) {
     CHECK(s1 >= 1 && s1 <= CLIENTS + 8, "per-thread GPU states stay as many as compute at once: %lld", s1);
     CHECK(f0 - f1 < 64.0, "the device's free memory stays flat: %.0f -> %.0f MiB", f0, f1);
     CHECK(u1 - u0 < 32.0, "the library's GPU memory stays flat: %.1f -> %.1f MiB", u0, u1);
+    printf("  an epoch of the fixed workload: %.4f s, after the waves %.4f s\n", e0, e1);
     CHECK(e0 > 0 && e1 > 0 && e1 <= 2.0 * e0 + 0.005, "an epoch of the fixed workload stays near its reference: %.4f -> %.4f s",
           e0, e1);
 }
