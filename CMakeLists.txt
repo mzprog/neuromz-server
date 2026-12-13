@@ -17,18 +17,18 @@ project(neuromz_server VERSION 2.1.0 DESCRIPTION "NeuroMZ server: models, traini
 # (X.Y.Z-dev between releases; 2.0.0-dev until the first release) is here and in
 # src/server.h (SERVER_VERSION); they must agree with each other and with the
 # VERSION above.
-set(NMZS_VERSION_STRING "2.1.0-dev")
+set(NMZS_VERSION_STRING "2.1.0")
 file(STRINGS "${PROJECT_SOURCE_DIR}/src/server.h" _nmzs_h REGEX "^#define SERVER_VERSION ")
 if(NOT _nmzs_h STREQUAL "#define SERVER_VERSION \"${NMZS_VERSION_STRING}\""
    OR NOT NMZS_VERSION_STRING MATCHES "^${PROJECT_VERSION}(-|$)")
   message(FATAL_ERROR "src/server.h (${_nmzs_h}) does not match the version here (${PROJECT_VERSION}, ${NMZS_VERSION_STRING})")
 endif()
 
-set(NMZ_LIBRARY_REF "d4c93250856622732fd06c8e61b6ce275cfb14ec" CACHE STRING
+set(NMZ_LIBRARY_REF "6169e99305a2fe075fccb9c4fc9121a8baae5ede" CACHE STRING
     "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "42577dfc364ccd0cbf0fbaedb92905dd18b0797b" CACHE STRING
+set(NMZP_REF "e12f1f877c1f2f375102b6ce355bbe4847155607" CACHE STRING
     "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.1.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")

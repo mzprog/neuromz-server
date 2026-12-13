@@ -15,8 +15,8 @@ server has no HTTP at all. It listens on port 6769 by default (N-R-M-Z on
 a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
-This is neuromz-server 2.1.0-dev, the development of 2.1.0 (2.0.0 was
-released on 2026-12-02), on the `2.1.0-dev` branch.
+This is neuromz-server 2.1.0, released on 2026-12-13 (2.0.0 was released
+on 2026-12-02; development continues on the `2.1.0-dev` branch).
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -79,7 +79,7 @@ neuromz-server: created /home/me/.config/neuromz/tokens.conf with one admin toke
   nmz_3f6c…
 ts=2026-11-27T14:00:00Z level=info event=accounts mode=tokens users=0 tokens=0 projects=1 file=/home/me/.local/share/neuromz/accounts.json
 ts=2026-11-27T14:00:00Z level=info event=store models=0 datasets=0 models_dir=/home/me/.local/share/neuromz/models datasets_dir=…
-ts=2026-11-27T14:00:00Z level=info event=start version=2.1.0 build="…" protocol=1.0 library=2.1.0 library_build="…" device=cuda ...
+ts=2026-11-27T14:00:00Z level=info event=start version=2.1.0 build="…" protocol=1.1 library=2.1.0 library_build="…" device=cuda ...
 ts=2026-11-27T14:00:00Z level=info event=listen address=127.0.0.1 port=6769 protocol=1.0
 ```
 
@@ -231,7 +231,7 @@ The server reads the file at start. A token never crosses the network:
 the client proves it knows it with HMAC-SHA256 over the server's random
 nonce and its own, keyed by the token's SHA-256 — the hash the file
 keeps — and the server proves the same back
-([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/v1.0.0/PROTOCOL.md#6-authentication)).
+([PROTOCOL §6](https://github.com/mzprog/neuromz-protocol/blob/v1.1.0/PROTOCOL.md#6-authentication)).
 That makes **the tokens file itself the secret**: whoever reads it can
 authenticate as its users. **The server keeps its files to itself**:
 everything it creates — the tokens file, `accounts.json`,
@@ -675,7 +675,7 @@ The client sees its `session` in the handshake's WELCOME.
 
 ## The protocol
 
-[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/v1.0.0/PROTOCOL.md)
+[PROTOCOL.md](https://github.com/mzprog/neuromz-protocol/blob/v1.1.0/PROTOCOL.md)
 specifies it byte by byte. In short: a 12-byte frame header (`length,
 type, flags, reserved, request id`, little-endian), MessagePack payloads,
 the greeting / hello / welcome handshake with HMAC-SHA256 proofs, then
