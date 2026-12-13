@@ -1,5 +1,5 @@
 /* accounts.c — users, their API tokens, projects and their members, and the
- * settings users and projects set (DESIGN S28–S31), kept in one JSON file
+ * settings users and projects set, kept in one JSON file
  * (`[auth] accounts_file`) that is written whole and atomically on every
  * change. Also: the password login's server side (PROTOCOL §5.5, §6.2),
  * failed logins and locks, the audit log, `--create-admin`, the import of
@@ -70,6 +70,8 @@ static int g_loaded;
 
 int accounts_users_mode(void) { return strcmp(g_srv.cfg.mode, "tokens") != 0; }
 int accounts_tokens_mode(void) { return strcmp(g_srv.cfg.mode, "users") != 0; }
+
+const char *accounts_role_name(int r) { return r == ROLE_OWNER ? "owner" : r == ROLE_TRAINER ? "trainer" : r == ROLE_READER ? "reader" : "none"; }
 
 static const char *role_name(int r) {
     return r == ROLE_OWNER ? "owner" : r == ROLE_TRAINER ? "trainer" : r == ROLE_READER ? "reader" : "none";
@@ -381,11 +383,12 @@ static int set_member(a_project *p, const char *who, int role) { /* lock held */
     return 0;
 }
 
-/* a free project name for a user's own project: NAME, NAME-2, ... (lock held) */
+/* a free project name for a user's own project: NAME, NAME-2, ... (lock held); NAME cut to 52 bytes leaves room for
+   any "-K" in the 64 */
 static void free_project_name(const char *base, char *out, size_t n) {
     int k;
     snprintf(out, n, "%s", base);
-    for (k = 2; find_project(out) && k < 1000; k++) snprintf(out, n, "%.58s-%d", base, k);
+    for (k = 2; find_project(out) && k < 1000; k++) snprintf(out, n, "%.52s-%d", base, k);
 }
 
 /* ------------------------------------------------------------ start */

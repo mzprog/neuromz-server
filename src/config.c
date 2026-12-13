@@ -3,6 +3,7 @@
  * help; the parser, the environment, the flags, --print-config and the
  * example file all come from it. */
 #include "config.h"
+#include "server.h" /* retention_parse */
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -78,7 +79,7 @@ static const key k_keys[] = {
     {"compute", "gpu_driver", T_ENUM, "native", 0, 0, "native|cudnn", F(gpu_driver),
      "The GPU code of jobs and inference that do not ask for one (a request's gpu_driver): native (the\n"
      "library's kernels and cuBLAS) or cudnn (NVIDIA's cuDNN 9 for the convolutions, where it is installed;\n"
-     "elsewhere the native code runs). See the library's decision 210 for when each is faster."},
+     "elsewhere the native code runs). The library's docs/DESIGN.md says when each is faster."},
     {"compute", "cudnn_path", T_STR, "", 0, 0, NULL, F(cudnn_path),
      "The directory of cuDNN's libraries (cudnn64_9.dll / libcudnn.so.9); empty = NMZ_CUDNN_PATH, else the\n"
      "system's search path."},
@@ -86,12 +87,15 @@ static const key k_keys[] = {
      "Where the CUDA module is when it is not next to neuromz-server: its file (neuromz_cuda.dll /\n"
      "libneuromz_cuda.so) or its folder; empty = NMZ_CUDA_MODULE, else next to the program only (where the\n"
      "NeuroMZ package puts it). Without the module, or without a usable GPU, the server computes on the CPU\n"
-     "(the library's decisions 224, 226)."},
+     "(and says why in its log)."},
     {"compute", "cuda_device", T_INT, "0", 0, 63, NULL, F(cuda_device),
      "Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set)."},
     {"compute", "cpu_threads", T_INT, "0", 0, 1024, NULL, F(cpu_threads),
-     "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set, S49); 0 = OpenMP's default\n"
+     "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set); 0 = OpenMP's default\n"
      "(OMP_NUM_THREADS when the server was started with it, else every core)."},
+    {"compute", "max_ram_mb", T_INT, "0", 0, 100000000, NULL, F(max_ram_mb),
+     "Host memory the library may hold for all jobs together (tensors, work space), in MiB; 0 = what the\n"
+     "system has available. Work that needs more is refused with out_of_memory before it starts."},
     {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
      "A job that does not fit waits for the others, then fails cleanly if it still does not."},
@@ -103,7 +107,7 @@ static const key k_keys[] = {
      "The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may\n"
      "lower it (settings max_keep_alive_minutes)."},
     {"compute", "model_cache_mb", T_INT, "2048", 0, 10000000, NULL, F(model_cache_mb),
-     "Models kept loaded for predict, test and generate, in MiB of host memory (S55): a request\n"
+     "Models kept loaded for predict, test and generate, in MiB of host memory: a request\n"
      "then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.\n"
      "A model is read again after any write (upload, overwrite, training). 0 = no cache."},
     {"compute", "model_cache_idle_minutes", T_INT, "30", 0, 100000, NULL, F(model_cache_idle_minutes),
@@ -125,12 +129,11 @@ static const key k_keys[] = {
      "for the client to download, then forgotten."},
     {"storage", "allowed_save", T_LIST, "server,client", 0, 0, "server|client", F(allow_server),
      "The save choices clients may make (one or both)."},
-    {"storage", "max_model_mb", T_INT, "512", 1, 1000000, NULL, F(max_model_mb), "The largest model file stored, in MiB."},
     {"storage", "quota_per_user_mb", T_INT, "0", 0, 100000000, NULL, F(quota_per_user_mb),
-     "Storage per user (their models and datasets), in MiB; 0 = no quota."},
-    {"storage", "client_model_hours", T_INT, "24", 1, 100000, NULL, F(client_model_hours),
-     "How long a save=client model is kept after its last use, when client_model_retention is\n"
-     "empty (then it is ttl:client_model_hours). Client models survive restarts."},
+     "Storage per user, in MiB: the only limit on what a user stores. Everything counts: models\n"
+     "with every version, client models, uploaded datasets, jobs' files, unfinished uploads and the\n"
+     "files kept for an import. 0 = no quota: the disk is the limit. A transfer that does not fit\n"
+     "is refused before it starts."},
     {"storage", "dataset_retention", T_STR, "keep", 0, 0, NULL, F(dataset_retention),
      "When datasets are deleted: keep, or any of delete_after_training (once no job uses it and\n"
      "one trained on it), ttl:HOURS (since its last use), comma-separated. The server-wide\n"
@@ -138,9 +141,9 @@ static const key k_keys[] = {
     {"storage", "model_retention", T_STR, "keep", 0, 0, NULL, F(model_retention),
      "When stored (save=server) models are deleted: keep, or any of downloaded (after a whole\n"
      "download), ttl:HOURS (since last use)."},
-    {"storage", "client_model_retention", T_STR, "", 0, 0, NULL, F(client_model_retention),
-     "When save=client models are deleted: downloaded, ttl:HOURS or both (whichever comes\n"
-     "first); empty = ttl:client_model_hours."},
+    {"storage", "client_model_retention", T_STR, "keep", 0, 0, NULL, F(client_model_retention),
+     "When save=client models are deleted: keep (default: until deleted), downloaded, ttl:HOURS or\n"
+     "both (whichever comes first). Client models survive restarts."},
     {"jobs", "max_concurrent", T_INT, "2", 1, 256, NULL, F(max_concurrent), "Jobs that train at the same time."},
     {"jobs", "queue_size", T_INT, "16", 0, 100000, NULL, F(queue_size),
      "Jobs that may wait; more get queue_full."},
@@ -148,8 +151,17 @@ static const key k_keys[] = {
      "Jobs of batches held beyond the queue's limits (queue_size, max_queued_jobs), server-wide:\n"
      "a batch is accepted whole, and its jobs past the limit join the queue in order as room\n"
      "frees. 0 = none held: a job past the limit gets queue_full, batch or not."},
-    {"jobs", "keep_finished_hours", T_INT, "24", 0, 100000, NULL, F(keep_finished_hours),
-     "How long finished jobs (and their results) stay listed. Jobs survive restarts (jobs dir)."},
+    {"jobs", "max_held_per_user", T_INT, "100", 0, 1000000, NULL, F(max_held_per_user),
+     "Jobs of batches one user may have held. A user's held jobs also count against\n"
+     "their max_queued_jobs for jobs outside a batch. A batch created with its number of jobs\n"
+     "(`batch create --jobs N`) that would not fit is refused whole, saying how many fit."},
+    {"jobs", "keep_finished_hours", T_INT, "0", 0, 100000, NULL, F(keep_finished_hours),
+     "How long finished jobs (and their results) stay listed; 0 (default) = until `jobs.delete`.\n"
+     "Jobs survive restarts (jobs dir)."},
+    {"jobs", "checkpoint_every", T_INT, "0", 0, 100000, NULL, F(checkpoint_every),
+     "A training job saves its model as MODEL@checkpoint every N epochs (a read-only version that\n"
+     "test and predict read while it trains), when the request does not say (checkpoint_every);\n"
+     "0 = none unless asked."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
     {"jobs", "resume_interrupted", T_BOOL, "true", 0, 0, NULL, F(resume_interrupted),
@@ -160,25 +172,29 @@ static const key k_keys[] = {
      "GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over\n"
      "it, device auto runs on the CPU and device cuda waits for the next day."},
     {"limits", "max_frame_mb", T_INT, "4", 1, 64, NULL, F(max_frame_mb),
-     "The largest frame a client may send, in MiB: a request's arguments must fit in one\n"
-     "frame (files and datasets travel in chunks and are bounded by max_upload_mb)."},
+     "The largest frame a client may send, in MiB: a request larger than that travels as a\n"
+     "stream (max_message_mb); files and datasets travel in chunks, bounded by the storage quota."},
+    {"limits", "max_message_mb", T_INT, "256", 0, 4096, NULL, F(max_message_mb),
+     "A request or an answer larger than a frame travels as a stream of its map (a long text, a\n"
+     "large sample or answer): the largest one, in MiB, each way. One being received is held in\n"
+     "memory, and checked against the memory available before its first byte. 0 = every request\n"
+     "and answer within a frame (the capability large-messages is not announced)."},
     {"limits", "max_inflight_per_connection", T_INT, "8", 1, 256, NULL, F(max_inflight),
      "Requests one connection may have in flight at once; one more gets too_many_requests."},
-    {"limits", "max_upload_mb", T_INT, "64", 1, 100000, NULL, F(max_upload_mb), "The largest model or dataset upload, in MiB."},
     {"limits", "upload_zstd_window_mb", T_INT, "128", 0, 2048, NULL, F(upload_zstd_window_mb),
-     "Compressed dataset uploads (zstd, S52): the largest window a stream may ask for, in MiB (a power\n"
+     "Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power\n"
      "of 2 is used, rounded down); each compressed upload being received holds at most this much (or\n"
      "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
      "uncompressed uploads only (the capability upload-zstd is not announced)."},
-    {"limits", "max_dataset_memory_mb", T_INT, "4096", 1, 10000000, NULL, F(max_dataset_memory_mb),
-     "The largest dataset one job may hold in memory, in MiB: every file of a multi-file run\n"
-     "together; for windows cut from a series, the series and the targets (each batch's windows\n"
-     "are cut when needed, not kept)."},
-    {"limits", "max_layer_size", T_INT, "16384", 1, 100000000, NULL, F(max_layer_size),
-     "The largest number in a model description (units, filters, kernel, embedding and input\n"
-     "sizes), checked before the model is built; a built model above max_model_mb is refused too."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
+    {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
+     "Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its\n"
+     "attention cache between turns on its device (one on the GPU keeps the GPU until it ends).\n"
+     "0 = no chat sessions (the capability chat is not announced)."},
+    {"chat", "idle_minutes", T_INT, "15", 0, 100000, NULL, F(chat_idle_minutes),
+     "A chat session unused this many minutes ends (its connection closing ends it too); 0 = only\n"
+     "chat.close or the connection's end."},
     {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow models.trace (one sample forward and backward, every value)."},
     {"trace", "max_events", T_INT, "2000", 1, 10000000, NULL, F(trace_max_events), "Events per trace at most."},
     {"logging", "level", T_ENUM, "info", 0, 0, "debug|info|warn|error", F(log_level),
@@ -195,18 +211,26 @@ static const key k_keys[] = {
 /* where each value came from, parallel to k_keys */
 static char g_source[N_KEYS][CFG_PATH + 32];
 
-/* the keys of the HTTP stage of early development: renamed ones still set
- * their new key, removed ones are ignored; both are reported
- * (config_warnings) so an older file keeps working */
+/* keys an older file may set: renamed ones still set their new key, removed ones are ignored; both are
+ * reported (config_warnings) so an older file keeps working */
+#define K_HTTP "it was for HTTP; the server has no HTTP"
+#define K_QUOTA "the storage quota is the only limit on what is stored (quota_mb, [storage] quota_per_user_mb)"
+#define K_MEMORY "a model and a dataset are measured before they are made, against the memory available"
 static const struct {
-    const char *section, *name, *now;
-} k_old[] = {{"network", "max_clients", "max_connections"},
-             {"limits", "header_timeout_s", NULL},
-             {"network", "keep_alive_s", NULL},
-             {"network", "cors_origins", NULL},
-             {"limits", "max_json_kb", NULL},
-             {"limits", "body_timeout_s", NULL}};
-static char g_warnings[1024];
+    const char *section, *name, *now, *why; /* now: the key it is; why: why it went */
+} k_old[] = {{"network", "max_clients", "max_connections", NULL},
+             {"limits", "header_timeout_s", NULL, K_HTTP},
+             {"network", "keep_alive_s", NULL, K_HTTP},
+             {"network", "cors_origins", NULL, K_HTTP},
+             {"limits", "max_json_kb", NULL, K_HTTP},
+             {"limits", "body_timeout_s", NULL, K_HTTP},
+             {"storage", "client_model_hours", NULL, "client_model_retention = ttl:HOURS says it"},
+             {"storage", "max_model_mb", NULL, K_QUOTA},
+             {"limits", "max_upload_mb", NULL, K_QUOTA},
+             {"limits", "max_import_mb", NULL, K_QUOTA},
+             {"limits", "max_layer_size", NULL, K_MEMORY},
+             {"limits", "max_dataset_memory_mb", NULL, K_MEMORY}};
+static char g_warnings[4096]; /* a line for each old key a file sets */
 
 const char *config_warnings(void) { return g_warnings; }
 
@@ -216,9 +240,8 @@ static void warn_old(const char *file, int line, int k) {
         snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is now [%s] %s\n", file, line,
                  k_old[k].section, k_old[k].name, k_old[k].section, k_old[k].now);
     else
-        snprintf(g_warnings + used, sizeof g_warnings - used,
-                 "%s:%d: [%s] %s is gone (it was for HTTP; the server has no HTTP): ignored\n", file, line,
-                 k_old[k].section, k_old[k].name);
+        snprintf(g_warnings + used, sizeof g_warnings - used, "%s:%d: [%s] %s is gone (%s): ignored\n", file, line,
+                 k_old[k].section, k_old[k].name, k_old[k].why);
 }
 
 void config_state_dir(char *out, size_t n) { plat_state_dir(out, n); }
@@ -497,6 +520,23 @@ int config_load(server_config *c, const char *explicit_path, const config_flag *
             return -1;
         }
         snprintf(g_source[kk], sizeof g_source[kk], "flag %s", flags[i].flag);
+    }
+    { /* the retention policies: checked here, as a bad one would otherwise read as keep */
+        static const struct {
+            const char *name;
+            size_t off;
+        } pol[] = {{"dataset_retention", offsetof(server_config, dataset_retention)},
+                   {"model_retention", offsetof(server_config, model_retention)},
+                   {"client_model_retention", offsetof(server_config, client_model_retention)}};
+        size_t p;
+        for (p = 0; p < sizeof pol / sizeof pol[0]; p++) {
+            retention r;
+            char msg[200];
+            if (retention_parse((const char *)c + pol[p].off, &r, msg, sizeof msg)) {
+                snprintf(err, errn, "[storage] %s: %s", pol[p].name, msg);
+                return -1;
+            }
+        }
     }
     if (strcmp(c->default_save, "server") ? !c->allow_client : !c->allow_server) {
         snprintf(err, errn, "[storage] default_save = %s is not in allowed_save", c->default_save);

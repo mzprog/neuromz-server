@@ -1,4 +1,4 @@
-/* service.c — the Windows service NeuroMZServer (decision S15): installed
+/* service.c — the Windows service NeuroMZServer (a native service, so nothing else needs installing): installed
  * with --install-service (as administrator) to start automatically, run by
  * the service manager with --service, stopped by its stop control (the
  * same clean shutdown as Ctrl+C). On Linux the foreground mode runs under

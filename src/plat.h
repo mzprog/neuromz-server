@@ -63,7 +63,8 @@ FILE *plat_fopen_shared(const char *path, const char *mode); /* another thread m
 int plat_mkdirs(const char *path);                /* every missing level; 0 = ok */
 int plat_remove(const char *path);                /* a file; 0 = ok or absent */
 int plat_rmdir(const char *path);                 /* an empty directory; 0 = ok or absent */
-/* private files (S60): the umask 077 (POSIX; call first); a file or directory made private (POSIX 0600/0700;
+int plat_remove_tree(const char *path);           /* a directory and everything in it (links not followed); 0 = ok or absent */
+/* private files: the umask 077 (POSIX; call first); a file or directory made private (POSIX 0600/0700;
  * Windows: a protected DACL for the server's account, SYSTEM and Administrators), *was_open = whether others
  * could read it before; 0 = ok or absent. plat_private_tree: a directory and (POSIX) everything in it,
  * *opened counts what was open */
@@ -76,6 +77,8 @@ int plat_exists(const char *path);                /* a regular file */
 int plat_is_dir(const char *path);
 long long plat_file_size(const char *path);       /* -1 if absent */
 long long plat_file_mtime(const char *path);      /* seconds since 1970, -1 if absent */
+int plat_fseek64(FILE *f, long long offset);      /* from the start, past 2 GiB too; 0 = ok */
+long long plat_disk_free(const char *path);       /* bytes free for this process on path's file system, -1 if unknown */
 int plat_ftruncate(FILE *f, long long n);          /* an open file cut to n bytes; 0 = ok */
 /* read a whole file (max bytes at most): malloc'd, NUL-terminated; NULL on error */
 char *plat_read_file(const char *path, size_t max, size_t *n);

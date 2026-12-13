@@ -1,5 +1,5 @@
 /* jobs_internal.h — private to the queue's sources (jobs.c, jobs_files.c,
- * jobs_run.c, jobs_batches.c; decision S56): the job and batch records,
+ * jobs_run.c, jobs_batches.c): the job and batch records,
  * the queue's state, and the functions they share. */
 #ifndef NMZS_JOBS_INTERNAL_H
 #define NMZS_JOBS_INTERNAL_H
@@ -9,9 +9,9 @@
 enum { J_QUEUED, J_RUNNING, J_SUCCEEDED, J_FAILED, J_CANCELLED, J_INTERRUPTED, J_PREPARING, J_HELD };
 extern const char *const k_state[];
 #define N_STATES 8
-/* started and not finished: reading the model and the data (preparing, S41), or computing */
+/* started and not finished: reading the model and the data (preparing), or computing */
 #define WORKING(j) ((j)->state == J_RUNNING || (j)->state == J_PREPARING)
-/* not started, not finished: in the queue, or a batch's job held until the queue has room (S46) */
+/* not started, not finished: in the queue, or a batch's job held until the queue has room */
 #define WAITING(j) ((j)->state == J_QUEUED || (j)->state == J_HELD)
 
 typedef struct jevent {
@@ -21,8 +21,30 @@ typedef struct jevent {
     size_t n;
 } jevent;
 
+struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while this one trains */
+
+/* a job's files, by index into job.disk: its record, its events, a predict job's rows */
+#define JOB_FILE_EXT {".json", ".events", ".out.csv"}
+enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_FILES };
+
 typedef struct job {
     char id[24], project[65], batch_id[24], owner[65], model[65], dataset[65], validation[65];
+    char tags[104]; /* the job's tags, comma-separated (at most 4 names) */
+    char as[32];    /* the version a training job saves as MODEL@as, "" = none */
+    double order;   /* waiting jobs start in this order (seq until jobs.move) */
+    int paused;     /* a waiting job held back by jobs.pause */
+    int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
+                      * that worker starts it (for an instant, between the job before it and this one) */
+    int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
+    nmz_net *run_net;           /* the net a training job trains (while it runs; not kept) */
+    const nmz_dataset *run_ds;  /* the rows the health checks run on (while it runs; not kept) */
+    struct prefetch *run_pf;    /* the model's next training job's datasets, parsed meanwhile (while it runs) */
+    int health_rows, health_every;
+    /* the collapse warnings found, each once (bits 1 dead units, 2 a constant output, 4 a huge
+     * pre-activation), with their numbers; kept in the job's file */
+    int warned, wd_units, wd_relu, wd_layer, wd_epoch, wc_epoch, wp_layer, wp_epoch;
+    double wp_value;
+    const user *run_owner;
     char device_req[8], device[8], save[8], output_model[80], dataset_sha[65], validation_sha[65];
     unsigned owner_perms;
     int owner_legacy;
@@ -32,23 +54,26 @@ typedef struct job {
     unsigned char *body; /* the request (an encoded map), decoded again by the worker */
     size_t body_n;
     char config[600];
-    char type[12];            /* train, predict, importance (DESIGN S37) */
+    char type[12];            /* train, predict, importance */
     char (*sets)[65];         /* the training datasets, in order (one, or a multi-file run) */
     int n_sets;
+    char (*vsets)[65];        /* the validation datasets, joined in order (none, one, or several) */
+    int n_vsets;
     char norm_from[65];       /* normalize_from: a dataset the job reads too */
     unsigned char *result_mp; /* predict, importance: the result, an encoded map */
     size_t result_n;
     /* progress */
     int epoch, epochs, batch, batches;
-    long batches_done;
-    long long prog_done, prog_total; /* predict: rows, importance: passes (S41); train counts batches */
-    double loss, acc, vloss, vacc, lr, t0, elapsed, setup_s, target_loss; /* setup_s: preparing, until computing (S41) */
+    long long batches_done; /* long long: epochs x batches overflows a 32-bit long (Windows) on big jobs */
+    long long prog_done, prog_total; /* predict: rows, importance: passes; train counts batches */
+    double loss, acc, vloss, vacc, lr, t0, elapsed, setup_s, target_loss; /* setup_s: preparing, until computing */
     long batch_seq;
     /* result */
     int has_result;
     nmz_train_result res;
     char err_code[32], err_msg[700], waiting[200];
     double gpu_peak_mb;
+    long long disk[JOB_FILES]; /* the sizes of its files: set as they are written, read once when loaded */
     volatile int cancel, interrupt;
     jevent *ev;
     int n_ev, cap_ev;
@@ -58,6 +83,7 @@ typedef struct job {
 typedef struct batch {
     char id[24], project[65], owner[65], label[129];
     long seq;
+    long expected; /* the jobs announced at batches.create ("jobs"), room reserved for them; 0 = none */
     long long created;
     struct batch *next;
 } batch;
@@ -91,21 +117,27 @@ extern long long g_gpu_day;
 int job_file(const char *id, const char *ext, char *out, size_t n);
 unsigned char *unhex(const char *h, size_t *n);
 int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
+int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
 int sets_sha(const char *project, char (*sets)[65], int n, char out[65]);
 void fill_from_body(job *j);
-void write_job(const job *j);
-void append_event(const job *j, const jevent *ev);
+void write_job(job *j);
+void append_event(job *j, const jevent *ev);
 void remove_job_files(const char *id);
+void job_files_measure(job *j);
 void write_batch(const batch *b);
 void gpu_save(void);
 double *gpu_slot(char kind, const char *name);
 int gpu_exhausted(const job *j);
 void num_or_null(nmzp_mw *w, const char *k, double v, int have);
-long steps_total(const job *j);
+long long steps_total(const job *j);
 void job_object(const job *j, nmzp_mw *w);
+void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] of those bits */
 void push_event(job *j, const char *type, const void *data, size_t n);
 void push_state(job *j, const char *type);
 job *find(const char *id);
+job *model_next(const job *j); /* the next waiting job on j's model (lock held) */
+int jobs_worker(void);         /* this worker's number (1 ...), 0 outside the workers */
+void run_kept_drop(const char *unless); /* the net this worker kept goes, unless it is for job `unless` */
 batch *find_batch(const char *id);
 void free_job(job *j);
 void finish(job *j, int state);
@@ -114,6 +146,7 @@ int visible(const job *j, const user *u);
 int may_manage(const job *j, const user *u);
 void run_job(job *j);
 void promote(void);
+void jobs_room_now(const char *project, const char *owner, long *queue, long *hold); /* lock held */
 void worker(void *arg);
 
 #endif

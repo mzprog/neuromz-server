@@ -1,4 +1,4 @@
-/* private.c — the server's files are its own (DESIGN S60). Tokens, accounts
+/* private.c — the server's files are its own. Tokens, accounts
  * (password hashes), the audit log, the log, job files, models and datasets
  * are secrets or users' data: the server creates them private (plat.c: the
  * umask 077, files 0600 and directories 0700 on POSIX; on Windows a

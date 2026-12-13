@@ -5,6 +5,354 @@ All notable changes to neuromz-server. The format follows
 speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
+## 2.1.0 — 2026-12-13
+
+### Release notes
+
+**New**
+
+- Chat sessions, imports (GGUF, PyTorch, ONNX, safetensors), model renames
+  and saved versions, job tags, several validation datasets, dataset
+  derivation, and the attention and gate views computed on the server.
+- Requests and answers of any size (protocol 1.1).
+- Uploads stream to disk as they arrive, and downloads stream from the
+  file: the server's memory no longer grows with a model or a dataset.
+
+**Changed**
+
+- No fixed memory limits: a model, a job or a view that does not fit is
+  refused before it starts, after the server gives back what it keeps
+  idle. `[limits] max_layer_size`, `max_dataset_memory_mb` and
+  `max_upload_mb` and `[storage] max_model_mb` are gone; the storage quota
+  is the only limit on what is stored.
+- Nothing is deleted by default: retention is `keep` and finished jobs stay
+  until deleted.
+- Presets are the program's: the server takes a preset's arguments.
+- New models start from random weights.
+
+**Fixed**
+
+- Uploads to a busy disk no longer look like a lost connection to a 2.1
+  client; the teaching views compute as the program's do.
+- WELCOME, `health`, `server.info` and `server.capabilities` say the
+  protocol version the connection speaks (1.1 with a 2.1 client, 1.0 with
+  a 2.0 one); they said "1.0" to every client.
+
+**Upgrading**
+
+- Transformer blocks of width 128 or more written without `heads=` now
+  get more heads, one per 64 of the width (256 → 4); the parameter count
+  is the same, and stored models keep the heads they were saved with.
+- 2.0 programs and servers can still stall on uploads to a busy disk:
+  the fix needs both sides at 2.1.
+- The protocol is 1.1: 2.0 and 2.1 programs and servers still talk to
+  each other, and what 2.1 adds is announced as capabilities.
+- A configuration that still sets a removed key starts, with one log line
+  for each saying why; remove them.
+
+### Every change
+
+- **The protocol version of a connection:** the handshake's minor is 1
+  (protocol 1.1, neuromz-protocol's `NMZP_PROTOCOL`); a connection speaks
+  the smaller of the client's minor and the server's (PROTOCOL §5.4), and
+  WELCOME, `health`, `server.info` and `server.capabilities` give that
+  version (`conn_protocol`). The integration test `t_protocol_version`
+  checks a 1.0 HELLO (answered "1.0"), a later minor (answered at the
+  server's) and this client ("1.1").
+- **The unit test leaves nothing behind:** its stores (`test_unit_store`,
+  `test_unit_settings-*`, each with accounts, datasets, models and a job
+  queue) stayed in the build folder after every run, one more per run;
+  they are removed at the end and the test checks that they are gone
+  (`plat_remove_tree`: a folder and everything in it, links not followed).
+- **The sanitizer build at `-O1`:** `NMZS_SANITIZE` compiles with `-O1 -g` and
+  the frame pointers, as the library does there.
+- **A training job's `config` is the schedule it follows:** its warm-up
+  in batches and its end rate worked out for the job's rate and updates
+  (the library's `nmz_train_resolve`), as a local `train --verbose`
+  prints it; an epoch's batches are counted by the library
+  (`nmz_train_batches`), no longer by a copy of its rules. A model whose
+  end rate and warm-up are shares of the run (a Transformer from `new`,
+  `--min-lr 10%`, `--warmup 5%`) follows the job's `lr`.
+- **`models.rename` (capability `model-rename`):** a model and every saved
+  version of it under a new name (`NAME@LABEL` becomes `NEW@LABEL`), kept
+  where `save` says: a client model renamed with `"save": "server"` moves
+  into the server's store. All or nothing, under the store's lock: each
+  record is checked first (owner, a training claim, a model of the new
+  name), then the files are moved (copied and removed across file
+  systems), each moved back if a later one fails; the version numbers, the
+  owner and each version's job stay. `conflict` while a job uses any of
+  them. An admin's rename is audited (`model_renamed`).
+- **A server's own idle memory no longer causes a refusal:** before the
+  library refuses a pass for memory, the server gives back what it keeps
+  idle and the library looks again: on the GPU the per-thread states of
+  requests that ended (the library's) and the GPU copies of the cached
+  models no request uses (their host copies stay: the next GPU request
+  uploads again), on the host those cached models. An open chat session's
+  model and cache and a running job's net are never the cache's: they
+  stay, and a pass that does not fit beside them is refused as before.
+  Logged as `event=memory message=reclaimed memory=gpu|host need_mb=...
+  available_mb=... cached_models=N freed_mb=...`. Under a GPU cap of
+  791 MiB, `compare` on SmolLM-135M after a `generate` of the same model
+  was refused (169.9 MiB available beside the cached copy); it now gives
+  the cached copy's 617.1 MiB back and runs, and the same on the CPU under
+  `max_ram_mb` (516.4 MiB given back).
+- **Requests and answers larger than a frame (protocol 1.1, capability
+  `large-messages`):** a request over `max_frame_mb` arrives as a stream of
+  its map and an answer over the client's frame leaves as one, up to
+  `[limits] max_message_mb` (256 by default; 0 turns the capability off).
+  The request's size is checked against that and against the memory
+  available before its first byte (twice its size: the bytes and their
+  decoded map), and its map's `op` must be the one its first frame named.
+  A trace of a long text, a prediction of more than a million inputs, a
+  generation prime or a `models.gates` text past 4 MiB, and an answer past
+  it, worked locally and were refused here.
+- **A view's target as classes:** `models.trace` and `models.step` take
+  `t` as `{"shape", "ids": bin (i32)}` and make the one-hot rows here; a
+  SmolLM trace of 132 tokens sends 528 bytes of targets instead of 26.0 MB.
+  `models.survival` takes its `ids` and answers its numbers as binary
+  arrays, without the cap of 100,000 ids.
+- **Predict jobs of a model whose output has several rows** (a dense layer
+  on `[H, W]` inputs) wrote numbers from uninitialised memory after the
+  first samples of each chunk: the library's batch prediction, in 2.0.0
+  too, fixed by the library pinned here. `models.predict` was right.
+- **The views for every text model:** `models.attention`, `models.gates`,
+  `models.trace`, `models.step` and `models.survival` take a model that
+  reads BPE tokens (SmolLM, GPT-2): the text goes through its tokenizer and
+  the count is answered as `tokens`; the views name tokens. Before, they
+  refused such a model ("not a text model with a character vocabulary").
+  `models.step`, `models.gradcheck` and `models.trace` take its `text`
+  through the tokenizer too, and `models.predict` with `text` answers the
+  ten most likely next tokens (`token`, `id`, `p`).
+- **A model kept between requests holds its weights only:** training's
+  gradients and optimizer state are allocated by the job that trains it and
+  given back after; a model file's optimizer state is read from the file
+  when training resumes.
+- **Every training pass is checked first:** `models.step`,
+  `models.gradcheck` and `models.trace` take the up-front memory check of a
+  training job, on the CPU and the GPU, under `compute.max_ram_mb` and
+  `compute.max_vram_mb` too; a trace counts what it records as well. With
+  SmolLM-135M over 15 positions under 1,200 MB: "a traced training pass
+  (…) needs 2.2 GiB of memory; 683.9 MiB is available" where it ended in
+  "trace: out of memory".
+- **`models.trace` and `models.step` record what they answer:** the pass
+  keeps the values its view prints (of each weight's update, the rows its
+  table shows; all of them with `full`) and nothing more; the lines are
+  the same. SmolLM-135M's trace over 15 positions: a peak of 2,961 MiB
+  instead of 7,256 MiB on the CPU (2,983 instead of 7,278 on the GPU), in
+  7.1 s instead of 46 s; the up-front check asks 2.2 GiB instead of 5.7.
+- **An upload's named SHA-256 is checked for every whole upload**, not only
+  a compressed one: a dataset whose bytes are not the file it names is
+  `integrity_error`, nothing stored.
+- **Uploads are checked as they arrive, not loaded:** `models.upload` reads
+  the file once — its layout, every size, its checksum — without holding its
+  values, and keeps it as it was sent; it is loaded when it is used. A
+  broken file is still refused, saying why. Uploading GPT-2: a peak of 8 MB
+  instead of 1.9 GB.
+- **An upload on a busy disk is not a lost connection:** while a frame
+  holds a connection's reader (an upload's bytes written to a disk that
+  holds back writes, a file checked at END), the server sends PING every
+  second (protocol 1.1, §10). Before, the reader read nothing while a write
+  waited on the disk (up to 23 s on this machine's, during a save), the
+  client's send waited and the client gave up after 10 s. A 2.1 client
+  waits while the server pings; a 2.0 client can still give up.
+- **A model's structure and its slim file without loading it:**
+  `models.download` with `parameters: false` (every remote `show`) or
+  `optimizer: false` (`save --no-optimizer`) copies the stored file without
+  the values or the optimizer's state; describing stored files and restoring
+  a version do too. GPT-2: a peak of 5 MB instead of 1.9 GB each time.
+- **`[compute] max_ram_mb`:** the host memory the library may hold for all
+  jobs together (0: what the system has available).
+- **Training that does not fit is refused before it starts:** the library
+  works out a job's memory exactly (each layer's buffers, the activations,
+  the backend's work space); the job fails with `out_of_memory`, saying what
+  it needs and what is available, the model's file is unchanged and the
+  server keeps running.
+
+- **Trace views made here** (capability `trace-views`): `models.trace` and
+  `models.step` with `view` make the program's pass from its sample and
+  answer the lines its views print (the library's `nmz_explain_trace`), not
+  every recorded value: a 256-unit LSTM over 4 characters went from 49.7 MB
+  to 18 KB, a 256-unit dense net from 6.8 MB to 20 KB.
+  `models.survival` answers a comparison's numbers for one model (570 bytes
+  for two models, instead of 87 MB of traces).
+- **Fixed: the teaching views compute as the program's do.** `models.trace`,
+  `models.step`, `models.gradcheck` and `models.survival` use the library's
+  reference CPU loops whatever `cpu_kernels` says, as the program does
+  locally and as the design said: a `step` on the server's CPU gives the same
+  weights as the program's, where 472 of a small Transformer's values
+  differed in their last digits. A Transformer's numbers in these views
+  differ from server 2.0.0's in the last digits: the library's reference
+  attention gradients now round a score row once (its changelog).
+- **No fixed memory limits:** `[limits] max_layer_size` and
+  `max_dataset_memory_mb` are removed (a configuration that still sets them
+  starts, saying why). The library measures a model, training and a dataset
+  before anything is allocated, against the memory available; what does not
+  fit is `out_of_memory` with what it needs and what is available.
+  `server.info`'s limits give `memory_available_mb`, `server.capabilities`'
+  `datasets` `available_mb` (instead of `limit_mb`).
+- **Downloads stream from the file:** `models.download` and `jobs.model`
+  hash the file and send it in pieces read from disk, so the server's memory
+  does not grow with the model (GPT-2's 476 MB: a peak of 7.4 MB); a resumed
+  download (`offset`) reads from there. The request log's `bytes` include a
+  download's streamed bytes.
+- **`models.gates` and `models.attention`** (capability `model-inspect`):
+  a character text model's gate activity and attention patterns over a
+  text, or without one over its training data (the dataset of the job that
+  trained it), computed on the server's device with the library's
+  statistics; the answer is the numbers, never the model.
+- **One storage limit: the quota.** `[storage] max_model_mb` and `[limits]
+  max_upload_mb` are removed, with the setting `max_upload_mb` (a
+  configuration that still sets them starts, with one line each saying
+  why; a stored user or project value is ignored). Everything a user
+  stores counts against their `quota_mb` and the project's: models with
+  every version, client models, uploaded datasets, jobs' files, unfinished
+  uploads and the files kept for an import; with no quota, the disk is the
+  limit. An upload of known size is refused before its first byte when it
+  does not fit (`quota_exceeded`, with the size, the use and what is
+  free). Uploads are written to disk as they arrive instead of being held
+  in memory. `storage.usage` adds `client_models`, `uploads`, `imports` and
+  `disk_free`, and its items the kinds `client_model`, `upload` and
+  `import`; `server.info`'s limits no longer list `max_upload_mb` and
+  `max_model_mb`.
+- **A model too big for the machine is refused with a clear message:** a
+  model file larger than the memory free now before it is read, a training
+  job whose gradients and optimizer state do not fit in the server's
+  memory (or the GPU's, on the GPU) before its first step, each with what
+  it needs and what is free.
+- **Imports** (capability `model-import`): `models.import_upload` takes a
+  checkpoint's files by content, resumable as a dataset
+  (`models.import_offset`), and `models.import` places them at the
+  program's relative paths and imports them with the library, storing the
+  model; a failed import keeps the files for another try.
+- **Nothing is deleted by itself unless a setting says so:** `[storage]
+  client_model_hours` is removed (an empty `client_model_retention` meant
+  `ttl:client_model_hours`; write `ttl:24` instead; a configuration that
+  still sets the key starts with a warning). The retention policies are
+  checked when the server starts, as one that could not be read acted as
+  `keep` silently. `server.info`'s limits no longer list
+  `client_model_hours`.
+- **Chat sessions** (capability `chat`): `chat.open` loads a text model
+  for the connection with its attention cache, `chat.turn` streams an
+  answer and keeps the cache, so a turn encodes only its new text;
+  `chat.close`, the connection's end or `[chat] idle_minutes` (15) end a
+  session; `[chat] sessions_per_user` (4; 0 = none) bounds them. A
+  session computes on `device` (`chat.open`'s, else the server's default:
+  the GPU where there is one), where its model and cache stay between
+  turns; a session on the GPU holds it, so the idle release waits for the
+  last one to end (`holding.sessions` counts them; `server.release` is
+  `conflict` meanwhile). `models.set` stores the chat format
+  (`chat_user`, `chat_agent`). SmolLM-135M, three turns of 128 tokens on a
+  GTX 1660 Ti: 116 to 120 tokens/s per turn, 3.6 s in all, against 27.4 to
+  27.9 tokens/s and 14.1 s on the server's CPU (an Intel Core i5-8500),
+  which no longer slows down from turn to turn (the library at 216f03e).
+- **Long generations on the GPU keep their speed** for models whose query
+  heads share key/value heads (SmolLM, the Llama family): the library
+  reads the shared heads in the cache instead of copying them out for
+  every token (the library at 9313156). SmolLM-135M `generate` of 2,040
+  tokens on a GTX 1660 Ti: 135.0 to 140.9 tokens/s at the end instead of
+  62.7 to 64.3, 14.6 to 16.2 s instead of 23.2 to 24.9 s, with 848 to
+  850 MiB of GPU memory instead of 1,223 to 1,230 MiB; 512 tokens in 3.7 to
+  3.9 s instead of 4.1 to 4.4 s, a three-turn chat in 6.3 to 6.4 s instead
+  of 6.8 to 7.0 s. The greedy text is the CPU's, byte for byte.
+- **`models.set` takes the training settings by name** (capability
+  `training-settings`): `settings`, `{"lr": "0.005", "shuffle": "off"}`,
+  each checked by the library and all or nothing; the reply's `training`
+  lists every setting.
+- **No presets on the server:** they are files of the program, which sends
+  their arguments; `models.create` with `preset` (or `--preset` in `args`)
+  is refused with a message that says so, and `server.capabilities` no
+  longer lists them.
+- **New models start from random weights:** `models.create` without `seed`
+  gives each model a seed of its own (the library's default now), and
+  `models.reinit` without `seed` draws one and returns it (it used 42).
+- **Docs: `.nmzd` for large series:** the README recommends uploading large
+  series as `.nmzd` (`neuromz pack --f64-columns auto`), which the server
+  reads without parsing: 864,000 rows of six price columns, 45 MB of CSV
+  parsed in 1.0 s, 41 MB of `.nmzd` read in 0.09 s, the same windows.
+- **The next training stage's data are made while a stage trains:** besides
+  parsing the next job's tables into the dataset cache, the thread that looks
+  ahead makes its datasets as the job will make them, with a windowed
+  dataset's per-window scales (the library's `nmz_dataset_window_scales`),
+  within `max_dataset_memory_mb`; the worker that runs the job next takes
+  them (timing `data=prepared`). Between the stages of a windowed forecaster
+  (864,000 windows a stage) on a GTX 1660 Ti, the GPU's idle stretches went
+  from 221 ms and 156 ms to 34 ms each; the weights are those of stages run
+  one at a time.
+- **Training on the GPU waits less for the device** (the library's queued
+  steps and evaluation and prediction graphs): an epoch of the forecaster
+  above over 60 monthly series in 2.38 s instead of 3.31 s, a predicted
+  window in 0.31 µs instead of 0.48 µs, the same numbers.
+- **Training stages follow each other without an idle GPU:** when training
+  jobs are queued on one model (`train --stages`), the next stage starts from
+  the net the stage before left in memory, still on the GPU, instead of
+  reading the file it saved and uploading the weights again, and its datasets
+  are read into the dataset cache while the stage before trains. The result is
+  the same as stages run one at a time. Between three stages of a windowed
+  forecaster on a GTX 1660 Ti the GPU's idle time went from about 1.3 s to
+  0.14–0.22 s. The timing line says where the net came from (`model=file` or
+  `model=memory`).
+- **Predict jobs keep their inputs on the GPU:** they run the library's
+  `nmz_net_predict_dataset`, which cuts a windowed dataset's windows on the
+  device and waits for it once per 16,384 rows, with the same numbers as
+  before. 863,951 windows of a small forecaster on a GTX 1660 Ti: 0.80 s a
+  job instead of 1.27 s (the output file included).
+- **A text model's length, temperature and end text** are stored with it
+  (`models.create`, `models.set`) and used by `models.generate`, whose own
+  fields apply to one request; a request with no length for a model with none
+  is refused (the old defaults are gone); `end` is a text; `models.create`
+  answers the text model's one `line` and builds the library's new text
+  syntax (capability `generate-settings`).
+- **The same model file is not uploaded twice:** a model uploaded with
+  `models.upload` keeps its file's SHA-256 (`upload_sha256`, capability
+  `model-dedupe`), so `neuromz -m FILE` no longer makes a new version of an
+  unchanged file at every command.
+- **`server.info` has the caller's `role` and `usage`**, for the
+  program's short `show server`.
+- **`models.step`, `models.gradcheck`, `models.set`, `models.reinit`**
+  (capability `model-ops`): the program's `step`, `gradcheck`, `set`
+  and `reinit` on a stored model. A step and a set change the current
+  version in place, a reinit makes a new one, and all three wait (with
+  `conflict`) while a training job of the model is queued or running;
+  `models.trace` takes `last_only` for `compare`.
+- **Job tags:** `tags` in job requests and objects, `jobs.list` `tag`.
+- **Saved versions:** `jobs.train` `as` also stores the result as the
+  read-only model `MODEL@AS`; reading operations and jobs take `NAME@LABEL`.
+- **`datasets.derive`:** a new CSV dataset from an existing one with columns added or replaced by name; the old one unchanged.
+- **Training jobs warn of collapse** (dead relu units, a constant output, a huge pre-activation): `warnings` in epoch events and job objects.
+- **Held jobs are limited per user** (`[jobs] max_held_per_user`, 100) and
+  count against `max_queued_jobs` for jobs outside a batch; `batches.create`
+  `jobs` refuses a batch whole when its jobs do not fit, saying how many do.
+- **Fixed:** a job the server's stop found preparing ended `failed` instead
+  of `interrupted`, so it did not run again after the restart.
+- **Several validation datasets:** `jobs.train` `validations`, joined in order.
+- **Deleting a model deletes its saved versions** (`models.delete NAME`);
+  `latest` deletes only the current model, which goes back to its newest
+  version; nothing a job uses is deleted (`conflict`).
+- **The queue is managed:** `jobs.pause`, `jobs.resume` and `jobs.move`
+  (before a job, or first); a waiting job's `order` and `paused`.
+- **Metrics and checkpoints:** epoch events carry `val_auc` for bce outputs;
+  `jobs.status` `history` returns every epoch; `checkpoint_every` (and the
+  `jobs.checkpoint_every` setting) saves `MODEL@checkpoint`.
+- **Nothing is deleted by default:** `jobs.keep_finished_hours` is 0 (until
+  `jobs.delete`) and `client_model_retention` is `keep`; `storage.usage`
+  shows a user's models, datasets and jobs against the quota, and
+  `datasets.list` takes `sha256`.
+- **Importance:** `sample`, each target's 95% interval, and a cancelled job
+  keeps the repeats it finished.
+- **Downloads resume** from an `offset`, with the whole file's SHA-256 in the
+  head; a model names the job that made it.
+- **Cancel:** read-only jobs queued behind a cancelled or failed training job
+  run; a job asked to stop says `cancelling`; the setup stops between its
+  datasets.
+- **`show device` keeps the compute capability after a release**.
+- **Job progress:** the mini-batches of an epoch are known from the start;
+  counts are 64-bit (big jobs on Windows showed `0/?`); a train job's
+  result has `norm_fit_rows` and the samples.
+- **A text model trains on a csv dataset of input,output rows**
+  (capability `text-rows`), each row from position 0 with only the
+  output counted; a train job's result says how many samples trained and
+  validated.
+
 ## 2.0.0 — 2026-12-02
 
 The first release of `neuromz-server` (NeuroMZ 1.0 of 2017 had no
@@ -26,52 +374,51 @@ NVIDIA GPU.
   `server.conf` with every setting documented.
 
 The version numbers 0.1.0 and 0.2.0 in the entries below were development
-snapshots, withdrawn on 2026-11-28 ([`docs/DESIGN.md`](docs/DESIGN.md)
-S22–S25): 0.1 was the HTTP server, 0.2 the first server of the NeuroMZ
+snapshots, withdrawn on 2026-11-28 (no releases or version tags until the
+project is ready): 0.1 was the HTTP server, 0.2 the first server of the NeuroMZ
 protocol. The entries dated after that are the development of this release.
 
 ### One package per system — 2026-12-02
 
 - `[compute] cuda_module`'s help (and `dist/server.conf.example`): the
   NeuroMZ package puts the module next to the server; without it, or
-  without a usable GPU, the server computes on the CPU (the library's
-  decision 226, whose texts the server's log and `show device` use: one
-  short note where there is no GPU, what to do for an old GPU or driver).
+  without a usable GPU, the server computes on the CPU, and its log and
+  `show device` give the library's reason: one short note where there is
+  no GPU, what to do for an old GPU or driver.
 
 ### The Linux check of the CUDA module — 2026-12-02
 
-- The library at d256498: GCC builds the CUDA loader again (decision 224's
-  Linux review) and `libneuromz_cuda.so` exports its two entry points
-  only. The Linux packages (the program's DESIGN C45) carry the server
+- The library at d256498: GCC builds the CUDA loader again and
+  `libneuromz_cuda.so` exports its two entry points
+  only. The Linux packages carry the server
   with the program, and its systemd unit for `/opt/neuromz`.
 - CI's failure details work under macOS's bash 3.2; the README badge shows
   `master`, the release branch.
 
 ### One server for the CPU and the GPU; the Windows check of the last items — 2026-12-01
 
-- **The server links nothing of CUDA** (S67, the library's decision 224):
+- **The server links nothing of CUDA**:
   `neuromz-server` is one file; `-DNMZ_CUDA=ON` also builds the library's
   CUDA module next to it. The server loads the module when it first uses
   the GPU, from next to itself or from the new `[compute] cuda_module`
   (its file or its folder). Without it the server computes on the CPU and
   `show device` (and the log's start line) says what is missing and how to
   add it.
-- **What the server creates on Windows is its own from the start** (S68,
-  S60's Windows half): a directory the server creates gets the protected
+- **What the server creates on Windows is its own from the start**:
+  a directory the server creates gets the protected
   DACL at once (its account, SYSTEM, Administrators), so everything made
   in it inherits it, and so does a file `plat_fopen` creates. Before, they
   inherited the parent folder's entries (in a fresh state under `C:\dev`,
   every local user could read the models, data and job events) until the
   next restart's fix. The integration test checks the DACLs on Windows.
-- **The GPU test checks a job's own GPU memory peak** (S63): two jobs in a
+- **The GPU test checks a job's own GPU memory peak**: two jobs in a
   row, a large one and a small one, each report their own peak.
-- **A GPU job's lazy windows are cut on the GPU** (the library's decision
-  225): the same weights, an epoch of 29,801 windows of 200 × 72 in 0.29 s
+- **A GPU job's lazy windows are cut on the GPU**: the same weights, an epoch of 29,801 windows of 200 × 72 in 0.29 s
   instead of 4.29 s on a GTX 1660 Ti.
 
 ### The model cache on the GPU, the Windows check — 2026-12-01
 
-- **A job on the GPU has the card** (S57): when a job starts on the GPU,
+- **A job on the GPU has the card**: when a job starts on the GPU,
   the model cache gives back its models' GPU copies (their host copies
   stay; the next GPU request uploads them again without reading the
   file), and while a job computes on the GPU a model given back by a GPU
@@ -79,17 +426,16 @@ protocol. The entries dated after that are the development of this release.
   482.6 MiB of `max_vram_mb` for up to 30 minutes, and a job that needed
   most of the card failed with `out_of_memory`. The job's log line says
   how many models and MiB went. Tested by the GPU test's `t_gpu_cache`,
-  which also checks S55 on a real GPU (the release frees a cached model's
+  which also checks the model cache on a real GPU (the release frees a cached model's
   GPU copy, the next request is a hit with the same outputs). Measured:
   a job needing 4,769 MiB of the 5,000 failed beside a cached GPT-2 and
   now runs.
-- **The GPU's release is a release again with GPT-2 cached** (S58, the
-  library's decision 220): 0.2 MiB of GPT-2's unused head bias kept the
+- **The GPU's release is a release again with GPT-2 cached**: 0.2 MiB of GPT-2's unused head bias kept the
   CUDA context (68.8 MiB of the card) through every release; now nothing
   stays. The release also counts the cached copies it gives back
   (`freed_mb`: 487.1 MiB with GPT-2, where it said 4.0) and logs
   `cached_mb`, and it warns if anything is still held.
-- **Windows: paths beyond MAX_PATH** (S59): an upload's partial file has a
+- **Windows: paths beyond MAX_PATH**: an upload's partial file has a
   name of 100 characters and more, so a server (or its tests) in a deep
   directory could not write it ("cannot write the upload's bytes"). Long
   paths now get Windows' extended-length prefix.
@@ -102,51 +448,50 @@ protocol. The entries dated after that are the development of this release.
 
 ### Lazy windows, a validation mask — 2026-12-01
 
-- **Windows are cut per batch** (S65, library 223, PROTOCOL P82): one copy
+- **Windows are cut per batch**: one copy
   of the series in memory, each mini-batch's windows cut when needed,
   everywhere windows are used (training on one file or several,
   validation, test, `test --out`, predict jobs, importance, samples), with
   the numbers of windows made at once. `max_dataset_memory_mb` bounds the
   series and targets; `server.capabilities` reports `datasets` (held now)
   and the limit.
-- **`window.val_rows`** (S66): the validation dataset's own column of
+- **`window.val_rows`**: the validation dataset's own column of
   window ends, so one bar file holds both splits.
 
 ### Private files and the last 2.0.0 fixes — 2026-12-01
 
-- **The server's files are its own** (S60): tokens, accounts, the audit log
+- **The server's files are its own**: tokens, accounts, the audit log
   and the log, job files, models, datasets and the cache are created 0600
   (directories 0700) on POSIX, and with a protected access list (the
   server's account, SYSTEM, Administrators) on Windows; a rewrite or an
   atomic replace keeps that, and at start-up whatever was left readable by
   others is made private with a warning. Before, the tokens file and
   `accounts.json` were 0644.
-- **A model described without its weights** (S61, PROTOCOL P80):
+- **A model described without its weights**:
   `models.download` with `"parameters": false` sends the structure,
   `models.parameters` chosen values; a remote `show` of GPT-2 small
   receives 1.1 MiB instead of 476. `dataset_formats` lists `nmzd`.
-- **A refused request leaves its model cached** (S62): `generate` on a
+- **A refused request leaves its model cached**: `generate` on a
   model of items (the program asks for a stream first, refused) always
   missed the model cache.
 - **Wording**: "1 job is waiting already" (not "1 jobs are"), "the job
   j3 has succeeded" (not "is succeeded"), and the other counts of jobs and
   rows that can be one.
-- **A job's GPU memory peak is its own** (S63; it was the server's highest
-  since it started), and **a released GPU says why** (S64:
-  `release_reason`, `released_s` in `holding`).
+- **A job's GPU memory peak is its own** (it was the server's highest
+  since it started), and **a released GPU says why**
+  (`release_reason`, `released_s` in `holding`).
 - Test `test_long_paths` no longer shadows `user` (GCC `-Wshadow`); the
   integration test's `log_has` now finds a line right after another match.
 
 ### The source layout — 2026-12-01
 
-- **The queue in four files** (S56): `jobs.c` (2,525 lines) split into
+- **The queue in four files**: `jobs.c` (2,525 lines) split into
   `jobs.c`, `jobs_files.c`, `jobs_run.c` and `jobs_batches.c`, whole
   sections unchanged, with `jobs_internal.h`. No change in behaviour.
 
 ### The model cache — 2026-11-30
 
-- **Models stay loaded for inference** (S55, P79, capability
-  `model-cache`): `predict`, `test`, `generate` and `generate_stream` take
+- **Models stay loaded for inference** (capability `model-cache`): `predict`, `test`, `generate` and `generate_stream` take
   a recently used model from memory instead of reading its file (GPT-2
   small: the first token after 0.14–0.16 s instead of 4.3–4.5 s on the
   laptop's CPU). New keys `[compute] model_cache_mb` (2048; 0 = off) and
@@ -159,7 +504,7 @@ protocol. The entries dated after that are the development of this release.
 
 ### The Windows check of the 2.0.0 items — 2026-11-30
 
-- **A released GPU still says its driver and cuDNN** (S54): after an idle
+- **A released GPU still says its driver and cuDNN**: after an idle
   release `server.capabilities` left out the cuda backend's `gpu_driver`,
   `cudnn`, `cudnn_reason` and `cudnn_convs`, so `show device` had no
   driver line while the GPU was released. They are now the configured
@@ -167,22 +512,22 @@ protocol. The entries dated after that are the development of this release.
 
 ### 2.0.0 items — 2026-11-30
 
-- **Generation streamed** (S53, P78): `models.generate_stream` sends the
+- **Generation streamed**: `models.generate_stream` sends the
   text as it is produced; `models.generate` takes BPE models (GPT-2) and
   `top_p`, `stop` (a list), `repetition_penalty`, `end`. Capabilities
   `generate-2`, `generate-stream`.
-- **Compressed uploads** (S52, P77, capability `upload-zstd`): a dataset
+- **Compressed uploads** (capability `upload-zstd`): a dataset
   upload may be one zstd frame (`"encoding": "zstd"`), decoded as it
   arrives into what a plain upload keeps (resumable too, by original
   bytes). Bounded by the announced size and `[limits]
   upload_zstd_window_mb` (128; 0 = plain uploads only).
-- **Float64 columns** (S51, P76, capability `nmzd-f64`): uploads of `.nmzd`
+- **Float64 columns** (capability `nmzd-f64`): uploads of `.nmzd`
   version 2 (float64 columns) are read; a CSV's prices are kept in double
   precision in the parsed copy (now `SHA.f64.nmzd`; a float32 copy from
   before is replaced), and windows are scaled from the double values, so a
   CSV and its float64 `.nmzd` train to the same result, bit for bit.
 
-- **Held jobs join the queue as soon as a restart restores it** (S50): the
+- **Held jobs join the queue as soon as a restart restores it**: the
   restore ends by promoting held jobs into any room the restart left (a
   raised `queue_size` or `max_queued_jobs`), oldest first, and the start-up
   line `the queue after the restart` says how many (`promoted=`). Before,
@@ -191,32 +536,31 @@ protocol. The entries dated after that are the development of this release.
 
 ### The Linux check of the Windows commits — 2026-11-30
 
-- **GCC builds again** (S46): the held-job reason (`held_text`) failed
+- **GCC builds again**: the held-job reason (`held_text`) failed
   GCC's `-Wformat-truncation` under `-Werror`; the limit's text is now cut
   to what fits in `waiting` around the fixed words, with a bound GCC can
   see. The reason reads the same.
-- **The build id of a tree inside another repository** (S47): stamped with
+- **The build id of a tree inside another repository**: stamped with
   the enclosing repository's commit; now `unknown`.
 
-### A field report's fixes; the Windows check — 2026-11-30
+### Fixes; the Windows check — 2026-11-30
 
-- **`[compute] cpu_threads` takes effect** (S49; the library's decision
-  214). It set `OMP_NUM_THREADS` after the OpenMP runtime had read it, so
+- **`[compute] cpu_threads` takes effect**. It set `OMP_NUM_THREADS` after the OpenMP runtime had read it, so
   a server configured for 5 threads computed with 6. The server now sets
   the library's count (`nmz_threads_set`), and `server.capabilities`
   reports it as the cpu backend's `threads`. With 0, OpenMP's default
   applies, as before.
-- **A batch is accepted whole** (S46, P74): a batch's job past the queue's
+- **A batch is accepted whole**: a batch's job past the queue's
   limits (`queue_size`, `max_queued_jobs`) is `held`, its `waiting` naming
   the limit, and joins the queue in order as places free; `[jobs]
   max_held` (1000; 0 = refuse as before) bounds what is held. A held job
   cancels at once; a batch's cancel takes its held jobs too; a restart
   keeps them held. Capability `queue-hold`.
-- **Build ids** (S47, P73): `--version`, the start-up log line,
+- **Build ids**: `--version`, the start-up log line,
   `server.info` and `server.capabilities` name the server's build ("SHA
   DATE": git short SHA, `-dirty` for a modified tree, the build date) and
   the library's. Capability `build-id`.
-- **The GPU driver** (S48, P75): `[compute] gpu_driver = native | cudnn`
+- **The GPU driver**: `[compute] gpu_driver = native | cudnn`
   (native by default) and `cudnn_path`; a request's or job's `gpu_driver`
   chooses for it; the cuda backend in `server.capabilities` says the
   default, cuDNN's version (or why it is missing) and cuDNN's call count.
@@ -227,40 +571,40 @@ protocol. The entries dated after that are the development of this release.
 
 ### The remaining gaps of a study — 2026-11-29
 
-- **The fast CPU kernels** (S45): `[compute] cpu_kernels = fast` (default)
+- **The fast CPU kernels**: `[compute] cpu_kernels = fast` (default)
   or `reference`; OpenMP threads by default (`cpu_threads`); the kernels
   in `server.capabilities`. `dist/server.conf.example` lists every key again.
-- **Jobs on one model queue in order** (S44): a later job waits for the
+- **Jobs on one model queue in order**: a later job waits for the
   earlier ones ("waiting for j124") instead of being refused, other models'
   jobs run around it, and a failed or cancelled job cancels the model's
   later jobs with a reason naming it.
-- **The job state `preparing`** (S41): a job reads its model and data
+- **The job state `preparing`**: a job reads its model and data
   before it runs, with the time so far (`setup_s`) in its record and
   events; the GPU budget's clock starts when it computes, not before the
   model is read. Predict jobs count rows (in chunks, the same numbers),
   importance jobs passes over the data, instead of `0/?`.
-- **`jobs.delete` and `batches.delete`** (S42): finished jobs and batches
+- **`jobs.delete` and `batches.delete`**: finished jobs and batches
   go at once; running ones are refused (`conflict`); trainers delete their
   own, a project's owner every one, readers none.
-- **Resumable uploads** (S43): `datasets.upload_offset`; a resumable
+- **Resumable uploads**: `datasets.upload_offset`; a resumable
   upload's bytes are kept as they arrive (24 hours) and a resumed upload
   takes over from a connection not yet known to be gone; the whole file is
   checked against its SHA-256.
 - **Importance over overlapping groups**, with a seed per repeat and each
-  target's term in the result (the library's decision 206); an empty group
+  target's term in the result; an empty group
   fails the job.
 - **Window options**: `scale_range`, `scale_only`, a `scale_targets` mode
-  per target, `rows` (decision 207); `shuffle_files_from` for a curriculum
-  (decision 205); `early_stopped` and `target_loss` in a training result.
+  per target, `rows`; `shuffle_files_from` for a curriculum;
+  `early_stopped` and `target_loss` in a training result.
 - Capabilities `jobs-delete`, `job-preparing`, `upload-resume`,
   `importance-outputs`, `data-windows-2`, `train-curriculum`.
 
 ### Where a call's time goes — 2026-11-29
 
-- **A timing line per training job** (S40): `event=job message=timing`
+- **A timing line per training job**: `event=job message=timing`
   with `model_s`, `data_s` and where the table came from (`data=memory`,
   `disk` for the `.nmzd` copy, `parsed`, `nmzd`), `train_s`, `save_s` and
-  `cleanup_s`. On the field report's shape (3,500 × 2,005, 60 MB) a job on
+  `cleanup_s`. On a dataset of 3,500 × 2,005 (60 MB) a job on
   a known dataset spends 5–13 ms on its data and ~0.07 s on the epoch of a
   tiny model; the first job parses for ~1.1 s.
 - **The per-call figure, measured again and stated exactly**: a whole call
@@ -277,14 +621,14 @@ protocol. The entries dated after that are the development of this release.
 
 ### The GPU's per-thread states — 2026-11-29
 
-- **Fixed (with the library's decision 203): the GPU filled up request by
+- **Fixed (with the library): the GPU filled up request by
   request on Windows.** Each request thread left ~8.5 MiB of CUDA state on
   the card; after ~700 requests the card was full, Windows paged it to
   system memory (11 GB "shared GPU memory" in production) and an epoch
   took up to 28 times longer. The states are pooled now: 2,800 requests
   leave the server's GPU memory where it was.
 - **`show device` and `server.capabilities`**: `thread_states`,
-  `thread_states_busy`, `thread_states_mb` per GPU (S39, P62); a log line
+  `thread_states_busy`, `thread_states_mb` per GPU; a log line
   `event=gpu message=held` after every GPU job and when the count changes;
   the release's line says `message=released` (it repeated `event=`).
 - **The GPU test**: 500 requests and jobs from separate connections and
@@ -295,7 +639,7 @@ protocol. The entries dated after that are the development of this release.
 
 ### Data and jobs for real studies — 2026-11-29
 
-- **Datasets parsed once** (S36): tables cached by content in memory
+- **Datasets parsed once**: tables cached by content in memory
   (`[storage] dataset_cache_mb`) and as `.nmzd` in `cache_dir`; a whole call
   on a known 60 MB CSV, one epoch included: 1.35 s → 0.08–0.15 s (with the
   program's hash cache; measured precisely in "Where a call's time goes").
@@ -304,9 +648,9 @@ protocol. The entries dated after that are the development of this release.
   `jobs.importance` and `models.test`; `[limits] max_dataset_memory_mb`.
 - **`jobs.train` over several datasets** (`datasets`, `shuffle_files`,
   `seed`), `normalize_from`, `normalize_groups`, the option `lr_steps`.
-- **`jobs.predict`, `jobs.output`, `jobs.importance`** (S37): the job's
+- **`jobs.predict`, `jobs.output`, `jobs.importance`**: the job's
   `type`.
-- **The GPU's idle release** (S38): `[compute] gpu_idle_release_minutes`
+- **The GPU's idle release**: `[compute] gpu_idle_release_minutes`
   (default 5), `keep_alive` on requests and jobs within the setting
   `max_keep_alive_minutes`, `server.release` (admin), `holding` in the
   devices list.
@@ -327,10 +671,10 @@ protocol. The entries dated after that are the development of this release.
 - **The `accounts` test on Windows**: its 2 MiB upload is off the stack
   (Windows gives 1 MiB), and its conformance check accepts `\r\n`.
 
-### The field report's fixes — 2026-11-29
+### Fixes — 2026-11-29
 
 - **Downloads without the optimizer state**: `models.download` and
-  `jobs.model` take `"optimizer": false` (protocol §12.2, P55); the server
+  `jobs.model` take `"optimizer": false` (protocol §12.2); the server
   loads the model, saves it without the state to a temporary file
   (removed after the download) and sends that, the same bytes as the
   program's `save --no-optimizer`. The RESPONSE says `optimizer`. A slim
@@ -342,31 +686,31 @@ protocol. The entries dated after that are the development of this release.
 
 ### Users, projects, settings and a persistent queue — 2026-11-29
 
-- **`[auth] mode = tokens | users | both`** (S28): `tokens` is the server
+- **`[auth] mode = tokens | users | both`**: `tokens` is the server
   as before; `users` has user accounts with passwords (PBKDF2, the
   protocol's challenge and response) and their API tokens; `both` takes
   the tokens file too. `--create-admin NAME` makes the first admin (the
   password from the terminal or standard input, never argv). Accounts,
   API tokens, projects, members and settings are in `accounts_file`.
-- **Migration** (S29): in users or both mode the tokens file is imported
+- **Migration**: in users or both mode the tokens file is imported
   once — each token a user of the same name, its token still working, a
   member of the project `default`, which is the existing store as it is.
 - **Projects and roles**: models, datasets, jobs and batches live in
   projects (`.projects/NAME/`, `default` = the old directories); reader,
   trainer, owner; isolation between users (a project not yours is
   `not_found`).
-- **Settings** (S30): quotas, concurrent and queued jobs, epochs, upload
+- **Settings**: quotas, concurrent and queued jobs, epochs, upload
   size, GPU minutes per day, retention — system → user → project, only
   ever tightened; quotas per project and per user.
-- **Retention** (S31): `keep`, `ttl:HOURS`, `downloaded`,
+- **Retention**: `keep`, `ttl:HOURS`, `downloaded`,
   `delete_after_training`; **client models survive restarts** (they were
   deleted at every start) and go by their retention.
-- **The queue survives restarts** (S32): one file per job in `[jobs] dir`;
+- **The queue survives restarts**: one file per job in `[jobs] dir`;
   a job that was running resumes by itself when its model and data are
   unchanged, else it is `interrupted` until `jobs.retry`; a clean stop
   interrupts instead of cancelling. Batches. Progress in `done`/`total`
   batches.
-- **Fair scheduling** (S33): round robin between users, within the
+- **Fair scheduling**: round robin between users, within the
   settings; the GPU budget (`auto` falls back to the CPU).
 - **Paged lists** (`jobs.list` no longer outgrows a payload), the
   heartbeat (`heartbeat_s`), errors naming their job, a lockout after
@@ -397,7 +741,7 @@ protocol. The entries dated after that are the development of this release.
   build in Release): `name_arg` and `job_id` set their result on every
   path, as `flag_arg` already did. A false positive (`api_fail` always
   returns -1); no change in behaviour.
-- **Docs: S27**, shared by every repository: before any push,
+- **Docs: a rule shared by every repository**: before any push,
   `linux-check.sh` passes on Linux.
 
 ### Versions and branches — 2026-11-28
@@ -415,14 +759,13 @@ protocol. The entries dated after that are the development of this release.
   version numbers.
 - **Development on the branch `2.0.0-dev`**, the default branch; CI runs on
   pushes to it and to `master` and on pull requests.
-- **No releases and no version tags** until the owner says the project is
-  ready (S22–S25).
+- **No releases and no version tags** until the project is ready.
 
 ### Portability layer, protocol 1, port 6769 — 2026-11-28
 
 - **The default places** (the state directory, the tokens file, the
   configuration files) and the service options of `--help` moved from
-  `config.c` and `main.c` into `plat.c`, the portability layer (S26).
+  `config.c` and `main.c` into `plat.c`, the portability layer.
 - **`--version`** prints `neuromz-server 2.0.0-dev (library 2.0.0-dev,
   protocol 1.0.0-dev)`: the protocol library's version.
 - **Port 6769** by default (N-R-M-Z on a phone keypad), instead of 8470;
@@ -430,8 +773,8 @@ protocol. The entries dated after that are the development of this release.
 - The messages say "the NeuroMZ protocol" (protocol 1); the HTTP stage of
   early development never counts as a protocol version.
 - The library and the protocol are pinned at their new commits (the
-  protocol on its `1.0.0-dev`); the shared decisions in their new words
-  (S22–S26). The CI file (kept for the badge) reads NVIDIA's index with
+  protocol on its `1.0.0-dev`); the rules shared by every repository are
+  restated. The CI file (kept for the badge) reads NVIDIA's index with
   `jq` instead of Python.
 
 ### Fixed — 2026-11-28
@@ -446,8 +789,7 @@ The server of the NeuroMZ protocol **2.0** (neuromz-protocol 2.0.0), on
 the NeuroMZ library 2.2.0. **HTTP is removed completely**: the server's
 only listener is protocol 2, a binary protocol of its own over TCP; it
 answers an HTTP client with a protocol error and closes. Clients must speak
-protocol 2 (`neuromz` 2.3.0 or later). Design: [`docs/DESIGN.md`](docs/DESIGN.md)
-S1–S21.
+protocol 2 (`neuromz` 2.3.0 or later). Design: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 #### Added
 - **The protocol 2.0, all of it**: the greeting (magic, version, nonce,
@@ -493,8 +835,7 @@ S1–S21.
 ### 0.1.0 — development snapshot, 2026-11-27 (withdrawn)
 
 The first version: the reference server of the NeuroMZ protocol 1.0.0, on
-the NeuroMZ library 2.2.0. Design: [`docs/DESIGN.md`](docs/DESIGN.md)
-S1–S19.
+the NeuroMZ library 2.2.0. Design: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 #### Added
 - **The protocol 1.0.0, all of it**:

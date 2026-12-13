@@ -1,4 +1,4 @@
-/* store.c — models and datasets on disk, by project (DESIGN S9, S29, S31).
+/* store.c — models and datasets on disk, by project.
  *
  *   models_dir/NAME.nmz + NAME.meta.json         project "default", server models
  *   models_dir/.projects/P/NAME.nmz + ...         project P
@@ -14,7 +14,7 @@
  *
  * Names are checked by nmzp_name_valid before they become file names (no
  * separators, no "..", no device names), so a path is always a directory
- * plus a safe name (decision S9). Files are written whole to a temporary
+ * plus a safe name. Files are written whole to a temporary
  * name and renamed into place under the store's lock, so readers see the
  * old or the new version, never half of one. The .meta.json files are the
  * server's own (JSON, readable by people); they carry the model's
@@ -25,7 +25,7 @@
  *
  * Quotas: a project's usage against its quota_mb (system → owner →
  * project), and a user's (what they created, in every project) against
- * theirs (system → user). Retention (S31) is applied by store_sweep, once a
+ * theirs (system → user). Retention is applied by store_sweep, once a
  * minute: ttl:H after the last use, downloaded after a whole download,
  * delete_after_training once a job trained on a dataset and none uses it.
  * Settings are read before the store's lock is taken, never under it. */
@@ -39,7 +39,10 @@ typedef struct mrec {
     char project[65], name[65], owner[65], storage[8], busy[24];
     long long created, updated, last_used, size, downloaded;
     long version;
-    unsigned long long stamp; /* changes at every write of the file (S55; 0 = not asked yet) */
+    char upload_sha[65]; /* the SHA-256 of the uploaded file this version is, "" when training or `new` made it */
+    char job[24];        /* the job that wrote this version, "" for an upload, `new` or a request */
+    unsigned long long stamp; /* changes at every write of the file (0 = not asked yet) */
+    long long wseq; /* the store's count of writes when this one was written, kept (the newest version) */
     unsigned char *desc, *desc_short; /* work_describe's members as an encoded map (full / short) */
     size_t desc_n, desc_short_n;
     struct mrec *next;
@@ -57,7 +60,8 @@ static plat_mutex g_mu = PLAT_MUTEX_INIT;
 static mrec *g_models;
 static drec *g_sets;
 static char g_client_dir[CFG_PATH];
-static unsigned long long g_stamp; /* the last stamp given (S55) */
+static unsigned long long g_stamp; /* the last stamp given */
+static long long g_wseq;           /* the last write's number, kept in the metadata */
 
 /* ------------------------------------------------------------- paths */
 
@@ -109,44 +113,111 @@ static int may_change(const user *u, const char *project, const char *owner) {
     return (u->perms & PERM_ADMIN) || !strcmp(u->name, owner) || accounts_role(project, u) >= ROLE_OWNER;
 }
 
-/* ------------------------------------------------------------ usage */
+/* ------------------------------------------------------------ usage
+ * What counts against a quota is everything stored for a user: models (every version, client models too),
+ * uploaded datasets (a dataset registered by path is not stored here), jobs' files, uploads not finished yet
+ * and the files kept for an import until it succeeds. Each file on disk counts once, for the user who sent it
+ * and its project. With no quota, the limit is the disk. */
 
-static long long project_usage(const char *project) { /* lock held */
-    long long total = 0;
-    mrec *m;
-    drec *d;
-    for (m = g_models; m; m = m->next)
-        if (!strcmp(m->project, project)) total += m->size;
-    for (d = g_sets; d; d = d->next)
-        if (!strcmp(d->project, project) && !strcmp(d->source, "upload")) total += d->size;
-    return total;
+static int partial_dir(char *out, size_t n);
+
+long long store_use_total(const store_use *u) {
+    return u->models + u->client_models + u->datasets + u->jobs + u->uploads + u->imports;
 }
 
-static long long owner_usage(const char *owner) { /* lock held */
-    long long total = 0;
+static void item(nmzp_mw *w, const char *kind, const char *project, const char *name, long long size) {
+    if (!w) return;
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "kind", kind);
+    nmzp_mw_kstr(w, "project", project);
+    nmzp_mw_kstr(w, "name", name);
+    nmzp_mw_kint(w, "size", size);
+    nmzp_mw_end_map(w);
+}
+
+static int counted(const char *want, const char *have) { return !want || !strcmp(want, have); }
+
+/* models and uploaded datasets of a project and/or an owner (NULL: any); lock held */
+static void stored_use(const char *project, const char *owner, store_use *u, nmzp_mw *w) {
     mrec *m;
     drec *d;
-    for (m = g_models; m; m = m->next)
-        if (!strcmp(m->owner, owner)) total += m->size;
-    for (d = g_sets; d; d = d->next)
-        if (!strcmp(d->owner, owner) && !strcmp(d->source, "upload")) total += d->size;
-    return total;
+    for (m = g_models; m; m = m->next) {
+        if (!counted(project, m->project) || !counted(owner, m->owner)) continue;
+        if (!strcmp(m->storage, "client")) u->client_models += m->size;
+        else u->models += m->size;
+        item(w, strcmp(m->storage, "client") ? "model" : "client_model", m->project, m->name, m->size);
+    }
+    for (d = g_sets; d; d = d->next) {
+        if (!counted(project, d->project) || !counted(owner, d->owner) || strcmp(d->source, "upload")) continue;
+        u->datasets += d->size;
+        item(w, "dataset", d->project, d->name, d->size);
+    }
+}
+
+/* the partial folder's files: PROJECT+USER+NAME+SHA+SIZE.part (a dataset's upload), .import (a model's file
+ * for an import: kept once whole), PROJECT+USER+N.upload (an upload being received) */
+typedef struct pscan {
+    const char *project, *owner;
+    store_use *u;
+    nmzp_mw *w;
+} pscan;
+
+static void partial_count(const char *file, void *ud) {
+    pscan *ps = ud;
+    char dir[CFG_PATH], p[CFG_PATH], project[65], who[65], name[65] = "";
+    const char *a = strchr(file, '+'), *b = a ? strchr(a + 1, '+') : NULL, *c = b ? strchr(b + 1, '+') : NULL;
+    const char *dot = strrchr(file, '.'), *last = strrchr(file, '+');
+    long long size;
+    int whole;
+    if (!a || !b || a - file > 64 || b - a - 1 > 64 || partial_dir(dir, sizeof dir) || plat_join(p, sizeof p, dir, file))
+        return;
+    snprintf(project, sizeof project, "%.*s", (int)(a - file), file);
+    snprintf(who, sizeof who, "%.*s", (int)(b - a - 1), a + 1);
+    if (c && c - b - 1 <= 64) snprintf(name, sizeof name, "%.*s", (int)(c - b - 1), b + 1);
+    if (!counted(ps->project, project) || !counted(ps->owner, who) || (size = plat_file_size(p)) < 0) return;
+    whole = dot && !strcmp(dot, ".import") && last && size == atoll(last + 1);
+    if (whole) ps->u->imports += size;
+    else ps->u->uploads += size;
+    item(ps->w, whole ? "import" : "upload", project, name, size);
+}
+
+static void partial_use(const char *project, const char *owner, store_use *u, nmzp_mw *w) {
+    char dir[CFG_PATH];
+    pscan ps;
+    ps.project = project;
+    ps.owner = owner;
+    ps.u = u;
+    ps.w = w;
+    if (partial_dir(dir, sizeof dir) || !plat_is_dir(dir)) return;
+    plat_list_dir(dir, ".part", partial_count, &ps);
+    plat_list_dir(dir, ".import", partial_count, &ps);
+    plat_list_dir(dir, ".upload", partial_count, &ps);
+}
+
+/* what is outside the store's lists: jobs' files and the partial folder (not under the store's lock) */
+static void other_use(const char *project, const char *owner, store_use *u, nmzp_mw *w) {
+    u->jobs += jobs_usage(project, owner, w);
+    partial_use(project, owner, u, w);
+}
+
+void store_use_of(const char *project, const char *owner, store_use *u, nmzp_mw *w) {
+    memset(u, 0, sizeof *u);
+    plat_lock(&g_mu);
+    stored_use(project, owner, u, w);
+    plat_unlock(&g_mu);
+    other_use(project, owner, u, w);
 }
 
 long long store_project_usage(const char *project) {
-    long long r;
-    plat_lock(&g_mu);
-    r = project_usage(project);
-    plat_unlock(&g_mu);
-    return r;
+    store_use u;
+    store_use_of(project, NULL, &u, NULL);
+    return store_use_total(&u);
 }
 
 long long store_owner_usage(const char *owner) {
-    long long r;
-    plat_lock(&g_mu);
-    r = owner_usage(owner);
-    plat_unlock(&g_mu);
-    return r;
+    store_use u;
+    store_use_of(NULL, owner, &u, NULL);
+    return store_use_total(&u);
 }
 
 int store_project_count(const char *project) {
@@ -160,32 +231,72 @@ int store_project_count(const char *project) {
     return n;
 }
 
-/* the quotas a write must fit: read before the lock (settings take the accounts lock) */
+/* the quotas a write must fit, and the use outside the store's lists: read before the lock (settings take the
+ * accounts lock, jobs the jobs lock) */
 typedef struct quota {
-    long long project_bytes, owner_bytes; /* 0 = unlimited */
-    long project_mb, owner_mb;
+    long project_mb, owner_mb; /* 0 = no quota */
+    long long project_other, owner_other;
 } quota;
 
 static void quota_of(const char *project, const char *owner, quota *q) {
     setting_value pv, uv;
+    store_use u;
     settings_of_project(project, SET_QUOTA_MB, &pv);
     settings_of_user(owner, SET_QUOTA_MB, &uv);
     q->project_mb = atol(pv.value);
     q->owner_mb = atol(uv.value);
-    q->project_bytes = (long long)q->project_mb << 20;
-    q->owner_bytes = (long long)q->owner_mb << 20;
+    memset(&u, 0, sizeof u);
+    other_use(project, NULL, &u, NULL);
+    q->project_other = store_use_total(&u);
+    memset(&u, 0, sizeof u);
+    other_use(NULL, owner, &u, NULL);
+    q->owner_other = store_use_total(&u);
 }
 
-/* adding `add` bytes (replacing `old` bytes of the same owner and project): 0 = fits (lock held) */
+/* the stores' disk: what is free on it */
+static long long disk_free(void) {
+    long long a = plat_disk_free(g_srv.cfg.models_dir), b = plat_disk_free(g_srv.cfg.datasets_dir);
+    return a < 0 ? b : b < 0 ? a : a < b ? a : b;
+}
+
+/* adding `add` bytes (replacing `old` bytes): 0 = it fits the project's quota, the owner's and the disk; else
+ * the error names the size, the use and what is free (lock held) */
 static int quota_fits(const quota *q, const char *project, const char *owner, long long add, long long old, api_error *e,
                       const char *what) {
-    if (q->project_bytes && project_usage(project) - old + add > q->project_bytes)
-        return api_fail(e, NMZP_E_QUOTA_EXCEEDED, "%s (%.1f MiB) would exceed project %s's quota of %ld MiB (%.1f MiB used)",
-                        what, add / 1048576.0, project, q->project_mb, project_usage(project) / 1048576.0);
-    if (q->owner_bytes && owner_usage(owner) - old + add > q->owner_bytes)
-        return api_fail(e, NMZP_E_QUOTA_EXCEEDED, "%s (%.1f MiB) would exceed %s's quota of %ld MiB (%.1f MiB used)", what,
-                        add / 1048576.0, owner, q->owner_mb, owner_usage(owner) / 1048576.0);
+    store_use pu, ou;
+    long long used, room, free_disk;
+    memset(&pu, 0, sizeof pu);
+    memset(&ou, 0, sizeof ou);
+    stored_use(project, NULL, &pu, NULL);
+    used = store_use_total(&pu) + q->project_other;
+    room = ((long long)q->project_mb << 20) - used + old;
+    if (q->project_mb && add > room)
+        return api_fail(e, NMZP_E_QUOTA_EXCEEDED,
+                        "%s (%.1f MiB) does not fit project %s's quota: %ld MiB, of which %.1f MiB used, %.1f MiB free",
+                        what, add / 1048576.0, project, q->project_mb, used / 1048576.0,
+                        room > old ? (room - old) / 1048576.0 : 0.0);
+    stored_use(NULL, owner, &ou, NULL);
+    used = store_use_total(&ou) + q->owner_other;
+    room = ((long long)q->owner_mb << 20) - used + old;
+    if (q->owner_mb && add > room)
+        return api_fail(e, NMZP_E_QUOTA_EXCEEDED,
+                        "%s (%.1f MiB) does not fit %s's quota: %ld MiB, of which %.1f MiB used, %.1f MiB free", what,
+                        add / 1048576.0, owner, q->owner_mb, used / 1048576.0, room > old ? (room - old) / 1048576.0 : 0.0);
+    free_disk = disk_free();
+    if (free_disk >= 0 && add - old > free_disk)
+        return api_fail(e, NMZP_E_QUOTA_EXCEEDED, "%s (%.1f MiB) does not fit on the server's disk: %.1f MiB free", what,
+                        add / 1048576.0, free_disk / 1048576.0);
     return 0;
+}
+
+int store_room(const char *project, const char *owner, long long add, const char *what, api_error *e) {
+    quota q;
+    int r;
+    quota_of(project, owner, &q);
+    plat_lock(&g_mu);
+    r = quota_fits(&q, project, owner, add, 0, e, what);
+    plat_unlock(&g_mu);
+    return r;
 }
 
 /* --------------------------------------------------------- metadata */
@@ -211,7 +322,7 @@ static unsigned char *members_of(nmz_net *net, int full, size_t *n) {
 static int describe_file(const char *path, mrec *m) {
     nmz_net *net = NULL;
     api_error e;
-    if (work_load(path, &net, &e)) return -1;
+    if (work_load_structure(path, &net, &e)) return -1; /* read whole, no values held */
     free(m->desc);
     free(m->desc_short);
     m->desc = members_of(net, 1, &m->desc_n);
@@ -265,6 +376,9 @@ static void write_model_meta(const mrec *m) {
     nmzp_jw_kint(&w, "last_used", m->last_used);
     nmzp_jw_kint(&w, "version", m->version);
     if (m->downloaded) nmzp_jw_kint(&w, "downloaded", m->downloaded);
+    if (m->upload_sha[0]) nmzp_jw_kstr(&w, "upload_sha256", m->upload_sha);
+    if (m->job[0]) nmzp_jw_kstr(&w, "job", m->job);
+    if (m->wseq) nmzp_jw_kint(&w, "write_seq", m->wseq);
     if (m->desc) hex_member(&w, "desc_mp", m->desc, m->desc_n); /* the members of the model object, encoded */
     if (m->desc_short) hex_member(&w, "desc_short_mp", m->desc_short, m->desc_short_n);
     nmzp_jw_end_obj(&w);
@@ -274,7 +388,7 @@ static void write_model_meta(const mrec *m) {
 }
 
 static void remove_model_files(const mrec *m) {
-    mcache_forget(m->project, m->name); /* a loaded copy is never served again (S55) */
+    mcache_forget(m->project, m->name); /* a loaded copy is never served again */
     char dir[CFG_PATH], p[CFG_PATH];
     if (!model_path(m, p, sizeof p)) plat_remove(p);
     if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, p, sizeof p)) plat_remove(p);
@@ -303,7 +417,7 @@ static void load_model_meta(const char *file, void *ud) {
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!nmzp_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
+    if (!store_model_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
     if (!(text = plat_read_file(path, 64u << 20, &len))) return;
     j = nmzp_json_parse(text, len, 64, NULL, 0);
     free(text);
@@ -320,6 +434,10 @@ static void load_model_meta(const char *file, void *ud) {
     if (nmzp_json_get_num(j, "updated", &d)) m->updated = (long long)d;
     if (nmzp_json_get_num(j, "version", &d)) m->version = (long)d;
     if (nmzp_json_get_num(j, "downloaded", &d)) m->downloaded = (long long)d;
+    if (nmzp_json_get_num(j, "write_seq", &d) && (m->wseq = (long long)d) > g_wseq) g_wseq = m->wseq;
+    if (nmzp_json_get_str(j, "job")) snprintf(m->job, sizeof m->job, "%.23s", nmzp_json_get_str(j, "job"));
+    if (nmzp_json_get_str(j, "upload_sha256") && strlen(nmzp_json_get_str(j, "upload_sha256")) == 64)
+        snprintf(m->upload_sha, sizeof m->upload_sha, "%s", nmzp_json_get_str(j, "upload_sha256"));
     m->last_used = nmzp_json_get_num(j, "last_used", &d) ? (long long)d : m->updated;
     m->desc = unhex(nmzp_json_get_str(j, "desc_mp"), &m->desc_n);
     m->desc_short = unhex(nmzp_json_get_str(j, "desc_short_mp"), &m->desc_short_n);
@@ -352,8 +470,8 @@ static void adopt_model(const char *file, void *ud) {
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!nmzp_name_valid(name) || find_model(sc->project, name)) return;
-    if (plat_join(path, sizeof path, sc->dir, file) || work_load(path, &net, &e)) return;
+    if (!store_model_name_valid(name) || find_model(sc->project, name)) return;
+    if (plat_join(path, sizeof path, sc->dir, file) || work_load_structure(path, &net, &e)) return;
     if ((m = calloc(1, sizeof *m)) != NULL) {
         snprintf(m->project, sizeof m->project, "%s", sc->project);
         snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
@@ -511,6 +629,8 @@ static void model_object(const mrec *m, int full, const retention *r, nmzp_mw *w
     else nmzp_mw_knil(w, "expires");
     if (r && (r->conds & RET_DOWNLOADED)) nmzp_mw_kbool(w, "deleted_when_downloaded", 1);
     nmzp_mw_kint(w, "size", m->size);
+    if (m->upload_sha[0]) nmzp_mw_kstr(w, "upload_sha256", m->upload_sha); /* model-dedupe */
+    if (m->job[0]) nmzp_mw_kstr(w, "job", m->job); /* the job that made this version */
     if (m->busy[0]) nmzp_mw_kstr(w, "training_job", m->busy);
     if (full ? m->desc : m->desc_short) nmzp_mw_members(w, full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n);
     nmzp_mw_end_map(w);
@@ -591,6 +711,15 @@ int store_model_file(const char *project, const char *name, char *path, size_t n
     return r;
 }
 
+int store_model_job(const char *project, const char *name, char job[24]) {
+    mrec *m;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    snprintf(job, 24, "%s", m ? m->job : "");
+    plat_unlock(&g_mu);
+    return m ? 0 : -1;
+}
+
 void store_model_downloaded(const char *project, const char *name, long version) {
     mrec *m;
     plat_lock(&g_mu);
@@ -616,7 +745,7 @@ int store_model_claim(const char *project, const char *name, const char *job, ap
     return r;
 }
 
-/* the model's claim goes from one job straight to the next in its queue (S44): never unclaimed between */
+/* the model's claim goes from one job straight to the next in its queue: never unclaimed between */
 int store_model_handover(const char *project, const char *name, const char *from, const char *to) {
     mrec *m;
     int r = -1;
@@ -638,8 +767,21 @@ void store_model_unclaim(const char *project, const char *name, const char *job)
     plat_unlock(&g_mu);
 }
 
-int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
-                    const char *busy_job, int *created, api_error *e) {
+/* NAME, or NAME@VERSION (a saved version: both parts names, 64 characters in all) */
+int store_model_name_valid(const char *s) {
+    const char *at = strchr(s, '@');
+    char base[65];
+    if (!at) return nmzp_name_valid(s);
+    if (strchr(at + 1, '@') || strlen(s) > 64 || at == s) return 0;
+    snprintf(base, sizeof base, "%.*s", (int)(at - s), s);
+    return nmzp_name_valid(base) && nmzp_name_valid(at + 1);
+}
+
+/* net: written to the new file; or from: a checked model file moved (or, on another file system, copied) there,
+ * net then being its structure (nmz_net_load_structure), for the description */
+static int put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net,
+                     const char *from, int replace, const char *busy_job, const char *upload_sha, int *created,
+                     api_error *e) {
     char tmp[CFG_PATH], final[CFG_PATH], tname[160], dir[CFG_PATH];
     unsigned char *desc = NULL, *desc_short = NULL;
     size_t desc_n = 0, desc_short_n = 0;
@@ -648,10 +790,10 @@ int store_put_model(const char *project, const char *name, const user *u, const 
     long long size;
     mrec *m, probe;
     int r = 0, is_new = 0;
-    nmz_status s;
+    nmz_status s = NMZ_OK; /* set where it is read (MSVC C4701 cannot see that) */
     quota q;
     if (created) *created = 0;
-    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid model name", name);
+    if (!store_model_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid model name", name);
     /* the new file, written next to its final place */
     memset(&probe, 0, sizeof probe);
     snprintf(probe.project, sizeof probe.project, "%s", project);
@@ -663,16 +805,12 @@ int store_put_model(const char *project, const char *name, const user *u, const 
     if (model_dir(&probe, dir, sizeof dir) || plat_join(tmp, sizeof tmp, dir, tname) || model_path(&probe, final, sizeof final))
         return api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
     if (plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
-    if ((s = nmz_net_save(net, tmp)) != NMZ_OK) {
+    if (from ? plat_rename_replace(from, tmp) && (s = nmz_file_copy(from, tmp, 0)) != NMZ_OK
+             : (s = nmz_net_save(net, tmp)) != NMZ_OK) {
         plat_remove(tmp);
-        return api_lib_fail(e, s, "saving the model");
+        return api_lib_fail(e, s, "storing the model");
     }
     size = plat_file_size(tmp);
-    if (size > (long long)g_srv.cfg.max_model_mb << 20) {
-        plat_remove(tmp);
-        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the model file is %.1f MiB; this server stores at most %d MiB",
-                        size / 1048576.0, g_srv.cfg.max_model_mb);
-    }
     desc = members_of(net, 1, &desc_n);
     desc_short = members_of(net, 0, &desc_short_n);
     if (!desc || !desc_short) {
@@ -695,6 +833,8 @@ int store_put_model(const char *project, const char *name, const user *u, const 
         r = api_fail(e, NMZP_E_CONFLICT, "a model named '%s' exists in project %s (\"overwrite\": true replaces it)", name, project);
     } else if (!m && replace == 2) {
         r = api_fail(e, NMZP_E_NOT_FOUND, "the model '%s' was deleted while it trained", name);
+    } else if (!m && replace == 3) {
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
     } else if (m && replace != 2 && !may_change(u, project, m->owner)) {
         r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", name, m->owner);
     } else if (m && m->busy[0] && (!busy_job || strcmp(m->busy, busy_job))) {
@@ -724,9 +864,14 @@ int store_put_model(const char *project, const char *name, const user *u, const 
             if (moves) remove_model_files(&old_place);
             snprintf(m->storage, sizeof m->storage, "%s", storage);
             m->updated = m->last_used = nmzp_now();
-            m->downloaded = 0; /* a new version: not downloaded yet */
-            m->version++;
-            m->stamp = ++g_stamp; /* the cached copies are stale now (S55) */
+            m->downloaded = 0; /* a new version (or a version changed in place): not downloaded yet */
+            if (replace != 3) m->version++; /* 3: the current version, changed in place */
+            snprintf(m->upload_sha, sizeof m->upload_sha, "%s", upload_sha ? upload_sha : ""); /* the file it was uploaded as */
+            /* the job that wrote it (a job's result: replace 2); a step changes it in place: it keeps it */
+            if (replace == 2 && busy_job) snprintf(m->job, sizeof m->job, "%.23s", busy_job);
+            else if (replace != 3) m->job[0] = '\0';
+            m->stamp = ++g_stamp; /* the cached copies are stale now */
+            m->wseq = ++g_wseq;
             m->size = size;
             free(m->desc);
             free(m->desc_short);
@@ -751,20 +896,178 @@ int store_put_model(const char *project, const char *name, const user *u, const 
     return r;
 }
 
-int store_delete_model(const char *project, const char *name, const user *u, api_error *e) {
-    mrec **pp, *m;
-    int r = 0;
+int store_put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net, int replace,
+                    const char *busy_job, const char *upload_sha, int *created, api_error *e) {
+    return put_model(project, name, u, storage, net, NULL, replace, busy_job, upload_sha, created, e);
+}
+
+int store_put_model_file(const char *project, const char *name, const user *u, const char *storage, const char *from,
+                         nmz_net *structure, int replace, const char *upload_sha, int *created, api_error *e) {
+    return put_model(project, name, u, storage, structure, from, replace, NULL, upload_sha, created, e);
+}
+
+/* the job that made a model under another name (save=client: NAME.jID) */
+void store_model_set_job(const char *project, const char *name, const char *job) {
+    mrec *m;
     plat_lock(&g_mu);
-    for (pp = &g_models; *pp && (strcmp((*pp)->name, name) || strcmp((*pp)->project, project)); pp = &(*pp)->next) {
+    if ((m = find_model(project, name)) != NULL) {
+        snprintf(m->job, sizeof m->job, "%.23s", job);
+        write_model_meta(m);
     }
-    m = *pp;
-    if (!m) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
-    else if (!may_change(u, project, m->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", name, m->owner);
-    else if (m->busy[0]) r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", name, m->busy);
-    else {
-        remove_model_files(m);
-        *pp = m->next;
-        free_model(m);
+    plat_unlock(&g_mu);
+}
+
+/* s is a saved version of model base (base@LABEL) */
+static int version_of(const char *s, const char *base) {
+    size_t n = strlen(base);
+    return !strncmp(s, base, n) && s[n] == '@';
+}
+
+/* the record name, and with all every saved version of it too (name@*); every one is checked (owner,
+ * a training claim) before any is deleted, so it is all or nothing. w (optional) gets the names deleted. */
+int store_delete_model(const char *project, const char *name, const user *u, int all, nmzp_mw *w, api_error *e) {
+    mrec **pp, *m;
+    int r = 0, found = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m && !r; m = m->next) {
+        if (strcmp(m->project, project) || (strcmp(m->name, name) && !(all && version_of(m->name, name)))) continue;
+        found++;
+        if (!may_change(u, project, m->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", m->name, m->owner);
+        else if (m->busy[0]) r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", m->name, m->busy);
+    }
+    if (!r && !found) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+    if (!r) {
+        if (w) nmzp_mw_arr(w);
+        for (pp = &g_models; *pp;) {
+            m = *pp;
+            if (strcmp(m->project, project) || (strcmp(m->name, name) && !(all && version_of(m->name, name)))) {
+                pp = &m->next;
+                continue;
+            }
+            if (w) nmzp_mw_str(w, m->name);
+            remove_model_files(m);
+            *pp = m->next;
+            free_model(m);
+        }
+        if (w) nmzp_mw_end_arr(w);
+    }
+    plat_unlock(&g_mu);
+    return r;
+}
+
+/* a file to its new place: renamed, or (another file system) copied and the original removed */
+static int move_file(const char *from, const char *to) {
+    if (!plat_rename_replace(from, to)) return 0;
+    if (nmz_file_copy(from, to, 0) != NMZ_OK) {
+        plat_remove(to);
+        return -1;
+    }
+    plat_remove(from);
+    return 0;
+}
+
+/* model name and every saved version of it (name@LABEL) become to and to@LABEL, kept in the storage area given
+ * ("server" or "client"). All or nothing: every record is checked first (its owner, a training claim, no model
+ * of the new name), then the files are moved, each one moved back if a later one fails; the metadata is written
+ * under the new names last. w gets [{"from", "to"}] for each. */
+int store_rename_model(const char *project, const char *name, const char *to, const user *u, const char *storage,
+                       nmzp_mw *w, api_error *e) {
+    mrec *m, **list = NULL;
+    char (*from_path)[CFG_PATH] = NULL, (*to_path)[CFG_PATH] = NULL;
+    size_t len = strlen(name);
+    int r = 0, n = 0, k, moved = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->project, project) && (!strcmp(m->name, name) || version_of(m->name, name))) n++;
+    if (!n || !find_model(project, name)) {
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+        goto out;
+    }
+    list = calloc((size_t)n, sizeof *list);
+    from_path = calloc((size_t)n, sizeof *from_path);
+    to_path = calloc((size_t)n, sizeof *to_path);
+    if (!list || !from_path || !to_path) {
+        r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        goto out;
+    }
+    for (k = 0, m = g_models; m && !r; m = m->next) {
+        mrec moved_to;
+        char dir[CFG_PATH];
+        if (strcmp(m->project, project) || (strcmp(m->name, name) && !version_of(m->name, name))) continue;
+        moved_to = *m;
+        snprintf(moved_to.name, sizeof moved_to.name, "%s%s", to, m->name + len); /* NAME@LABEL: TO@LABEL */
+        snprintf(moved_to.storage, sizeof moved_to.storage, "%s", storage);
+        if (strlen(to) + strlen(m->name + len) > 64 || !store_model_name_valid(moved_to.name))
+            r = api_fail(e, NMZP_E_INVALID_NAME, "'%s%s' is not a valid model name (64 characters in all)", to, m->name + len);
+        else if (!may_change(u, project, m->owner))
+            r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", m->name, m->owner);
+        else if (m->busy[0])
+            r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", m->name, m->busy);
+        else if (find_model(project, moved_to.name))
+            r = api_fail(e, NMZP_E_CONFLICT, "a model named '%s' exists in project %s", moved_to.name, project);
+        else if (model_path(m, from_path[k], sizeof from_path[k]) || model_path(&moved_to, to_path[k], sizeof to_path[k]) ||
+                 model_dir(&moved_to, dir, sizeof dir))
+            r = api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
+        else if (plat_mkdirs(dir))
+            r = api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
+        list[k++] = m;
+    }
+    for (moved = 0; !r && moved < n; moved++)
+        if (move_file(from_path[moved], to_path[moved]))
+            r = api_fail(e, NMZP_E_INTERNAL, "cannot move the file of model '%s'", list[moved]->name);
+    if (r) {
+        while (moved-- > 0) move_file(to_path[moved], from_path[moved]); /* back as it was */
+        goto out;
+    }
+    if (w) nmzp_mw_arr(w);
+    for (k = 0; k < n; k++) {
+        char dir[CFG_PATH], meta[CFG_PATH], old_name[65];
+        m = list[k];
+        snprintf(old_name, sizeof old_name, "%s", m->name);
+        if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, meta, sizeof meta)) plat_remove(meta);
+        mcache_forget(project, old_name); /* a loaded copy under the old name is never served again */
+        snprintf(m->name, sizeof m->name, "%s%s", to, old_name + len);
+        snprintf(m->storage, sizeof m->storage, "%s", storage);
+        m->updated = nmzp_now();
+        m->stamp = ++g_stamp;
+        write_model_meta(m);
+        if (w) {
+            nmzp_mw_map(w);
+            nmzp_mw_kstr(w, "from", old_name);
+            nmzp_mw_kstr(w, "to", m->name);
+            nmzp_mw_end_map(w);
+        }
+    }
+    if (w) nmzp_mw_end_arr(w);
+out:
+    plat_unlock(&g_mu);
+    free(list);
+    free(from_path);
+    free(to_path);
+    return r;
+}
+
+/* name's newest saved version (the last written: updated, then the write's number) into out, "" when it
+ * has none; with its storage area of name, and the version's upload hash and job. 0 = name exists */
+int store_newest_version(const char *project, const char *name, char *out, size_t n, char storage[8], char upload_sha[65],
+                         char job[24], api_error *e) {
+    const mrec *m, *best = NULL, *base;
+    int r = 0;
+    out[0] = '\0';
+    plat_lock(&g_mu);
+    if (!(base = find_model(project, name))) {
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
+    } else {
+        snprintf(storage, 8, "%s", base->storage);
+        for (m = g_models; m; m = m->next)
+            if (!strcmp(m->project, project) && version_of(m->name, name) &&
+                (!best || m->updated > best->updated || (m->updated == best->updated && m->wseq > best->wseq)))
+                best = m;
+        if (best) {
+            snprintf(out, n, "%s", best->name);
+            snprintf(upload_sha, 65, "%s", best->upload_sha);
+            snprintf(job, 24, "%s", best->job);
+        }
     }
     plat_unlock(&g_mu);
     return r;
@@ -863,17 +1166,18 @@ static int put_set(drec *d, const user *u, int overwrite, int *created, api_erro
     return 0;
 }
 
+/* the file at `from` (an upload in the partial folder, counted there until now) becomes the dataset */
 int store_put_dataset(const char *project, const char *name, const user *u, const char *format, const char *labels,
-                      const void *data, size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e) {
-    char tmp[CFG_PATH], final[CFG_PATH], file[96], tname[160], hex[13], dir[CFG_PATH];
-    unsigned char rnd[6];
+                      const char *from, int overwrite, int *created, nmzp_mw *w, api_error *e) {
+    char final[CFG_PATH], file[96], dir[CFG_PATH];
+    long long n = plat_file_size(from);
     drec *d, *old;
     int r;
     quota q;
     retention rt;
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
     if (check_format(format, labels, e)) return -1;
-    if (!n) return api_fail(e, NMZP_E_BAD_REQUEST, "the dataset is empty");
+    if (n <= 0) return api_fail(e, NMZP_E_BAD_REQUEST, "the dataset is empty");
     if (set_dir(project, dir, sizeof dir) || plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     snprintf(d->project, sizeof d->project, "%s", project);
@@ -882,40 +1186,29 @@ int store_put_dataset(const char *project, const char *name, const user *u, cons
     snprintf(d->format, sizeof d->format, "%s", format);
     snprintf(d->labels, sizeof d->labels, "%s", labels ? labels : "");
     snprintf(d->source, sizeof d->source, "upload");
-    nmzp_sha256_hex(data, n, d->sha256);
-    d->size = (long long)n;
+    if (file_sha256(from, d->sha256)) {
+        free(d);
+        return api_fail(e, NMZP_E_INTERNAL, "cannot read the uploaded dataset");
+    }
+    d->size = n;
     d->created = d->last_used = nmzp_now();
     snprintf(file, sizeof file, "%s.data", name);
-    nmzp_random(rnd, sizeof rnd);
-    nmzp_hex(rnd, sizeof rnd, hex);
-    snprintf(tname, sizeof tname, ".%s.%s.tmp", name, hex);
-    if (plat_join(final, sizeof final, dir, file) || plat_join(tmp, sizeof tmp, dir, tname)) {
+    if (plat_join(final, sizeof final, dir, file)) {
         free(d);
         return api_fail(e, NMZP_E_INTERNAL, "the dataset path is too long");
     }
     snprintf(d->file, sizeof d->file, "%s", final);
-    {
-        FILE *f = plat_fopen(tmp, "wb");
-        int ok = f && fwrite(data, 1, n, f) == n;
-        if (f && fclose(f)) ok = 0;
-        if (!ok) {
-            plat_remove(tmp);
-            free(d);
-            return api_fail(e, NMZP_E_INTERNAL, "cannot write the dataset");
-        }
-    }
     quota_of(project, u->name, &q);
     settings_retention(project, SET_DATASET_RETENTION, &rt);
     plat_lock(&g_mu);
     old = find_set(project, name);
-    r = quota_fits(&q, project, u->name, (long long)n, old && !strcmp(old->owner, u->name) ? old->size : 0, e, "this upload");
+    r = quota_fits(&q, project, u->name, n, n + (old && !strcmp(old->owner, u->name) ? old->size : 0), e, "this dataset");
     if (!r && old && !overwrite)
         r = api_fail(e, NMZP_E_CONFLICT, "a dataset named '%s' exists in project %s (\"overwrite\": true replaces it)", name, project);
     if (!r && old && !may_change(u, project, old->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", name, old->owner);
-    if (!r && plat_rename_replace(tmp, final)) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the dataset");
+    if (!r && plat_rename_replace(from, final)) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the dataset");
     if (r) {
         plat_unlock(&g_mu);
-        plat_remove(tmp);
         free(d);
         return -1;
     }
@@ -1009,7 +1302,7 @@ int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_er
     return d ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s' in project %s", name, project);
 }
 
-void store_datasets_json(const char *project, const char *cursor, long limit, nmzp_mw *w) {
+void store_datasets_json(const char *project, const char *sha, const char *cursor, long limit, nmzp_mw *w) {
     drec *d;
     const char **names = NULL;
     size_t n = 0, i, shown = 0;
@@ -1019,8 +1312,8 @@ void store_datasets_json(const char *project, const char *cursor, long limit, nm
     for (d = g_sets; d; d = d->next) n += !strcmp(d->project, project);
     names = calloc(n ? n : 1, sizeof *names);
     n = 0;
-    for (d = g_sets; names && d; d = d->next)
-        if (!strcmp(d->project, project)) names[n++] = d->name;
+    for (d = g_sets; names && d; d = d->next) /* sha = the datasets holding that file only */
+        if (!strcmp(d->project, project) && (!sha || !strcmp(d->sha256, sha))) names[n++] = d->name;
     if (names) qsort(names, n, sizeof *names, cmp_str);
     nmzp_mw_map(w);
     nmzp_mw_key(w, "items");
@@ -1290,14 +1583,14 @@ int store_model_stamp(const char *project, const char *name, unsigned long long 
     return m ? 0 : -1;
 }
 
-/* ---------------------------------------------- resumable uploads (S43) */
+/* ---------------------------------------------- resumable uploads */
 
 #define PARTIAL_HOURS 24 /* an interrupted upload's bytes wait this long for the client to come back */
 
 static int partial_dir(char *out, size_t n) { return plat_join(out, n, g_srv.cfg.datasets_dir, ".partial"); }
 
-int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, char *out,
-                 size_t n) {
+int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, int model,
+                 char *out, size_t n) {
     char dir[CFG_PATH], file[400];
     size_t k;
     if (!nmzp_name_valid(project) || !nmzp_name_valid(name) || !sha || strlen(sha) != 64 || size < 0) return -1;
@@ -1305,22 +1598,35 @@ int partial_path(const char *project, const char *who, const char *name, const c
         if (!((sha[k] >= '0' && sha[k] <= '9') || (sha[k] >= 'a' && sha[k] <= 'f'))) return -1;
     if (!who || !nmzp_name_valid(who)) who = "-";
     if (partial_dir(dir, sizeof dir)) return -1;
-    /* '+' is in no name: project+user+name+sha+size */
-    snprintf(file, sizeof file, "%s+%s+%s+%s+%lld.part", project, who, name, sha, size);
+    /* '+' is in no name: project+user+name+sha+size; a dataset's upload (.part) or a model's file (.import) */
+    snprintf(file, sizeof file, "%s+%s+%s+%s+%lld.%s", project, who, name, sha, size, model ? "import" : "part");
     return plat_join(out, n, dir, file);
 }
 
-long long partial_held(const char *project, const char *who, const char *name, const char *sha, long long size) {
+long long partial_held(const char *project, const char *who, const char *name, const char *sha, long long size, int model) {
     char p[CFG_PATH];
     long long n;
-    if (partial_path(project, who, name, sha, size, p, sizeof p)) return 0;
+    if (partial_path(project, who, name, sha, size, model, p, sizeof p)) return 0;
     n = plat_file_size(p);
     return n > 0 && n <= size ? n : 0;
 }
 
-void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size) {
+void partial_remove(const char *project, const char *who, const char *name, const char *sha, long long size, int model) {
     char p[CFG_PATH];
-    if (!partial_path(project, who, name, sha, size, p, sizeof p)) plat_remove(p);
+    if (!partial_path(project, who, name, sha, size, model, p, sizeof p)) plat_remove(p);
+}
+
+/* an upload that cannot be resumed, while it is received: PROJECT+USER+N.upload in the partial folder (counted
+ * as the user's); 0 = the path in out */
+int upload_temp_path(const char *project, const char *who, char *out, size_t n) {
+    char dir[CFG_PATH], file[200], hex[17];
+    unsigned char r[8];
+    if (!nmzp_name_valid(project) || partial_dir(dir, sizeof dir) || plat_mkdirs(dir)) return -1;
+    if (!who || !nmzp_name_valid(who)) who = "-";
+    nmzp_random(r, sizeof r);
+    nmzp_hex(r, sizeof r, hex);
+    snprintf(file, sizeof file, "%s+%s+%s.upload", project, who, hex);
+    return plat_join(out, n, dir, file);
 }
 
 /* who writes an interrupted upload's file now: a resumed upload takes it
@@ -1333,12 +1639,12 @@ typedef struct pclaim {
 static pclaim *g_claims;
 static plat_mutex g_pmu = PLAT_MUTEX_INIT;
 
-FILE *partial_open(const char *project, const char *who, const char *name, const char *sha, long long size,
+FILE *partial_open(const char *project, const char *who, const char *name, const char *sha, long long size, int model,
                    long long offset, const void *owner, char *path, size_t pn) {
     char dir[CFG_PATH];
     FILE *f;
     pclaim *c;
-    if (partial_path(project, who, name, sha, size, path, pn) || partial_dir(dir, sizeof dir) || plat_mkdirs(dir))
+    if (partial_path(project, who, name, sha, size, model, path, pn) || partial_dir(dir, sizeof dir) || plat_mkdirs(dir))
         return NULL;
     plat_lock(&g_pmu);
     for (c = g_claims; c && strcmp(c->path, path); c = c->next) {
@@ -1385,18 +1691,33 @@ void partial_release(const char *path, const void *owner) {
     plat_unlock(&g_pmu);
 }
 
-int partial_read_all(const char *path, long long size, nmzp_buf *out) {
+int file_sha256(const char *path, char hex[65]) {
     char buf[1 << 16];
+    unsigned char d[32];
+    nmzp_sha256 sh;
     FILE *f;
     size_t got;
+    int bad;
     if (!(f = plat_fopen_shared(path, "rb"))) return -1;
-    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
-        if ((long long)(out->len + got) > size || nmzp_buf_add(out, buf, got)) {
-            fclose(f);
-            return -1;
-        }
+    nmzp_sha256_init(&sh);
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) nmzp_sha256_update(&sh, buf, got);
+    bad = ferror(f);
     fclose(f);
-    return 0;
+    nmzp_sha256_final(&sh, d);
+    nmzp_hex(d, 32, hex);
+    return bad ? -1 : 0;
+}
+
+/* ------------------------------------------------ an import's files */
+
+/* the folder an import's files are placed in while the library reads them: beside the partial files, one per
+ * project, user and model */
+int import_stage_dir(const char *project, const char *who, const char *name, char *out, size_t n) {
+    char dir[CFG_PATH], sub[300];
+    if (!nmzp_name_valid(project) || !nmzp_name_valid(name) || partial_dir(dir, sizeof dir)) return -1;
+    if (!who || !nmzp_name_valid(who)) who = "-";
+    snprintf(sub, sizeof sub, "%s+%s+%s.stage", project, who, name);
+    return plat_join(out, n, dir, sub);
 }
 
 static void partial_old(const char *file, void *ud) {
@@ -1413,5 +1734,8 @@ static void partial_old(const char *file, void *ud) {
 
 void partial_sweep(long long now) {
     char dir[CFG_PATH];
-    if (!partial_dir(dir, sizeof dir) && plat_is_dir(dir)) plat_list_dir(dir, ".part", partial_old, &now);
+    if (partial_dir(dir, sizeof dir) || !plat_is_dir(dir)) return;
+    plat_list_dir(dir, ".part", partial_old, &now);
+    plat_list_dir(dir, ".import", partial_old, &now);
+    plat_list_dir(dir, ".upload", partial_old, &now);
 }

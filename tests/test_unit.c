@@ -7,6 +7,18 @@
 #include "server.h"
 
 server g_srv;
+
+/* a dataset from bytes, as an upload gives it: its file in the partial folder, then stored (a refused one's file goes) */
+static int put_mem(const char *project, const char *name, const user *u, const char *format, const char *labels,
+                   const void *data, size_t n, int overwrite, int *created, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH];
+    int r;
+    if (upload_temp_path(project, u->name, path, sizeof path) || plat_write_file(path, data, n)) return -1;
+    r = store_put_dataset(project, name, u, format, labels, path, overwrite, created, w, e);
+    plat_remove(path);
+    return r;
+}
+
 static int g_checks, g_fails;
 
 #define CHECK(c)                                                                                                       \
@@ -36,6 +48,18 @@ static void test_config(void) {
     /* errors name the line */
     CHECK(config_parse_text(&c, "[network]\nport = 70000\n", "t.conf", err, sizeof err) != 0 && strstr(err, "t.conf:2"));
     CHECK(config_parse_text(&c, "[nope]\n", "t.conf", err, sizeof err) != 0 && strstr(err, "unknown section"));
+    { /* nothing goes by itself: the defaults keep everything; a retention policy that cannot be read stops the
+       * server (it would act as keep) */
+        config_flag rf = {"storage.client_model_retention", "ttl:soon", "--set"};
+        FILE *ef = fopen("t_empty.conf", "w");
+        if (ef) fclose(ef);
+        CHECK(config_load(&c, "t_empty.conf", NULL, 0, err, sizeof err) == 0);
+        CHECK(!strcmp(c.client_model_retention, "keep") && !strcmp(c.model_retention, "keep") &&
+              !strcmp(c.dataset_retention, "keep") && c.keep_finished_hours == 0);
+        CHECK(config_load(&c, "t_empty.conf", &rf, 1, err, sizeof err) != 0 &&
+              strstr(err, "[storage] client_model_retention: 'ttl:soon' is not a retention condition"));
+        remove("t_empty.conf");
+    }
     CHECK(config_parse_text(&c, "[network]\nprot = 1\n", "t.conf", err, sizeof err) != 0 && strstr(err, "unknown key"));
     CHECK(config_parse_text(&c, "port = 1\n", "t.conf", err, sizeof err) != 0 && strstr(err, "before any [section]"));
     CHECK(config_parse_text(&c, "[compute]\nbackend = tpu\n", "t.conf", err, sizeof err) != 0 && strstr(err, "auto|cpu|cuda"));
@@ -76,6 +100,18 @@ static void test_config(void) {
     CHECK(c.max_connections == 9);
     CHECK(strstr(config_warnings(), "old.conf:2: [network] max_clients is now [network] max_connections") &&
           strstr(config_warnings(), "cors_origins is gone") && strstr(config_warnings(), "max_json_kb is gone"));
+    /* the size limits that went: the quota is the only one; a file that sets them starts, told why */
+    CHECK(config_parse_text(&c, "[storage]\nmax_model_mb = 512\nclient_model_hours = 24\n[limits]\nmax_upload_mb = 64\n"
+                                "max_import_mb = 0\n",
+                            "lim.conf", err, sizeof err) == 0);
+    CHECK(strstr(config_warnings(), "lim.conf:2: [storage] max_model_mb is gone (the storage quota is the only limit") &&
+          strstr(config_warnings(), "lim.conf:5: [limits] max_upload_mb is gone (the storage quota") &&
+          strstr(config_warnings(), "lim.conf:6: [limits] max_import_mb is gone") &&
+          strstr(config_warnings(), "lim.conf:3: [storage] client_model_hours is gone (client_model_retention = ttl:HOURS"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_layer_size = 16384\nmax_dataset_memory_mb = 4096\n", "mem.conf", err,
+                            sizeof err) == 0 &&
+          strstr(config_warnings(), "mem.conf:2: [limits] max_layer_size is gone (a model and a dataset are measured") &&
+          strstr(config_warnings(), "mem.conf:3: [limits] max_dataset_memory_mb is gone"));
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 65\n", "t.conf", err, sizeof err) != 0); /* 1..64 */
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 2\nmax_inflight_per_connection = 3\n[network]\nidle_timeout_s = 60\n",
                             "t.conf", err, sizeof err) == 0 &&
@@ -201,11 +237,11 @@ static void test_paths(void) {
     CHECK(store_register_dataset(DEFAULT_PROJECT, "back", &u, "mnist\\a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_FORBIDDEN);
     CHECK(store_register_dataset(DEFAULT_PROJECT, "none", &u, "mnist/nope.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_NOT_FOUND);
     CHECK(store_register_dataset(DEFAULT_PROJECT, "../x", &u, "mnist/a.csv", "csv", NULL, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
+    CHECK(put_mem(DEFAULT_PROJECT, "..", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(put_mem(DEFAULT_PROJECT, "nul", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    CHECK(put_mem(DEFAULT_PROJECT, "data1", &u, "xml", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_BAD_REQUEST);
+    CHECK(put_mem(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) == 0);
+    CHECK(put_mem(DEFAULT_PROJECT, "data1", &u, "csv", NULL, "1,2\n", 4, 0, NULL, &w, &e) != 0 && e.code == NMZP_E_CONFLICT);
     {
         user other;
         memset(&other, 0, sizeof other);
@@ -219,12 +255,12 @@ static void test_paths(void) {
     nmzp_buf_free(&b);
     store_shutdown();
     accounts_shutdown();
-    plat_remove(file);
     plat_remove("test_unit_outside.csv");
+    CHECK(plat_remove_tree(base) == 0 && !plat_is_dir(base)); /* the test leaves nothing behind */
 }
 
 /* files deeper than Windows' MAX_PATH (260 characters): directories made, a file written (a temporary name and
- * a replace), read, listed, renamed and removed. The partial file of an upload (S43) has a name of 100 characters
+ * a replace), read, listed, renamed and removed. The partial file of a resumable upload has a name of 100 characters
  * and more, so a server or a test run in a deep directory met the limit ("cannot write the upload's bytes"). */
 static void count_part(const char *name, void *ud) {
     (void)name;
@@ -261,7 +297,7 @@ static void test_long_paths(void) {
     CHECK(plat_rmdir(cwd_dir) == 0 && !plat_is_dir(cwd_dir));
 }
 
-/* private files (S60): what the server writes is its own, a rewrite or an atomic replace keeps it so, and a
+/* private files: what the server writes is its own, a rewrite or an atomic replace keeps it so, and a
  * file or directory left readable by others is made private and reported once. POSIX: the modes; Windows:
  * plat_private's protected DACL (the second call finds nothing open). */
 #if !defined(_WIN32)
@@ -369,7 +405,7 @@ static int wait_job(const char *id, const char *state, int seconds) {
         nmzp_buf_init(&b);
         nmzp_mw_init(&w, &b);
         memset(&e, 0, sizeof e);
-        jobs_json(id, &all, &w, &e);
+        jobs_json(id, 0, &all, &w, &e);
         v = nmzp_decode(b.data, b.len, NULL, 0);
         ok = v && nmzp_get_str(v, "state") && !strcmp(nmzp_get_str(v, "state"), state);
         nmzp_val_free(v);
@@ -392,7 +428,7 @@ static long long job_int(const char *id, const char *key) {
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
     memset(&e, 0, sizeof e);
-    jobs_json(id, &all, &w, &e);
+    jobs_json(id, 0, &all, &w, &e);
     v = nmzp_decode(b.data, b.len, NULL, 0);
     nmzp_get_int(v, key, &x);
     nmzp_val_free(v);
@@ -486,10 +522,10 @@ static void test_settings_queue(void) {
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
     memset(&e, 0, sizeof e);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0); /* 3 MiB */
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3b", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3c", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
-    CHECK(store_put_dataset(DEFAULT_PROJECT, "d3d", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) != 0 &&
+    CHECK(put_mem(DEFAULT_PROJECT, "d3", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0); /* 3 MiB */
+    CHECK(put_mem(DEFAULT_PROJECT, "d3b", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
+    CHECK(put_mem(DEFAULT_PROJECT, "d3c", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) == 0);
+    CHECK(put_mem(DEFAULT_PROJECT, "d3d", &u, "csv", NULL, big, i, 0, NULL, NULL, &e) != 0 &&
           e.code == NMZP_E_QUOTA_EXCEEDED && strstr(e.message, "project default"));
     CHECK(store_project_usage(DEFAULT_PROJECT) == 3 * (long long)i && store_owner_usage("tester") == 3 * (long long)i);
     /* retention: delete_after_training once no job uses it, ttl:24 after its last use */
@@ -511,9 +547,29 @@ static void test_settings_queue(void) {
         long ver = 0;
         char path[CFG_PATH];
         CHECK(work_build(av, 3, &u, &net, NULL, &e) == 0);
-        CHECK(store_put_model(DEFAULT_PROJECT, "cm", &u, "client", net, 0, NULL, NULL, &e) == 0);
-        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &u, "server", net, 0, NULL, NULL, &e) == 0);
-        CHECK(store_put_dataset(DEFAULT_PROJECT, "xor", &u, "csv", NULL, "0,0,0\n0,1,1\n1,0,1\n1,1,0\n", 24, 0, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "cm", &u, "client", net, 0, NULL, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &u, "server", net, 0, NULL, NULL, NULL, &e) == 0);
+        { /* an uploaded file's SHA-256 stays with its version; any other write clears it */
+            static const char sha[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            int k;
+            for (k = 0; k < 2; k++) {
+                nmzp_buf ub;
+                nmzp_mw w2;
+                nmzp_val *v;
+                CHECK(store_put_model(DEFAULT_PROJECT, "up", &u, "server", net, k, NULL, k ? NULL : sha, NULL, &e) == 0);
+                nmzp_buf_init(&ub);
+                nmzp_mw_init(&w2, &ub);
+                CHECK(store_model_json(DEFAULT_PROJECT, "up", 1, &w2, &e) == 0);
+                v = nmzp_decode(ub.data, ub.len, NULL, 0);
+                CHECK(v != NULL);
+                if (k == 0) CHECK(nmzp_get_str(v, "upload_sha256") && !strcmp(nmzp_get_str(v, "upload_sha256"), sha));
+                else CHECK(nmzp_get(v, "upload_sha256") == NULL);
+                nmzp_val_free(v);
+                nmzp_buf_free(&ub);
+            }
+            CHECK(store_delete_model(DEFAULT_PROJECT, "up", &u, 1, NULL, &e) == 0);
+        }
+        CHECK(put_mem(DEFAULT_PROJECT, "xor", &u, "csv", NULL, "0,0,0\n0,1,1\n1,0,1\n1,1,0\n", 24, 0, NULL, NULL, &e) == 0);
         nmz_net_free(net);
         store_sweep(nmzp_now() + 3600);
         CHECK(store_model_file(DEFAULT_PROJECT, "cm", path, sizeof path, &ver, NULL, &e) == 0); /* neither yet */
@@ -564,7 +620,7 @@ static void test_settings_queue(void) {
         user boss = admin;
         CHECK(work_build(av, 3, &u, &net, NULL, &e) == 0);
         store_model_unclaim(DEFAULT_PROJECT, "sm", id);
-        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &boss, "server", net, 1, NULL, NULL, &e) == 0);
+        CHECK(store_put_model(DEFAULT_PROJECT, "sm", &boss, "server", net, 1, NULL, NULL, NULL, &e) == 0);
         nmz_net_free(net);
     }
     CHECK(jobs_start(err, sizeof err) == 0);
@@ -583,9 +639,54 @@ static void test_settings_queue(void) {
     nmzp_buf_free(&b);
     store_shutdown();
     accounts_shutdown();
+    CHECK(plat_remove_tree(base) == 0 && !plat_is_dir(base)); /* the test leaves nothing behind */
+}
+
+/* a text model for the chat sessions */
+static nmz_net *chat_net(void) {
+    char *a[] = {"text", "8", "4:embed", "4", "96:out", "--seed", "1"};
+    nmz_net *net = NULL;
+    return nmz_model_new(7, a, NULL, &net) == NMZ_OK ? net : NULL;
+}
+
+/* chat sessions: the per-user limit, the connection that owns one, one turn at a time, and the three ends
+ * (chat.close, the connection's end, idle_minutes unused) */
+static void test_chat_sessions(void) {
+    char id1[40], id2[40], id3[40];
+    nmz_net *net, *n2;
+    nmz_gen_session *gen;
+    chat_session *s;
+    api_error e;
+    g_srv.cfg.chat_sessions_per_user = 2;
+    g_srv.cfg.chat_idle_minutes = 15;
+    memset(&e, 0, sizeof e);
+    CHECK(chat_open("c1", "ann", chat_net(), "cpu", -1, id1, sizeof id1, &e) == 0 && strlen(id1) == 32);
+    CHECK(chat_open("c1", "ann", chat_net(), "cpu", -1, id2, sizeof id2, &e) == 0 && strcmp(id1, id2));
+    net = chat_net();
+    CHECK(chat_open("c1", "ann", net, "cpu", -1, id3, sizeof id3, &e) != 0 && e.code == NMZP_E_QUOTA_EXCEEDED &&
+          strstr(e.message, "sessions_per_user = 2")); /* the third of one user */
+    nmz_net_free(net);                                  /* still the caller's */
+    CHECK(chat_open("c2", "bob", chat_net(), "cpu", -1, id3, sizeof id3, &e) == 0); /* another user */
+    CHECK(!chat_take(id1, "c2", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND); /* not from another connection */
+    s = chat_take(id1, "c1", &n2, &gen, &e);
+    CHECK(s && n2 && gen && !strcmp(chat_device(s), "cpu") && chat_driver(s) == -1);
+    CHECK(!chat_take(id1, "c1", &n2, &gen, &e) && e.code == NMZP_E_CONFLICT); /* one turn at a time */
+    CHECK(chat_close(id1, "c1", &e) == 0);  /* closed during its turn: freed when the turn ends */
+    if (s) chat_give_back(s);
+    CHECK(!chat_take(id1, "c1", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
+    CHECK(chat_close(id1, "c1", &e) != 0 && e.code == NMZP_E_NOT_FOUND);
+    chat_conn_closed("c2"); /* bob's connection ends: his session with it */
+    CHECK(!chat_take(id3, "c2", &n2, &gen, &e));
+    chat_sweep(nmzp_clock() + 14 * 60.0); /* used less than 15 minutes ago: kept */
+    s = chat_take(id2, "c1", &n2, &gen, &e);
+    CHECK(s != NULL);
+    if (s) chat_give_back(s);
+    chat_sweep(nmzp_clock() + 16 * 60.0); /* unused for 16 minutes: ended */
+    CHECK(!chat_take(id2, "c1", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
 }
 
 int main(void) {
+    test_chat_sessions();
     test_config();
     test_auth();
     test_paths();

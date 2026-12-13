@@ -1,4 +1,4 @@
-/* plat.c — the server's portability layer (DESIGN S26): threads, locks,
+/* plat.c — the server's portability layer (no platform code outside it and service.c): threads, locks,
  * files, signals and the default places of state and configuration, for
  * Windows and POSIX (the Windows service is service.c). */
 #if !defined(_WIN32)
@@ -27,6 +27,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <termios.h>
@@ -183,8 +184,8 @@ static int narrow(const wchar_t *w, char *out, size_t n) {
 
 /* a path for the file API: one whose full form has 240 characters or more gets the extended-length prefix
  * (\\?\, or \\?\UNC\ on a share), so a deep directory does not meet MAX_PATH (260 characters, 248 for a
- * directory): an upload's partial file alone has a name of 100 and more (project+user+name+sha256+size,
- * S43). GetFullPathNameW makes the path absolute with backslashes first, as the prefix needs (it turns
+ * directory): an upload's partial file alone has a name of 100 and more (project+user+name+sha256+size).
+ * GetFullPathNameW makes the path absolute with backslashes first, as the prefix needs (it turns
  * the API's own normalisation off). Shorter paths are passed as they are. */
 static wchar_t *wpath(const char *path) {
     wchar_t *w = wide(path), *full, *out;
@@ -207,7 +208,7 @@ static wchar_t *wpath(const char *path) {
     return w;
 }
 
-/* --- private files on Windows (S60): a protected DACL with three entries, full control for the server's own
+/* --- private files on Windows: a protected DACL with three entries, full control for the server's own
  * account (the process token's user: the service's LocalSystem, or whoever runs it), SYSTEM and
  * Administrators, as `icacls PATH /inheritance:r /grant:r USER:(F) *S-1-5-18:(F) *S-1-5-32-544:(F)`. A
  * directory's entries are inherited by what is created in it. */
@@ -297,17 +298,14 @@ static int win_private(const wchar_t *wp, int is_dir, int *was_open) {
 }
 #endif
 
-/* POSIX: what the server creates is its own (S60): files 0600, directories 0700 (plat_private_init sets the
+/* POSIX: what the server creates is its own: files 0600, directories 0700 (plat_private_init sets the
  * umask, so the library's own writes of models and tables are covered too; a file opened for writing is
  * set to 0600 even when it existed with a wider mode, so a rewrite or an atomic replace keeps it private) */
+#if !defined(_WIN32)
 static void private_fd(FILE *f, const char *mode) {
-#if defined(_WIN32)
-    (void)f;
-    (void)mode;
-#else
     if (f && (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+'))) (void)fchmod(fileno(f), 0600);
-#endif
 }
+#endif
 
 void plat_private_init(void) {
 #if !defined(_WIN32)
@@ -376,7 +374,7 @@ FILE *plat_fopen(const char *path, const char *mode) {
     wchar_t *wp = wpath(path), *wm = wide(mode);
     int made = (mode[0] == 'w' || mode[0] == 'a') && wp && GetFileAttributesW(wp) == INVALID_FILE_ATTRIBUTES;
     FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
-    /* a file this open creates is the server's own (S60), as 0600 is on POSIX; one that existed keeps what it
+    /* a file this open creates is the server's own, as 0600 is on POSIX; one that existed keeps what it
      * has (the start-up's fix made it private) */
     if (f && made) (void)win_private(wp, 0, NULL);
     free(wp);
@@ -392,8 +390,8 @@ FILE *plat_fopen(const char *path, const char *mode) {
 /* plat_fopen for a file that another thread may delete or replace while this one holds it open
  * ("wb", "r+b" or "rb"). POSIX allows that anyway; Windows refuses to delete a file that any
  * handle opened without FILE_SHARE_DELETE (as _wfopen opens every file), so a resumed upload
- * that took a partial file over from a connection still open could not remove it at its end
- * (S43). Opened here, a file can be deleted while held: its name goes (at once on NTFS since
+ * that took a partial file over from a connection still open could not remove it
+ * at its end. Opened here, a file can be deleted while held: its name goes (at once on NTFS since
  * Windows 10 1809, else when the last handle closes) and its bytes when the last handle closes. */
 FILE *plat_fopen_shared(const char *path, const char *mode) {
 #if defined(_WIN32)
@@ -405,7 +403,7 @@ FILE *plat_fopen_shared(const char *path, const char *mode) {
     h = CreateFileW(wp, wr ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                     mode[0] == 'w' ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    /* created now (not an existing file overwritten): the server's own (S60) */
+    /* created now (not an existing file overwritten): the server's own */
     if (h != INVALID_HANDLE_VALUE && mode[0] == 'w' && GetLastError() != ERROR_ALREADY_EXISTS)
         (void)win_private(wp, 0, NULL);
     free(wp);
@@ -483,12 +481,12 @@ static int mkdir1(const char *path) {
     wchar_t *wp = wpath(path);
     BOOL ok = wp ? CreateDirectoryW(wp, NULL) : FALSE;
     DWORD e = GetLastError();
-    /* the server's own (S60), as 0700 is on POSIX: what is made in it inherits the three entries */
+    /* the server's own, as 0700 is on POSIX: what is made in it inherits the three entries */
     if (ok) (void)win_private(wp, 1, NULL);
     free(wp);
     return ok || e == ERROR_ALREADY_EXISTS ? 0 : -1;
 #else
-    return mkdir(path, 0700) == 0 || errno == EEXIST ? 0 : -1; /* the server's own (S60) */
+    return mkdir(path, 0700) == 0 || errno == EEXIST ? 0 : -1; /* the server's own */
 #endif
 }
 
@@ -536,6 +534,60 @@ int plat_rmdir(const char *path) {
 #endif
 }
 
+int plat_remove_tree(const char *path) {
+    char full[1100];
+    int rc = 0;
+#if defined(_WIN32)
+    char pattern[1100], name[600];
+    wchar_t *wp;
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    if (!plat_is_dir(path)) return plat_remove(path);
+    if (plat_join(pattern, sizeof pattern, path, "*") || !(wp = wpath(pattern))) return -1;
+    h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const wchar_t *n = fd.cFileName;
+            if (n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2]))) continue;
+            if (narrow(n, name, sizeof name) || plat_join(full, sizeof full, path, name)) {
+                rc = -1;
+                continue;
+            }
+            /* a link to a directory (a junction) is removed itself, never followed */
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                if (plat_remove_tree(full)) rc = -1;
+            } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? plat_rmdir(full) : plat_remove(full)) {
+                rc = -1;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+#else
+    struct stat st;
+    DIR *d;
+    struct dirent *e;
+    if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return plat_remove(path);
+    if ((d = opendir(path)) != NULL) {
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            if (plat_join(full, sizeof full, path, e->d_name)) {
+                rc = -1;
+                continue;
+            }
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) { /* a symbolic link is removed itself, never followed */
+                if (plat_remove_tree(full)) rc = -1;
+            } else if (plat_remove(full)) {
+                rc = -1;
+            }
+        }
+        closedir(d);
+    }
+#endif
+    return plat_rmdir(path) ? -1 : rc;
+}
+
 int plat_rename_replace(const char *from, const char *to) {
 #if defined(_WIN32)
     wchar_t *wf = wpath(from), *wt = wpath(to);
@@ -568,6 +620,28 @@ long long plat_file_size(const char *path) {
 #endif
     fclose(f);
     return n;
+}
+
+int plat_fseek64(FILE *f, long long offset) {
+#if defined(_WIN32)
+    return _fseeki64(f, offset, SEEK_SET) ? -1 : 0;
+#else
+    return fseeko(f, (off_t)offset, SEEK_SET) ? -1 : 0;
+#endif
+}
+
+long long plat_disk_free(const char *path) {
+#if defined(_WIN32)
+    ULARGE_INTEGER avail = {0}; /* set when ok (MSVC C4701 cannot see that) */
+    wchar_t *w = wpath(path);
+    BOOL ok = w && GetDiskFreeSpaceExW(w, &avail, NULL, NULL);
+    free(w);
+    return ok ? (long long)avail.QuadPart : -1;
+#else
+    struct statvfs st;
+    if (statvfs(path, &st)) return -1;
+    return (long long)st.f_bavail * (long long)st.f_frsize;
+#endif
 }
 
 char *plat_read_file(const char *path, size_t max, size_t *n) {
@@ -626,7 +700,7 @@ int plat_write_file(const char *path, const void *p, size_t n) {
 #endif
     if (!(f = plat_fopen(tmp, "wb"))) return -1;
 #if defined(_WIN32)
-    { /* the replacement is as private as the directory makes it, and no less (S60: tokens, accounts) */
+    { /* the replacement is as private as the directory makes it, and no less (tokens, accounts) */
         wchar_t *wt = wpath(tmp);
         if (wt) (void)win_private(wt, 0, NULL);
         free(wt);
