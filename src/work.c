@@ -1030,17 +1030,18 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
 
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const char *dataset = nmzp_get_str(req, "dataset");
-    long limit = 0;
+    long limit = 0, batch = 0;
     int bad = 0, header = -1, hb, nout = nmz_net_output_size(net), r, c;
     double loss = 0, acc = 0;
     nmz_dataset *ds = NULL;
     nmz_status s;
     get_int(req, "limit", 0, 1000000000L, &limit, e, &bad);
+    get_int(req, "batch", 1, 1000000L, &batch, e, &bad); /* the rows (sequences) of a pass; 0 = the library's */
     if (bad) return -1;
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
     if (!dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" is required");
     if (work_data_ex(net, dataset, (int)limit, header, 0, req, 0, &ds, e)) return -1; /* columns, windows */
-    if ((s = nmz_net_evaluate(net, ds, &loss, &acc)) != NMZ_OK) {
+    if ((s = nmz_net_evaluate_batch(net, ds, (int)batch, &loss, &acc, NULL, NULL)) != NMZ_OK) {
         work_dataset_free(ds);
         return api_lib_fail(e, s, "test");
     }
@@ -1053,7 +1054,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a) */
     if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc)) {
         int *cm = calloc((size_t)nout * nout, sizeof *cm), nc = nmz_net_class_count(net);
-        int bsz = 256, first;
+        int bsz = batch > 0 ? (int)batch : 256, first;
         for (first = 0; cm && first < ds->n_samples; first += bsz) {
             int rows = ds->n_samples - first < bsz ? ds->n_samples - first : bsz, k, shape[NMZ_MAX_RANK + 1], rank = 1;
             const nmz_layer *l0 = nmz_net_layer(net, 0);

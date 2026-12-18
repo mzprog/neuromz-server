@@ -320,6 +320,11 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "job-queue");       /* jobs.pause, jobs.resume, jobs.move; "order", "paused" */
     nmzp_mw_str(w, "job-tags");        /* "tags" in job requests and objects; jobs.list "tag" */
     nmzp_mw_str(w, "val-window-rows"); /* window.val_rows: the validation dataset's window ends */
+    nmzp_mw_str(w, "train-plans");     /* 2.2: jobs.train "stages", "split" (a plan), "labels"; one schedule; stage numbers go on */
+    nmzp_mw_str(w, "train-accumulate"); /* 2.2: --accumulate in "args"; a result's "batch_size", "accumulate" */
+    nmzp_mw_str(w, "train-resume");    /* 2.2: a job resumes from its checkpoint after a restart: "resumed" */
+    nmzp_mw_str(w, "train-sample");    /* 2.2: jobs.train "sample", "sample_length"; a job's "sample"; "sample" events */
+    nmzp_mw_str(w, "test-batch");      /* 2.2: models.test "batch": the passes' rows */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */

@@ -218,6 +218,7 @@ int store_model_claim(const char *project, const char *name, const char *job, ap
 int store_model_handover(const char *project, const char *name, const char *from, const char *to);
 void store_model_unclaim(const char *project, const char *name, const char *job);
 int store_model_exists(const char *project, const char *name);
+int store_model_stage_max(const char *project, const char *model); /* the largest N of its versions MODEL@stageN, 0 */
 /* datasets */
 /* the file at `from` (in the partial folder: an upload, or a dataset made from one) becomes the dataset */
 int store_put_dataset(const char *project, const char *name, const user *u, const char *format, const char *labels,
@@ -468,6 +469,8 @@ int jobs_using_model(const char *project, const char *model, int versions, char 
 void jobs_forget_project(const char *project);
 /* batches */
 /* jobs: the number of jobs about to be submitted to it, 0 = not said; refused whole when they do not fit */
+/* jobs.train with "stages" or "split": a plan of stages (jobs_plan.c) */
+int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batch_create(const char *project, const char *label, long jobs, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batches_json(const char *project, const char *cursor, long limit, nmzp_mw *w, api_error *e);

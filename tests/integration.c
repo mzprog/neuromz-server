@@ -96,6 +96,8 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = "--set";
     argv[a++] = "jobs.max_concurrent=2";
     argv[a++] = "--set";
+    argv[a++] = "jobs.split_rows=50"; /* a plan's parts: 50 rows (t_plans) */
+    argv[a++] = "--set";
     argv[a++] = "network.handshake_timeout_s=2";
     argv[a++] = "--set";
     argv[a++] = "network.idle_timeout_s=10";
@@ -2879,6 +2881,234 @@ static void t_train_updates(void) {
     CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd again");
 }
 
+static const char *str_or(const nmzp_val *v, const char *key, const char *dflt) {
+    const char *s = v ? nmzp_get_str(v, key) : NULL;
+    return s ? s : dflt;
+}
+
+/* a job's epochs as its history has them: each epoch's learning rate, in order (at most max); the count */
+static int epoch_rates(const char *id, double *lr, int max) {
+    req r;
+    nmzp_val *v = NULL;
+    const nmzp_val *h;
+    size_t i;
+    int n = 0;
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    nmzp_mw_kbool(&r.w, "history", 1);
+    if (call(g_admin, &r, &v, NULL) != 0) {
+        nmzp_val_free(v);
+        return 0;
+    }
+    h = nmzp_get(v, "history");
+    for (i = 0; h && i < h->n && n < max; i++)
+        if (nmzp_get_num(h->items[i], "learning_rate", &lr[n])) n++;
+    nmzp_val_free(v);
+    return n;
+}
+
+/* a plan's request: model it-plan trained on it-plan, cut into parts of 50 rows (the server's split_rows here), 2
+ * epochs of 5 updates a stage, warmup over the first quarter of the plan's updates */
+static void plan_req(req *r) {
+    static const char *const args[] = {"--epochs", "2", "--batch", "10", "--lr", "0.2", "--schedule", "warmup-cosine",
+                                       "--warmup", "25%", "--no-shuffle", NULL};
+    int k;
+    begin(r, "jobs.train");
+    nmzp_mw_kstr(&r->w, "model", "it-plan");
+    nmzp_mw_kstr(&r->w, "dataset", "it-plan");
+    nmzp_mw_kbool(&r->w, "split", 1);
+    nmzp_mw_key(&r->w, "args");
+    nmzp_mw_arr(&r->w);
+    for (k = 0; args[k]; k++) nmzp_mw_str(&r->w, args[k]);
+    nmzp_mw_end_arr(&r->w);
+}
+
+/* 2.2.0 (train-plans): a dataset larger than split_rows is cut into parts, trained as a chain of stages (versions
+ * stage1..4, each from the one before: the steps add up) with one learning-rate schedule (the warmup once, then the
+ * rate falls to the last stage's end); a second plan's stages go on at stage5; --accumulate's result */
+static void t_plans(void) {
+    char csv[200 * 24 + 32], id[8][24], name[64];
+    size_t n = 0;
+    int k, rates = 0, falls = 1;
+    double lr[16], rate[8];
+    long long v0 = 0, v1 = 0, st[4], parts = 0, stages = 0;
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    const nmzp_val *plan, *jobs, *items;
+    req r;
+    n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
+    for (k = 0; k < 200; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-plan", "csv", csv, n, NULL), "ok"), "upload it-plan (200 rows)");
+    mc_create("it-plan", "2", "4:tanh", "1:sigmoid", NULL);
+    v = get("models.describe", "name", "it-plan");
+    nmzp_get_int(v, "version", &v0);
+    nmzp_val_free(v);
+    plan_req(&r);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan with split: %s", e.message);
+    plan = nmzp_get(v, "plan");
+    jobs = nmzp_get(v, "jobs");
+    items = nmzp_get(plan, "items");
+    nmzp_get_int(plan, "stages", &stages);
+    nmzp_get_int(nmzp_at(nmzp_get(plan, "datasets"), 0), "parts", &parts);
+    CHECK(stages == 4 && parts == 4 && jobs && jobs->n == 4 && items && items->n == 4 && nmzp_get_str(plan, "batch"),
+          "200 rows cut into %lld parts of 50: %lld stages, a batch", parts, stages);
+    if (!jobs || jobs->n != 4) { /* (nothing to wait for) */
+        nmzp_val_free(v);
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        const nmzp_val *it = nmzp_at(items, (size_t)k);
+        double f = -1, s = -1;
+        snprintf(id[k], sizeof id[k], "%.23s", str_or(nmzp_at(jobs, (size_t)k), "id", ""));
+        snprintf(name, sizeof name, "stage%d", k + 1);
+        nmzp_get_num(it, "schedule_from", &f);
+        nmzp_get_num(it, "schedule_span", &s);
+        CHECK(!strcmp(str_or(it, "label", ""), name) && fabs(f - 0.25 * k) < 1e-9 && fabs(s - 0.25) < 1e-9,
+              "stage %d: %s, its quarter of the schedule from %g (span %g)", k + 1, str_or(it, "label", "?"), f, s);
+        snprintf(name, sizeof name, "it-plan.p%02d", k + 1);
+        CHECK(nmzp_str(nmzp_at(nmzp_get(it, "datasets"), 0)) && !strcmp(nmzp_str(nmzp_at(nmzp_get(it, "datasets"), 0)), name),
+              "stage %d trains on %s", k + 1, name);
+    }
+    nmzp_val_free(v);
+    v = get("datasets.describe", "name", "it-plan.p02");
+    CHECK(v != NULL, "the part it-plan.p02 is a dataset");
+    nmzp_val_free(v);
+    for (k = 0; k < 4; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "stage %d (%s) succeeded", k + 1, id[k]);
+        nmzp_val_free(v);
+        snprintf(name, sizeof name, "it-plan@stage%d", k + 1);
+        st[k] = steps_of(name);
+        lr[0] = lr[1] = 0;
+        rates += epoch_rates(id[k], lr, 16) == 2;
+        rate[2 * k] = lr[0];
+        rate[2 * k + 1] = lr[1];
+    }
+    CHECK(st[0] == 10 && st[1] == 20 && st[2] == 30 && st[3] == 40,
+          "each stage started from the one before: %lld, %lld, %lld, %lld steps (10 a stage)", st[0], st[1], st[2], st[3]);
+    v = get("models.describe", "name", "it-plan");
+    nmzp_get_int(v, "version", &v1);
+    nmzp_val_free(v);
+    CHECK(v1 == v0 + 4, "a version a stage: %lld -> %lld", v0, v1);
+    /* one schedule: the warmup over stage 1 (updates 1-10), then the rate falls at every epoch to the plan's end */
+    for (k = 2; k < 8; k++) falls &= rate[k] < rate[k - 1];
+    CHECK(rates == 4 && rate[0] < rate[1] && falls,
+          "the rate warms up once and falls over the 4 stages: %.4g %.4g | %.4g %.4g | %.4g %.4g | %.4g %.4g", rate[0],
+          rate[1], rate[2], rate[3], rate[4], rate[5], rate[6], rate[7]);
+    /* a second plan on the model: its stages are 5..8, the parts (the same bytes) kept */
+    plan_req(&r);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a second plan: %s", e.message);
+    items = nmzp_get(nmzp_get(v, "plan"), "items");
+    CHECK(items && items->n == 4 && !strcmp(str_or(nmzp_at(items, 0), "label", ""), "stage5") &&
+              !strcmp(str_or(nmzp_at(items, 3), "label", ""), "stage8"),
+          "the second plan's stages go on: %s ... %s", items ? str_or(nmzp_at(items, 0), "label", "?") : "?",
+          items && items->n ? str_or(nmzp_at(items, items->n - 1), "label", "?") : "?");
+    if (!items || items->n != 4) {
+        nmzp_val_free(v);
+        return;
+    }
+    for (k = 0; k < 4; k++) snprintf(id[4 + k], sizeof id[4 + k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
+    nmzp_val_free(v);
+    for (k = 4; k < 8; k++) nmzp_val_free(job_end(id[k]));
+    CHECK(steps_of("it-plan@stage8") == 80 && steps_of("it-plan@stage1") == 10, "stage8 has 80 steps; stage1 is kept");
+    /* --accumulate: the result says the update's batch */
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-plan");
+    nmzp_mw_kstr(&r.w, "dataset", "it-plan.p01");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--batch");
+    nmzp_mw_str(&r.w, "5");
+    nmzp_mw_str(&r.w, "--accumulate");
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id[0], sizeof id[0], "a job with --accumulate 2");
+    v = job_end(id[0]);
+    {
+        long long b = 0, a = 0;
+        nmzp_get_int(nmzp_get(v, "result"), "batch_size", &b);
+        nmzp_get_int(nmzp_get(v, "result"), "accumulate", &a);
+        CHECK(b == 5 && a == 2 && steps_of("it-plan") == 90, "--batch 5 --accumulate 2: the result says %lld x %lld; 10 "
+              "backward passes over 50 rows (5 updates; %lld steps)", b, a, steps_of("it-plan"));
+    }
+    nmzp_val_free(v);
+}
+
+/* 2.2.0 (train-resume): a job running when the server is killed resumes from its checkpoint when it starts again:
+ * the epochs after it, to the same end (the steps of an uninterrupted run); jobs.status says where it went on. The
+ * job queued behind it on the model (a plan's next stage) waits for it, then starts from its weights */
+static void t_train_resume(void) {
+    char csv[3000 * 24], id[24], next[24];
+    size_t n = 0;
+    int k;
+    long long ep = 0, rb = -1, times = 0, epochs = 0;
+    nmzp_val *v;
+    req r;
+    n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
+    for (k = 0; k < 3000; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-res", "csv", csv, n, NULL), "ok"), "upload it-res (3000 rows)");
+    mc_create("it-res", "2", "32:tanh", "1:sigmoid", NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-res");
+    nmzp_mw_kstr(&r.w, "dataset", "it-res");
+    nmzp_mw_kint(&r.w, "checkpoint_every", 1);
+    nmzp_mw_kstr(&r.w, "as", "long"); /* its result, kept while the next job trains the model */
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "40");
+    nmzp_mw_str(&r.w, "--batch");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--target-loss");
+    nmzp_mw_str(&r.w, "0");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id, sizeof id, "a long job with a checkpoint every epoch");
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-res");
+    nmzp_mw_kstr(&r.w, "dataset", "it-res");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--batch");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, next, sizeof next, "a job queued behind it on the model");
+    for (k = 0; k < 1200; k++) { /* its checkpoint at epoch 2 at least */
+        long long ce = 0;
+        v = get("jobs.status", "id", id);
+        nmzp_get_int(nmzp_get(v, "checkpoint"), "epoch", &ce);
+        nmzp_val_free(v);
+        if (ce >= 2) break;
+        nmzp_sleep_ms(50);
+    }
+    proc_kill(&g_proc); /* a crash, in the middle of an epoch */
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again after the kill");
+    v = job_end(id);
+    for (k = 0; k < 10 && v && strcmp(str_or(v, "state", ""), "succeeded"); k++) { /* (60 s each) */
+        nmzp_val_free(v);
+        v = job_end(id);
+    }
+    nmzp_get_int(nmzp_get(v, "resumed"), "epoch", &ep);
+    nmzp_get_int(nmzp_get(v, "resumed"), "batch", &rb);
+    nmzp_get_int(nmzp_get(v, "resumed"), "times", &times);
+    nmzp_get_int(nmzp_get(v, "result"), "epochs", &epochs);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && ep >= 3 && rb == 0 && times == 1 && epochs == 40,
+          "the job resumed from its checkpoint: %s, at epoch %lld (batch %lld, %lld time), %lld epochs in all",
+          v ? str_or(v, "state", "?") : "gone", ep, rb, times, epochs);
+    nmzp_val_free(v);
+    CHECK(steps_of("it-res@long") == 40LL * 3000, "the steps of an uninterrupted run: %lld", steps_of("it-res@long"));
+    v = job_end(next);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && steps_of("it-res") == 41LL * 3000,
+          "the job queued behind it ran after it, from its weights: %s, %lld steps", v ? str_or(v, "state", "?") : "gone",
+          steps_of("it-res"));
+    nmzp_val_free(v);
+}
+
 static void t_structure(void) {
     nmzp_buf full, st, vals;
     nmzp_val *head = NULL;
@@ -4482,6 +4712,8 @@ int main(int argc, char **argv) {
     t_fuzz();
     t_structure();
     t_train_updates();
+    t_plans();
+    t_train_resume();
     t_model_ops();
     t_token_model();
     t_text_rows();

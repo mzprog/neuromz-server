@@ -31,6 +31,7 @@ typedef struct server_config {
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
     int checkpoint_minutes; /* ... and every N minutes during an epoch; 0 = never */
+    int split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
     /* [limits] */
     int max_frame_mb, max_inflight, max_epochs;

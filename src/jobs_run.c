@@ -73,6 +73,41 @@ static int checkpoint_due(const job *j) {
     return j->ckpt_minutes > 0 && nmzp_clock() - j->ckpt_t >= j->ckpt_minutes * 60.0;
 }
 
+/* --sample: the model's continuation of the prime now (between epochs: the training's graphs are recorded again at the
+ * start of the next one, and the generation has a random generator of its own), kept with the job and sent as a
+ * "sample" event. Outside the lock; a failed one is logged and training goes on */
+static void make_sample(job *j, nmz_net *net, int epoch) {
+    nmz_gen_opts g;
+    char *text = NULL;
+    nmz_status s;
+    if (!j->sample_prime) return;
+    g = nmz_net_gen_opts(net); /* the model's temperature and end */
+    g.prime = j->sample_prime;
+    g.length = j->sample_length;
+    g.seed = 1; /* the same draw each time: the texts differ by what the model learned */
+    if ((s = nmz_net_generate(net, &g, &text, NULL)) != NMZ_OK || !text) {
+        log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(nmz_last_error()));
+        free(text);
+        return;
+    }
+    plat_lock(&g_mu);
+    {
+        nmzp_buf b;
+        nmzp_mw w;
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_kint(&w, "epoch", epoch);
+        nmzp_mw_kstr(&w, "text", text);
+        nmzp_mw_end_map(&w);
+        if (!nmzp_mw_done(&w)) push_event(j, "sample", b.data, b.len);
+        nmzp_buf_free(&b);
+    }
+    add_sample(j, epoch, text);
+    write_job(j);
+    plat_unlock(&g_mu);
+}
+
 static void set_phase(job *j, const char *phase) { /* lock held */
     if (strcmp(j->phase, phase)) {
         snprintf(j->phase, sizeof j->phase, "%s", phase);
@@ -124,6 +159,7 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     nmzp_buf_free(&b);
     if (!stop && ((j->ckpt_every > 0 && info->epoch % j->ckpt_every == 0) || checkpoint_due(j)))
         checkpoint(j, info->epoch, j->batches);
+    if (!stop && !j->stage_n && j->run_net) make_sample(j, j->run_net, info->epoch); /* plain training: each epoch's */
     return stop;
 }
 
@@ -614,7 +650,22 @@ void run_job(job *j) {
         nmz_backend_thread_peak_reset(); /* the job's GPU memory peak counts from here */
     }
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
-    if (kept && kept_version == version && !strcmp(j->type, "train")) { /* the file is still the net it saved */
+    if (j->resume_epoch > 0) { /* resumed after a restart: the net of its checkpoint, the run goes on from there */
+        char ver[100], cstorage[8];
+        long cv;
+        api_error ce;
+        memset(&ce, 0, sizeof ce);
+        snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
+        if (store_model_file(j->project, ver, path, sizeof path, &cv, cstorage, &ce)) { /* gone since: from the start */
+            log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote("its checkpoint is gone: it runs from the start"));
+            plat_lock(&g_mu);
+            j->resume_epoch = 0;
+            j->resume_batch = 0;
+            plat_unlock(&g_mu);
+            if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
+        }
+    }
+    if (kept && kept_version == version && !strcmp(j->type, "train") && !j->resume_epoch) { /* the file is still the net it saved */
         char msg[160];
         net = kept;
         kept = NULL;
@@ -663,6 +714,14 @@ void run_job(job *j) {
     }
     o = *nmz_net_train_config(net);
     if (work_options(req, &o, &e)) goto failed;
+    if (j->sample_prime && (!nmz_net_is_sequence(net) || (!nmz_net_vocab(net) && !nmz_net_tokenizer(net)))) {
+        api_fail(&e, NMZP_E_INVALID_ARGUMENT, "sample: %s is not a text model (it has no vocabulary to write with)", j->model);
+        goto failed;
+    }
+    o.schedule_from = (float)j->sched_from; /* a stage of a plan: its share of the plan's one schedule */
+    o.schedule_span = (float)j->sched_span;
+    o.resume_epoch = j->resume_epoch; /* resumed: where it goes on */
+    o.resume_batch = j->resume_batch;
     max_epochs = settings_int(j->project, j->owner, SET_MAX_EPOCHS);
     if (o.max_epochs > max_epochs) {
         api_fail(&e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", o.max_epochs,
@@ -762,12 +821,18 @@ void run_job(job *j) {
          * rate and warm-up worked out from the run's rate and updates), as the library will train */
         long per_epoch = nmz_train_batches(&o, (const nmz_dataset *const *)parts, n_parts, vds);
         nmz_train_opts run = o;
-        nmz_train_resolve(&run, per_epoch * o.max_epochs);
+        nmz_train_resolve(&run, nmz_train_schedule_updates(&o, per_epoch));
         nmz_train_describe(&run, cfg, sizeof cfg);
         plat_lock(&g_mu);
         snprintf(j->config, sizeof j->config, "%s", cfg);
         if (per_epoch > 0) j->batches = (int)per_epoch;
         j->epochs = o.max_epochs;
+        j->run_batch = o.batch_size;
+        j->run_accumulate = o.accumulate > 1 ? o.accumulate : 1;
+        if (j->resume_epoch > 0) { /* the batches before the checkpoint count as done */
+            j->batches_done = (long long)(j->resume_epoch - 1) * j->batches + j->resume_batch;
+            j->epoch = j->resume_epoch - 1;
+        }
         j->target_loss = o.target_loss;
         j->model_version = version; /* what a resume after a restart checks */
         plat_unlock(&g_mu);
@@ -819,6 +884,7 @@ void run_job(job *j) {
     }
     if (on_gpu) /* this job's own: its thread's tensors at most (the library's per-thread peak), not the server's peak since it started */
         j->gpu_peak_mb = (double)nmz_backend_thread_peak() / 1048576.0;
+    if (j->stage_n && res.epochs > 0) make_sample(j, net, res.epochs); /* a stage: one sample, at its end */
     /* where the result goes (PROTOCOL.md §14): the trained weights replace the model's, as its new version, so the
      * job queued after it on the model starts from them. "save": "server" keeps a client model in the store from
      * now on; "client" leaves the model where it is */

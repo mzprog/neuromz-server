@@ -9,6 +9,8 @@ speaks has its own number (protocol 1,
 
 ### Changed
 
+- A job interrupted by a stop or a crash goes on from its checkpoint, not
+  from its start (`jobs.retry` still runs it from the start).
 - Training always updates the model it trains, as a new version, whatever
   `save` says: no more `NAME.jID` copies, and a plan of stages on a stored
   model with `save=client` chains. `output_model` trains a copy.
@@ -16,6 +18,17 @@ speaks has its own number (protocol 1,
 
 ### Added
 
+- Training plans (`train-plans`): `jobs.train` `stages` and `split`. Data
+  larger than `jobs.split_mb` (10) or `jobs.split_rows` (10000) is cut into
+  parts (`NAME.p01` ...) and trained as a chain of stages, one batch; the
+  stages share one learning-rate schedule; stage numbers go on from the
+  model's last `@stageN`.
+- A training job running when the server stops resumes from its checkpoint
+  when it starts again (`resumed` in the job).
+- `--accumulate N`; a training result's `batch_size` and `accumulate`.
+- `jobs.train` `sample`: a short continuation after each epoch, kept with
+  the job and sent as `sample` events.
+- `models.test` `batch`: the rows evaluated in a pass.
 - A running job's phase: training, evaluating, validating, saving.
 - Checkpoints every `jobs.checkpoint_minutes` (default 30), also within an
   epoch.
@@ -24,6 +37,9 @@ speaks has its own number (protocol 1,
 
 ### Fixed
 
+- After a restart, a job that was running takes its model back before the
+  jobs queued behind it: the next stage of a plan could take it first, run
+  on the older weights, and leave the interrupted one for `jobs.retry`.
 - A failed or cancelled GPU job gives its device memory back.
 - The memory pre-check counts data kept on the device.
 

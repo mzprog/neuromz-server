@@ -685,6 +685,25 @@ void store_models_json(const char *project, const char *cursor, long limit, nmzp
     free(names);
 }
 
+int store_model_stage_max(const char *project, const char *model) {
+    mrec *m;
+    size_t n = strlen(model);
+    int best = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) {
+        const char *v = m->name + n + 6, *p;
+        long k;
+        if (strcmp(m->project, project) || strncmp(m->name, model, n) || strncmp(m->name + n, "@stage", 6) || !*v) continue;
+        for (p = v; *p >= '0' && *p <= '9'; p++) {
+        }
+        if (*p || p - v > 6) continue;
+        k = strtol(v, NULL, 10);
+        if (k > best) best = (int)k;
+    }
+    plat_unlock(&g_mu);
+    return best;
+}
+
 int store_model_exists(const char *project, const char *name) {
     int r;
     plat_lock(&g_mu);

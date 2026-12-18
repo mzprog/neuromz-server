@@ -133,6 +133,33 @@ int sets_sha(const char *project, char (*sets)[65], int n, char out[65]) {
     return 0;
 }
 
+/* the stage of a plan and the sample a job's request asks for (submit, load) */
+void job_extras(job *j, const nmzp_val *req) {
+    { /* a stage of a plan: its place and its share of the plan's schedule (checked at the submission) */
+        const nmzp_val *st = req ? nmzp_get(req, "stage") : NULL;
+        long long k = 0, n = 0;
+        double f = 0, sp = 0;
+        j->stage_k = j->stage_n = 0;
+        j->sched_from = j->sched_span = 0;
+        if (st && nmzp_get_int(st, "k", &k) && nmzp_get_int(st, "n", &n) && k >= 1 && k <= n && n <= 100000) {
+            j->stage_k = (int)k;
+            j->stage_n = (int)n;
+            if (nmzp_get_num(st, "schedule_from", &f) && nmzp_get_num(st, "schedule_span", &sp) && f >= 0 && sp > 0 &&
+                f + sp <= 1.000001) {
+                j->sched_from = f;
+                j->sched_span = sp;
+            }
+        }
+    }
+    { /* --sample (a training job's) */
+        const char *sm = req && !strcmp(j->type, "train") ? nmzp_get_str(req, "sample") : NULL;
+        long long sl = 0;
+        free(j->sample_prime);
+        j->sample_prime = sm ? job_strdup(sm) : NULL;
+        j->sample_length = req && nmzp_get_int(req, "sample_length", &sl) && sl > 0 ? (int)sl : JOB_SAMPLE_LENGTH;
+    }
+}
+
 /* the datasets and normalize_from of a job from its request (submit, load) */
 void fill_from_body(job *j) {
     nmzp_val *req = nmzp_decode(j->body, j->body_n, NULL, 0);
@@ -148,6 +175,7 @@ void fill_from_body(job *j) {
     if (req && request_vsets(req, &j->vsets, &j->n_vsets, &e) != 0) j->n_vsets = 0;
     nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
     snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && nmzp_name_valid(nf) ? nf : "");
+    job_extras(j, req);
     nmzp_val_free(req);
 }
 
@@ -176,6 +204,27 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kint(&w, "checkpoint_epoch", j->ckpt_epoch);
     nmzp_jw_kint(&w, "checkpoint_minutes", j->ckpt_minutes);
     nmzp_jw_kint(&w, "checkpoint_batch", j->ckpt_batch);
+    if (j->resumes) { /* resumed from its checkpoint after a restart */
+        nmzp_jw_kint(&w, "resumes", j->resumes);
+        nmzp_jw_kint(&w, "resume_epoch", j->resume_epoch);
+        nmzp_jw_kint(&w, "resume_batch", j->resume_batch);
+    }
+    if (j->n_samples) {
+        int k;
+        nmzp_jw_key(&w, "samples");
+        nmzp_jw_arr(&w);
+        for (k = 0; k < j->n_samples; k++) {
+            nmzp_jw_obj(&w);
+            nmzp_jw_kint(&w, "epoch", j->samples[k].epoch);
+            nmzp_jw_kstr(&w, "text", j->samples[k].text);
+            nmzp_jw_end_obj(&w);
+        }
+        nmzp_jw_end_arr(&w);
+    }
+    if (j->run_batch) {
+        nmzp_jw_kint(&w, "run_batch", j->run_batch);
+        nmzp_jw_kint(&w, "run_accumulate", j->run_accumulate);
+    }
     if (j->warned) { /* the collapse check's warning */
         nmzp_jw_kint(&w, "warned", j->warned);
         nmzp_jw_kint(&w, "warn_dead_units", j->wd_units);
