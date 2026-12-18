@@ -341,6 +341,7 @@ void dcache_shutdown(void);
 
 /* the project this thread looks datasets up in (a request's, a job's) */
 void work_project(const char *project);
+void work_abort(const volatile int *flag); /* this thread's request's ABORT flag (NULL: none): generation stops on it */
 /* nmz_model_new for the server: explanation lines into w (an array) */
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e);
 int work_load(const char *path, nmz_net **out, api_error *e);
@@ -393,7 +394,7 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         api_error *e);
+                         int *window, api_error *e); /* *window: nmz_gen_window's, before the first piece */
 /* chat.turn: one answer of a chat session, each piece to on_text as it is produced; *reused: positions of the
  * prime taken from the session's cache, *cached: positions it holds after */
 int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
@@ -437,6 +438,10 @@ int jobs_start(char *err, size_t errn); /* loads the queue from [jobs] dir; afte
 void jobs_stop(void);                   /* running jobs are interrupted (resumed after the restart) */
 /* validate and queue in project; the job object into w */
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
+void jobs_model_gone(const char *project, const char *model);
+void jobs_model_renamed(const char *project, const char *model, const char *to);
+int api_copy_model(const char *project, const char *from, const char *to, const user *u, const char *storage, int replace,
+                   const char *sha, api_error *e);
 /* train, predict or importance: the same queue, devices and limits */
 int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
                      api_error *e);

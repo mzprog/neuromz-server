@@ -174,6 +174,8 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kbool(&w, "paused", j->paused);
     nmzp_jw_kint(&w, "checkpoint_every", j->ckpt_every);
     nmzp_jw_kint(&w, "checkpoint_epoch", j->ckpt_epoch);
+    nmzp_jw_kint(&w, "checkpoint_minutes", j->ckpt_minutes);
+    nmzp_jw_kint(&w, "checkpoint_batch", j->ckpt_batch);
     if (j->warned) { /* the collapse check's warning */
         nmzp_jw_kint(&w, "warned", j->warned);
         nmzp_jw_kint(&w, "warn_dead_units", j->wd_units);
@@ -190,6 +192,8 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kbool(&w, "owner_legacy", j->owner_legacy);
     nmzp_jw_kstr(&w, "state", k_state[j->state]);
     nmzp_jw_kstr(&w, "model", j->model);
+    nmzp_jw_kstr(&w, "from_model", j->from_model);
+    nmzp_jw_kbool(&w, "model_gone", j->model_gone);
     nmzp_jw_kstr(&w, "dataset", j->dataset);
     nmzp_jw_kstr(&w, "validation", j->validation);
     nmzp_jw_kstr(&w, "dataset_sha", j->dataset_sha);

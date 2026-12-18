@@ -34,6 +34,16 @@ static NMZS_TLS char t_project[65] = DEFAULT_PROJECT;
 
 void work_project(const char *project) { snprintf(t_project, sizeof t_project, "%s", project ? project : DEFAULT_PROJECT); }
 
+/* this thread's request's ABORT (or its connection closing): a generation stops at its next step */
+static NMZS_TLS const volatile int *t_abort;
+
+void work_abort(const volatile int *flag) { t_abort = flag; }
+
+static int gen_aborted(void *arg) {
+    (void)arg;
+    return t_abort && *t_abort;
+}
+
 /* --data NAME: a text dataset on this server */
 static int data_path(const char *name, char *path, size_t n, char *err, size_t errn, void *ud) {
     char format[16];
@@ -607,6 +617,9 @@ void work_gpu_note(const char *after, int always) {
 
 void work_device_done(void) {
     int was_on_gpu = t_on_gpu;
+    /* this thread's state on the device goes back to the pool (its memory too, when a check runs short): a worker
+     * or a connection's thread lives on, and would otherwise hold its largest run's buffers until the release */
+    nmz_backend_thread_release(0);
     nmz_backend_select_thread(NULL);
     nmz_gpu_driver_set_thread(-1); /* the server's GPU driver again */
     if (t_on_gpu) {
@@ -1112,6 +1125,7 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
     int bad = 0, b;
     const nmzp_val *sv = nmzp_get(req, "stop"), *ev = nmzp_get(req, "end");
     *g = nmz_net_gen_opts(net); /* the model's length, temperature (0.7) and end */
+    g->on_step = gen_aborted;
     *count = 0;
     *seed = 1;
     *length_set = 0;
@@ -1170,7 +1184,7 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
 
 /* models.generate_stream: one running text, each piece to on_text as it is produced */
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         api_error *e) {
+                         int *window, api_error *e) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];
     const nmz_vocab *v = nmz_net_vocab(net);
@@ -1182,6 +1196,7 @@ int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void 
     if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
     if (v && v->items) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "streaming is for running text, not a model of items");
     if (count > 1) return api_fail(e, NMZP_E_BAD_REQUEST, "streaming is for one text (count 1)");
+    *window = nmz_gen_window(net, &g); /* the stream's head says so, before the text */
     g.seed = seed;
     g.on_text = on_text;
     g.user = arg;
@@ -1242,6 +1257,7 @@ int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     uint64_t seed = 1;
     if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
     if (nmzp_get_bool(req, "new_only", &b)) new_only = b;
+    if (nmz_gen_window(net, &g)) nmzp_mw_kint(w, "window", nmz_gen_window(net, &g)); /* the text slides past it */
     if (dataset) {
         char format[16];
         if (store_dataset_files(t_project, dataset, data_file, sizeof data_file, format, sizeof format, NULL, 0, e)) return -1;
@@ -1292,7 +1308,7 @@ int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
             if (rows > 1024) rows = 1024;
             if (rows > count * 50 - attempts) rows = (int)count * 50 - attempts;
             g.seed = seed + (uint64_t)attempts;
-            if (!(outs = calloc((size_t)rows, sizeof *outs))) break;
+            if (gen_aborted(NULL) || !(outs = calloc((size_t)rows, sizeof *outs))) break;
             if ((s = nmz_net_generate_batch(net, &g, rows, outs, NULL)) != NMZ_OK) {
                 free(outs);
                 for (k = 0; k < made; k++) free(seen[k]);

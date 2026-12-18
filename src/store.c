@@ -906,7 +906,7 @@ int store_put_model_file(const char *project, const char *name, const user *u, c
     return put_model(project, name, u, storage, structure, from, replace, NULL, upload_sha, created, e);
 }
 
-/* the job that made a model under another name (save=client: NAME.jID) */
+/* the job that wrote a model's current version */
 void store_model_set_job(const char *project, const char *name, const char *job) {
     mrec *m;
     plat_lock(&g_mu);

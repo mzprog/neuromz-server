@@ -313,6 +313,10 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "importance-partial"); /* jobs.importance sample, targets_ci95, a cancel's repeats */
     nmzp_mw_str(w, "storage");         /* storage.usage; datasets.list "sha256"; nothing deleted by default */
     nmzp_mw_str(w, "job-metrics");     /* checkpoint_every, "checkpoint"; val_auc in epoch events; jobs.status history */
+    nmzp_mw_str(w, "train-updates");   /* 2.2: jobs.train always updates its model (save "client" too: no NAME.jID);
+                                        * "output_model" trains a copy; a job's "from_model", "model_gone" */
+    nmzp_mw_str(w, "job-phases");      /* 2.2: a running job's progress and batch events: "phase", "phase_done" */
+    nmzp_mw_str(w, "checkpoint-minutes"); /* 2.2: jobs.train "checkpoint_minutes" (within an epoch too); "checkpoint" "batch" */
     nmzp_mw_str(w, "job-queue");       /* jobs.pause, jobs.resume, jobs.move; "order", "paused" */
     nmzp_mw_str(w, "job-tags");        /* "tags" in job requests and objects; jobs.list "tag" */
     nmzp_mw_str(w, "val-window-rows"); /* window.val_rows: the validation dataset's window ends */
@@ -609,6 +613,7 @@ static int op_create(request *rq, nmzp_mw *w, api_error *e) {
     if (work_build(av, ac, &rq->u, &net, &lw, e) ||
         store_put_model(proj, name, &rq->u, save, net, overwrite ? 1 : 0, NULL, NULL, &created, e))
         goto out;
+    if (!created) jobs_model_gone(proj, name); /* a new model in the old one's place: the old one's jobs are not its */
     nmzp_mw_end_arr(&lw);
     nmzp_mw_map(w);
     nmzp_mw_key(w, "model");
@@ -645,13 +650,34 @@ static int op_describe(request *rq, nmzp_mw *w, api_error *e) {
     return store_model_json(proj, name, 1, w, e);
 }
 
+/* model `to` as a copy of model (or version) `from`: its file as it is (weights, optimizer state, settings), kept
+ * as `storage`; replace and sha as store_put_model_file's */
+int api_copy_model(const char *project, const char *from, const char *to, const user *u, const char *storage, int replace,
+                   const char *sha, api_error *e) {
+    char path[CFG_PATH], copy[CFG_PATH];
+    nmz_net *net = NULL;
+    int r = -1;
+    if (store_model_file(project, from, path, sizeof path, NULL, NULL, e) || work_load_structure(path, &net, e)) goto out;
+    if (temp_path(copy, sizeof copy, "copy") || nmz_file_copy(path, copy, 0) != NMZ_OK) {
+        api_fail(e, NMZP_E_INTERNAL, "cannot copy the model %s: %s", from, nmz_last_error());
+        goto out;
+    }
+    if (store_put_model_file(project, to, u, storage, copy, net, replace, sha, NULL, e)) {
+        plat_remove(copy);
+        goto out;
+    }
+    r = 0;
+out:
+    nmz_net_free(net);
+    return r;
+}
+
 /* NAME deletes the model and its saved versions, NAME@LABEL one version, latest only the current NAME,
  * which then continues from its newest version (that version's content, writable; the version stays) */
 static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
     const char *name;
-    char proj[65], job[24], ver[65], storage[8], sha[65], vjob[24], path[CFG_PATH];
-    int latest = 0, versions, r = -1;
-    nmz_net *net = NULL;
+    char proj[65], job[24], ver[65], storage[8], sha[65], vjob[24];
+    int latest = 0, versions;
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) || flag_arg(rq, "latest", &latest, e))
         return -1;
     versions = !strchr(name, '@') && !latest;
@@ -665,6 +691,7 @@ static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
         nmzp_mw_key(w, "deleted");
         if (store_delete_model(proj, name, &rq->u, versions, w, e)) return -1;
         nmzp_mw_end_map(w);
+        jobs_model_gone(proj, name);
     } else {
         if (store_newest_version(proj, name, ver, sizeof ver, storage, sha, vjob, e)) return -1;
         if (!ver[0]) { /* no version left: the model goes */
@@ -672,19 +699,9 @@ static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
             nmzp_mw_key(w, "deleted");
             if (store_delete_model(proj, name, &rq->u, 0, w, e)) return -1;
             nmzp_mw_end_map(w);
+            jobs_model_gone(proj, name);
         } else {
-            char copy[CFG_PATH];
-            nmz_status cs;
-            if (store_model_file(proj, ver, path, sizeof path, NULL, NULL, e) || work_load_structure(path, &net, e))
-                goto out;
-            if (temp_path(copy, sizeof copy, "restore") || (cs = nmz_file_copy(path, copy, 0)) != NMZ_OK) {
-                api_fail(e, NMZP_E_INTERNAL, "cannot copy the version %s: %s", ver, nmz_last_error());
-                goto out;
-            }
-            if (store_put_model_file(proj, name, &rq->u, storage, copy, net, 1, sha[0] ? sha : NULL, NULL, e)) {
-                plat_remove(copy);
-                goto out;
-            }
+            if (api_copy_model(proj, ver, name, &rq->u, storage, 1, sha[0] ? sha : NULL, e)) return -1;
             if (vjob[0]) store_model_set_job(proj, name, vjob); /* made by the job that made the version */
             nmzp_mw_map(w);
             nmzp_mw_key(w, "deleted");
@@ -699,10 +716,7 @@ static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
     if (rq->u.perms & PERM_ADMIN)
         audit_line("model_deleted", "by=%s project=%s model=%s%s", log_quote(rq->u.name), proj, name,
                    latest ? " latest=true" : versions ? " versions=true" : "");
-    r = 0;
-out:
-    nmz_net_free(net);
-    return r;
+    return 0;
 }
 
 /* models.rename: a model and every saved version of it (NAME@LABEL: NEW@LABEL), stored where "save" says (the
@@ -723,6 +737,7 @@ static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_map(w);
     nmzp_mw_key(w, "renamed");
     if (store_rename_model(proj, name, to, &rq->u, save, w, e)) return -1;
+    jobs_model_renamed(proj, name, to); /* its jobs go with it */
     nmzp_mw_key(w, "model");
     if (store_model_json(proj, to, 0, w, e)) nmzp_mw_nil(w); /* deleted meanwhile */
     nmzp_mw_end_map(w);
@@ -1008,6 +1023,7 @@ typedef struct gen_stream {
     char used[8];
     const mcache_ref *ref;
     int chat, reused, cached; /* a chat turn: END says what the session's cache gave and holds */
+    int window;               /* the window the text slides past (nmz_gen_window), in the head; 0 none */
 } gen_stream;
 
 static int gen_head(gen_stream *gs) {
@@ -1019,6 +1035,7 @@ static int gen_head(gen_stream *gs) {
     nmzp_mw_map(&w);
     nmzp_mw_kstr(&w, "kind", "text");
     nmzp_mw_kstr(&w, "device", gs->used);
+    if (gs->window) nmzp_mw_kint(&w, "window", gs->window);
     if (gs->ref) cache_fields(&w, gs->ref);
     nmzp_mw_end_map(&w);
     r = conn_send(gs->rq->conn, NMZP_RESPONSE, NMZP_MORE, gs->rq->id, head.data, head.len);
@@ -1043,20 +1060,17 @@ static int gen_piece(void *arg, const char *p, size_t n) {
     return 0;
 }
 
-/* after the generation (failed: it returned an error): END {size, sha256[, reused, cached]}, or the error when
- * nothing was sent yet. 0 sent, 1 an error to answer, -1 the stream stops here */
+/* after the generation (failed: it returned an error): END {size, sha256[, reused, cached]}, or the error (also
+ * after the head and some text: an ERROR ends a stream). 0 sent, 1 an error to answer, -1 the connection is gone */
 static int gen_finish(gen_stream *gs, int failed, api_error *e) {
     request *rq = gs->rq;
     unsigned char digest[32];
     nmzp_buf end;
     nmzp_mw w;
     int r;
-    if (failed) return gs->started ? -1 : 1; /* after the head, END cannot be sent truthfully */
-    if (gs->gone) return -1;
-    if (rq->abort) {
-        api_fail(e, NMZP_E_CANCELLED, "the generation was aborted");
-        return gs->started ? -1 : 1; /* after the head, an ERROR cannot follow its stream: the client aborted anyway */
-    }
+    if (gs->gone) return -1; /* the connection is gone: nothing more can be sent */
+    if (rq->abort) api_fail(e, NMZP_E_CANCELLED, "the generation was aborted");
+    if (failed || rq->abort) return 1; /* the ERROR ends the stream, after its head too (§7.4): the client reads to it */
     if (!gs->started && gen_head(gs)) return -1;
     nmzp_sha256_final(&gs->sha, digest);
     nmzp_buf_init(&end);
@@ -1096,7 +1110,7 @@ static int op_generate_stream(request *rq, api_error *e) {
     work_device_keep(keep);
     if (!mcache_load(proj, name, path, stamp, gs.used, &net, &ref, e)) {
         gs.ref = &ref;
-        r = gen_finish(&gs, work_generate_stream(net, rq->args, gen_piece, &gs, e) != 0, e);
+        r = gen_finish(&gs, work_generate_stream(net, rq->args, gen_piece, &gs, &gs.window, e) != 0, e);
         /* a generation the client stopped ended cleanly (the library resets the net): the net stays usable */
         mcache_done(&ref, net, keep, r == 0 || rq->abort || gs.gone || (!gs.started && request_error(e)));
     }
@@ -2424,6 +2438,7 @@ void api_run(request *rq) {
     nmzp_buf_init(&out);
     nmzp_mw_init(&w, &out);
     if (ref) nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE); /* this request only: other threads keep theirs */
+    work_abort(&rq->abort);
     if (!o) {
         api_fail(&e, NMZP_E_UNKNOWN_OPERATION, "no operation '%s'", rq->op);
     } else if (o->stream) {
@@ -2461,6 +2476,7 @@ void api_run(request *rq) {
         api_fail(&e, NMZP_E_INTERNAL, "the operation failed without saying why");
     }
     if (ref) nmz_cpu_kernels_set_thread(-1);
+    work_abort(NULL);
     if (!done && !gone) conn_send_error(rq->conn, rq->id, &e);
     log_line(e.code && e.code >= 500 && e.code < 600 && e.code != NMZP_E_UNAVAILABLE ? LOG_ERROR : LOG_INFO, "request",
              "session=%s id=%lu user=%s op=%s result=%s bytes=%lu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,

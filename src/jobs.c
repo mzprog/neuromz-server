@@ -160,6 +160,16 @@ void warning_objects(const job *j, int bits, nmzp_mw *w) {
     nmzp_mw_end_arr(w);
 }
 
+/* a running training job's phase: "phase" (training, evaluating, validating, saving) and, while it measures,
+ * "phase_done" of "phase_total" samples (lock held) */
+void job_phase(const job *j, nmzp_mw *w) {
+    nmzp_mw_kstr(w, "phase", j->phase);
+    if (!strcmp(j->phase, "evaluating") || !strcmp(j->phase, "validating")) {
+        nmzp_mw_kint(w, "phase_done", j->ph_done);
+        nmzp_mw_kint(w, "phase_total", j->ph_total);
+    }
+}
+
 void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "id", j->id);
@@ -189,6 +199,8 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_end_arr(w);
     nmzp_mw_kstr(w, "owner", j->owner);
     nmzp_mw_kstr(w, "model", j->model);
+    if (j->from_model[0]) nmzp_mw_kstr(w, "from_model", j->from_model); /* output_model: copied from this one */
+    if (j->model_gone) nmzp_mw_kbool(w, "model_gone", 1); /* the model it ran on is gone: not the one of that name now */
     nmzp_mw_kstr(w, "dataset", j->dataset);
     if (j->n_sets > 1) { /* a multi-file run: every dataset, in order */
         int k;
@@ -230,6 +242,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_map(w);
         nmzp_mw_kstr(w, "model", v);
         nmzp_mw_kint(w, "epoch", j->ckpt_epoch);
+        nmzp_mw_kint(w, "batch", j->ckpt_batch); /* the batches of that epoch it holds (all of them: its end) */
         nmzp_mw_end_map(w);
     }
     if (WAITING(j)) {
@@ -253,6 +266,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         num_or_null(w, "val_accuracy", j->vacc, j->epoch > 0);
         nmzp_mw_kfloat(w, "learning_rate", j->lr);
         nmzp_mw_kfloat(w, "elapsed_s", WORKING(j) ? nmzp_clock() - j->t0 : j->elapsed);
+        if (j->state == J_RUNNING && j->phase[0]) job_phase(j, w);
         nmzp_mw_end_map(w);
     } else {
         nmzp_mw_nil(w);
@@ -738,6 +752,7 @@ static void load_job(const char *file, void *ud) {
     S(as, "as");
     S(owner, "owner");
     S(model, "model");
+    S(from_model, "from_model");
     S(dataset, "dataset");
     S(validation, "validation");
     S(dataset_sha, "dataset_sha");
@@ -756,6 +771,8 @@ static void load_job(const char *file, void *ud) {
     N(order, "order", double);
     N(ckpt_every, "checkpoint_every", int);
     N(ckpt_epoch, "checkpoint_epoch", int);
+    N(ckpt_minutes, "checkpoint_minutes", int);
+    N(ckpt_batch, "checkpoint_batch", int);
     N(warned, "warned", int);
     N(wd_units, "warn_dead_units", int);
     N(wd_relu, "warn_relu_units", int);
@@ -788,6 +805,9 @@ static void load_job(const char *file, void *ud) {
         b = 0;
         nmzp_json_get_bool(o, "pending_resume", &b);
         j->pending_resume = b;
+        b = 0;
+        nmzp_json_get_bool(o, "model_gone", &b);
+        j->model_gone = b;
     }
     j->loss = nmzp_json_get_num(o, "loss", &d) ? d : NAN;
     j->acc = nmzp_json_get_num(o, "accuracy", &d) ? d : NAN;
@@ -1119,6 +1139,31 @@ int jobs_using_model(const char *project, const char *model, int versions, char 
     return found;
 }
 
+/* model NAME of the project is gone (deleted, or a new model took its name): its finished jobs say so, and are not
+ * the jobs of a model of that name made later (status MODEL) */
+void jobs_model_gone(const char *project, const char *model) {
+    job *j;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next)
+        if (!j->model_gone && !strcmp(j->project, project) && !strcmp(j->model, model) && !WAITING(j) && !WORKING(j)) {
+            j->model_gone = 1;
+            write_job(j);
+        }
+    plat_unlock(&g_mu);
+}
+
+/* model NAME of the project is called TO now: its jobs go with it */
+void jobs_model_renamed(const char *project, const char *model, const char *to) {
+    job *j;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next)
+        if (!j->model_gone && !strcmp(j->project, project) && !strcmp(j->model, model) && !WAITING(j) && !WORKING(j)) {
+            snprintf(j->model, sizeof j->model, "%s", to);
+            write_job(j);
+        }
+    plat_unlock(&g_mu);
+}
+
 void jobs_forget_project(const char *project) {
     job **pp;
     batch **pb;
@@ -1278,6 +1323,13 @@ static int place(job *j, int *state, api_error *e) {
     return 0;
 }
 
+/* the copy a job was to train (output_model), when the job was refused after all */
+static void undo_copy(const char *project, const char *into, const user *u) {
+    api_error ue;
+    memset(&ue, 0, sizeof ue);
+    (void)store_delete_model(project, into, u, 1, NULL, &ue);
+}
+
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e) {
     return jobs_submit_type(project, "train", req, u, w, e);
 }
@@ -1298,10 +1350,20 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     long max_epochs;
     char tags[104] = "";
     const char *as = nmzp_get_str(req, "as");
+    const char *into = nmzp_get_str(req, "output_model"); /* trains a copy of the model, named this */
+    int copied = 0;
     if (!model) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" and \"dataset\" are required");
-    if (train && strchr(model, '@'))
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only; train the model itself", model);
-    if (as && (!train || !nmzp_name_valid(as) || strlen(as) > 24 || strlen(model) + 1 + strlen(as) > 64))
+    if (into && (!train || !store_model_name_valid(into) || strchr(into, '@')))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"output_model\" names the new model a training job trains (a model's "
+                        "name, not a saved version)");
+    if (into && !strcmp(into, model))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"output_model\" is %s itself: leave it out to train %s", model, model);
+    if (into && store_model_exists(project, into))
+        return api_fail(e, NMZP_E_CONFLICT, "model %s exists: name a new model, or train %s itself", into, into);
+    if (train && !into && strchr(model, '@'))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only; train the model itself, or a "
+                        "copy of it (output_model)", model);
+    if (as && (!train || !nmzp_name_valid(as) || strlen(as) > 24 || strlen(into ? into : model) + 1 + strlen(as) > 64))
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"as\" names the version a training job saves (a name of up to 24 "
                         "characters; the model's name, @ and it at most 64)");
     { /* "tags", at most 4 names (a name's rules, up to 24 characters) */
@@ -1310,6 +1372,9 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         if (nmzp_get(req, "checkpoint_every") &&
             (!train || !nmzp_get_int(req, "checkpoint_every", &ce) || ce < 0 || ce > 100000))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_every\" is for jobs.train: an int, 0..100000 epochs");
+        if (nmzp_get(req, "checkpoint_minutes") &&
+            (!train || !nmzp_get_int(req, "checkpoint_minutes", &ce) || ce < 0 || ce > 100000))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_minutes\" is for jobs.train: an int, 0..100000 minutes");
         size_t t;
         if (!nmzp_is_nil(tv)) {
             if (tv->type != NMZP_ARRAY || tv->n > 4)
@@ -1409,9 +1474,18 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
                                 gm, u->name, project);
         }
     }
+    if (into) { /* the copy the job trains, made now: what is queued after it on that model starts from its result */
+        if (api_copy_model(project, model, into, u, save, 0, NULL, e) || store_model_version(project, into, &version)) {
+            free(sets);
+            free(vsets);
+            return -1;
+        }
+        copied = 1;
+    }
     if (!(j = calloc(1, sizeof *j))) {
         free(sets);
         free(vsets);
+        if (copied) undo_copy(project, into, u);
         return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
     snprintf(j->type, sizeof j->type, "%s", type);
@@ -1434,7 +1508,8 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     snprintf(j->owner, sizeof j->owner, "%s", u->name);
     j->owner_perms = u->perms;
     j->owner_legacy = u->legacy;
-    snprintf(j->model, sizeof j->model, "%s", model);
+    snprintf(j->model, sizeof j->model, "%s", into ? into : model);
+    snprintf(j->from_model, sizeof j->from_model, "%s", into ? model : "");
     snprintf(j->dataset, sizeof j->dataset, "%s", dataset);
     snprintf(j->validation, sizeof j->validation, "%s", validation ? validation : "");
     snprintf(j->device_req, sizeof j->device_req, "%s", device);
@@ -1454,6 +1529,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         if (!b || strcmp(b->project, project)) {
             plat_unlock(&g_mu);
             free_job(j);
+            if (copied) undo_copy(project, into, u);
             return api_fail(e, NMZP_E_NOT_FOUND, "no batch %s in project %s", bid, project);
         }
         snprintf(j->batch_id, sizeof j->batch_id, "%s", bid);
@@ -1463,12 +1539,15 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     {
         long long ce;
         j->ckpt_every = train ? (nmzp_get_int(req, "checkpoint_every", &ce) ? (int)ce : g_srv.cfg.checkpoint_every) : 0;
+        j->ckpt_minutes =
+            train ? (nmzp_get_int(req, "checkpoint_minutes", &ce) ? (int)ce : g_srv.cfg.checkpoint_minutes) : 0;
     }
     {
         int state;
         if (place(j, &state, e)) { /* the queue, or held for it (a batch's job past its limits) */
             plat_unlock(&g_mu);
             free_job(j);
+            if (copied) undo_copy(project, into, u);
             return -1;
         }
         j->state = state;
@@ -1480,6 +1559,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         snprintf(e->job, sizeof e->job, "%s", j->id);
         plat_unlock(&g_mu);
         free_job(j);
+        if (copied) undo_copy(project, into, u);
         return -1;
     }
     j->next = g_jobs;

@@ -36,6 +36,10 @@ typedef struct job {
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
+    int ckpt_minutes, ckpt_batch; /* ... and every ckpt_minutes during an epoch; the last one's batch of its epoch */
+    double ckpt_t;                /* when the last checkpoint was written (or the training started)            */
+    char phase[12];               /* running: training, evaluating, validating, saving ("" before)             */
+    long long ph_done, ph_total;  /* evaluating, validating: the samples measured of the pass's                */
     nmz_net *run_net;           /* the net a training job trains (while it runs; not kept) */
     const nmz_dataset *run_ds;  /* the rows the health checks run on (while it runs; not kept) */
     struct prefetch *run_pf;    /* the model's next training job's datasets, parsed meanwhile (while it runs) */
@@ -46,6 +50,8 @@ typedef struct job {
     double wp_value;
     const user *run_owner;
     char device_req[8], device[8], save[8], output_model[80], dataset_sha[65], validation_sha[65];
+    char from_model[65]; /* output_model: the model the job copied into its model at the submission ("" = none) */
+    int model_gone;      /* its model was deleted since (or replaced by another of the same name): not that model's job */
     unsigned owner_perms;
     int owner_legacy;
     long seq, model_version, attempt;
@@ -131,6 +137,7 @@ int gpu_exhausted(const job *j);
 void num_or_null(nmzp_mw *w, const char *k, double v, int have);
 long long steps_total(const job *j);
 void job_object(const job *j, nmzp_mw *w);
+void job_phase(const job *j, nmzp_mw *w);
 void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] of those bits */
 void push_event(job *j, const char *type, const void *data, size_t n);
 void push_state(job *j, const char *type);

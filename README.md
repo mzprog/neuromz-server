@@ -500,9 +500,10 @@ so a crash never leaves half a model. Each request says where a trained
 model goes, within `allowed_save`: `save=server` keeps it in the store
 (counted in the project's and the owner's `quota_mb`), `save=client` keeps
 it for the client to download (apart from the store, until its retention
-deletes it; it survives restarts). Training with `save=client` on a stored
-model leaves the stored model as it was and gives the result a new name,
-`NAME.jID`. Each project has its own directories (`.projects/NAME/`); the
+deletes it; it survives restarts). Training always updates the model it
+trains, as a new version; a stored model stays in the store. A request with
+`output_model` trains a copy under that name instead (kept as `save` says)
+and leaves the model as it was. Each project has its own directories (`.projects/NAME/`); the
 project `default` is the directories themselves.
 
 ## From tokens mode to users mode, without losing data

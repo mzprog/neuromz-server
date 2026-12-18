@@ -5,6 +5,28 @@ All notable changes to neuromz-server. The format follows
 speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
+## Unreleased (2.2.0 in development)
+
+### Changed
+
+- Training always updates the model it trains, as a new version, whatever
+  `save` says: no more `NAME.jID` copies, and a plan of stages on a stored
+  model with `save=client` chains. `output_model` trains a copy.
+- With validation the best epoch's weights are kept.
+
+### Added
+
+- A running job's phase: training, evaluating, validating, saving.
+- Checkpoints every `jobs.checkpoint_minutes` (default 30), also within an
+  epoch.
+- Jobs of a model deleted or replaced since are marked `model_gone`.
+- Generation stops on ABORT and says when it goes past the window.
+
+### Fixed
+
+- A failed or cancelled GPU job gives its device memory back.
+- The memory pre-check counts data kept on the device.
+
 ## 2.1.0 — 2026-12-13
 
 ### Release notes

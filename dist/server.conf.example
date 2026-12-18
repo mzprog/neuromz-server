@@ -243,6 +243,12 @@ keep_finished_hours = 0
 # 0..100000
 checkpoint_every = 0
 
+# A training job also saves MODEL@checkpoint every N minutes while it trains, within an epoch
+# too, so that a crash or a stop loses at most N minutes of work, when the request does not say
+# (checkpoint_minutes); 0 = never. The default, 30, costs one model write per half hour.
+# 0..100000
+checkpoint_minutes = 30
+
 # Where jobs and batches are kept (one file each), so the queue survives a restart.
 # default (state): jobs
 # dir =

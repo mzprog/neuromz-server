@@ -279,6 +279,7 @@ static int batch_payload(nmzp_buf *b, const job *j) { /* lock held */
     nmzp_mw_kfloat(&w, "learning_rate", j->lr);
     nmzp_mw_kint(&w, "done", j->batches_done);
     nmzp_mw_kint(&w, "total", steps_total(j));
+    if (j->phase[0]) job_phase(j, &w);
     nmzp_mw_end_map(&w);
     r = nmzp_mw_done(&w) || event_payload(b, "batch", 0, d.data, d.len);
     nmzp_buf_free(&d);

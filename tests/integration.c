@@ -1650,17 +1650,19 @@ static void f64_cache_file(const char *name, void *ud) {
 }
 
 static double f64_train(const char *dataset, char *st, size_t stn) {
+    static int runs;
     req r;
-    char id[24];
+    char id[24], copy[32];
     nmzp_val *v;
     double loss = -1;
+    snprintf(copy, sizeof copy, "it-f64-%d", ++runs);
     begin(&r, "jobs.train");
     nmzp_mw_kstr(&r.w, "model", "it-f64");
     nmzp_mw_kstr(&r.w, "dataset", dataset);
     nmzp_mw_kstr(&r.w, "inputs", "open..close");
     nmzp_mw_kstr(&r.w, "targets", "next");
     nmzp_mw_kbool(&r.w, "header", 1);
-    nmzp_mw_kstr(&r.w, "save", "client"); /* the stored model stays as it was: every job starts from it */
+    nmzp_mw_kstr(&r.w, "output_model", copy); /* a copy trains: the model stays as it was, every job starts from it */
     nmzp_mw_key(&r.w, "window");
     nmzp_mw_map(&r.w);
     nmzp_mw_kint(&r.w, "size", 8);
@@ -1677,6 +1679,9 @@ static double f64_train(const char *dataset, char *st, size_t stn) {
     if (v) nmzp_get_num(nmzp_get(v, "result"), "loss", &loss);
     if (v && strcmp(st, "succeeded")) printf("  %s: %s\n", dataset, str_err(v));
     nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", copy);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete the copy %s", copy);
     return loss;
 }
 
@@ -2766,6 +2771,112 @@ static int download_to(const char *name, int params, nmzp_buf *file, nmzp_val **
     nmzp_client_close(&c);
     nmzp_buf_free(&r.b);
     return rc;
+}
+
+/* the training steps a model holds (its file, downloaded), -1 when it cannot be read */
+static long long steps_of(const char *name) {
+    nmzp_buf file;
+    nmzp_val *head = NULL;
+    char p[1100];
+    FILE *f;
+    nmz_net *net = NULL;
+    long long steps = -1;
+    nmzp_buf_init(&file);
+    if (download_to(name, 1, &file, &head) == 0) {
+        path_in(p, sizeof p, "it-steps.nmz");
+        if ((f = fopen(p, "wb")) != NULL) {
+            fwrite(file.data, 1, file.len, f);
+            fclose(f);
+        }
+        if (nmz_net_load(&net, p) == NMZ_OK) steps = nmz_net_step(net);
+        nmz_net_free(net);
+        remove(p);
+    }
+    nmzp_val_free(head);
+    nmzp_buf_free(&file);
+    return steps;
+}
+
+/* 2.2.0: training updates the model it trains, save=client on a stored model too: stages queued at once chain
+ * (each starts from the one before: the steps add up) and the model stays stored, with no NAME.jID; the jobs of a
+ * model deleted and made again are marked model_gone, and not that model's */
+static void t_train_updates(void) {
+    char id[3][24], label[16], msg[64];
+    long long v0 = 0, v1 = 0, st[3];
+    nmzp_val *v;
+    nmzp_error e;
+    const nmzp_val *items;
+    int k, gone = 0, jid_named = 0;
+    size_t i;
+    req r;
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-upd");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "4:tanh");
+    nmzp_mw_str(&r.w, "1:sigmoid");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "3");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kstr(&r.w, "save", "server");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "create it-upd (stored on the server)");
+    v = get("models.describe", "name", "it-upd");
+    nmzp_get_int(v, "version", &v0);
+    nmzp_val_free(v);
+    for (k = 0; k < 3; k++) { /* queued at once, as `train A B C --stages` with save=client */
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-upd");
+        nmzp_mw_kstr(&r.w, "dataset", "it-xor");
+        nmzp_mw_kstr(&r.w, "save", "client");
+        snprintf(label, sizeof label, "stage%d", k + 1);
+        nmzp_mw_kstr(&r.w, "as", label);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 2);
+        nmzp_mw_kint(&r.w, "batch", 1);
+        nmzp_mw_end_map(&r.w);
+        snprintf(msg, sizeof msg, "stage %d", k + 1);
+        submit_req(&r, id[k], sizeof id[k], msg);
+    }
+    for (k = 0; k < 3; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded") && nmzp_get_str(v, "output_model") &&
+                  !strcmp(nmzp_get_str(v, "output_model"), "it-upd"),
+              "stage %d (%s) succeeded and trained it-upd itself", k + 1, id[k]);
+        nmzp_val_free(v);
+        snprintf(label, sizeof label, "it-upd@stage%d", k + 1);
+        st[k] = steps_of(label);
+    }
+    CHECK(st[0] == 8 && st[1] == 2 * st[0] && st[2] == 3 * st[0],
+          "each stage started from the one before: %lld, %lld, %lld steps (8 a stage)", st[0], st[1], st[2]);
+    CHECK(steps_of("it-upd") == st[2], "it-upd is the last stage's model");
+    v = get("models.describe", "name", "it-upd");
+    nmzp_get_int(v, "version", &v1);
+    CHECK(v1 == v0 + 3, "a version a stage: %lld -> %lld", v0, v1);
+    CHECK(nmzp_get_str(v, "storage") && !strcmp(nmzp_get_str(v, "storage"), "server"), "it-upd is still stored on the server");
+    nmzp_val_free(v);
+    begin(&r, "models.list");
+    nmzp_mw_kint(&r.w, "limit", 1000);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.list: %s", e.message);
+    items = nmzp_get(v, "items");
+    for (i = 0; items && i < items->n; i++)
+        jid_named |= nmzp_get_str(items->items[i], "name") && !strncmp(nmzp_get_str(items->items[i], "name"), "it-upd.j", 8);
+    CHECK(items && !jid_named, "no model it-upd.jID");
+    nmzp_val_free(v);
+    /* deleted and made again: the old jobs are not the new model's */
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-upd");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd");
+    mc_create("it-upd", "2", "4", "1", NULL);
+    v = get("jobs.status", "id", id[0]);
+    CHECK(nmzp_get_bool(v, "model_gone", &gone) && gone, "a job of the deleted it-upd is marked model_gone");
+    nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-upd");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd again");
 }
 
 static void t_structure(void) {
@@ -4370,6 +4481,7 @@ int main(int argc, char **argv) {
     t_log();
     t_fuzz();
     t_structure();
+    t_train_updates();
     t_model_ops();
     t_token_model();
     t_text_rows();

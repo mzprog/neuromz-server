@@ -204,8 +204,9 @@ sharing `jobs_internal.h`.
   spliced into answers, so a listing loads no model. JSON-text descriptions of an older store are
   rebuilt from the `.nmz` files once, at start-up.
 - **Writers claim.** A job writing its model (`save=server` training, or training a client model)
-  claims it (see the model queue); a claimed model cannot be deleted or overwritten. A `save=client`
-  job on a stored model writes a new model `NAME.jID`, so many may train from one.
+  claims it (see the model queue); a claimed model cannot be deleted or overwritten. A training job
+  always writes the model it trains (2.2.0): `save` never turns it into another model. To train from
+  one model into another, `output_model` copies it at submission, and the job trains the copy.
 - **`upload_sha256`** is the SHA-256 of the bytes `models.upload` received, kept with that version;
   every other write clears it. Clients skip uploading an unchanged file (capability `model-dedupe`).
 - **An upload is checked as it is read, then kept as sent**: the library reads the whole file
@@ -437,9 +438,11 @@ sharing `jobs_internal.h`.
   and checks for cancel and stop every 16,384 rows; importance reports passes.
 - **A training result** has `early_stopped`, `target_loss`, `norm_fit_rows`, `train_samples`,
   `val_samples` (lazy windows too) and `val_random` (item validation rows are random).
-- **Checkpoints:** every `checkpoint_every` epochs (the request's, else `[jobs]`, default 0) the
-  epoch callback, outside the lock, stores `MODEL@checkpoint` (a read-only version); a failed save
-  is logged and training goes on (`checkpoint_epoch`, `checkpoint`).
+- **Checkpoints:** every `checkpoint_every` epochs (the request's, else `[jobs]`, default 0), and
+  every `checkpoint_minutes` (the request's, else `[jobs] checkpoint_minutes`, default 30; 0 none),
+  also between an epoch's batches, the callback, outside the lock, stores `MODEL@checkpoint` (a
+  read-only version); a failed save is logged and training goes on (`checkpoint_epoch`,
+  `checkpoint_batch`, `checkpoint`).
 - **Metrics:** jobs train with `output_metrics` on: bce outputs' AUC on epoch events (one extra
   validation pass, only with bce heads and a validation split).
 - **Collapse checks:** the program's checks and thresholds (dead relu units, constant outputs, a
