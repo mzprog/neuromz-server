@@ -2717,6 +2717,26 @@ static void t_memory_cap(void) {
     CHECK(download_to("it-cap", 1, &before, &head) == 0, "download it-cap");
     nmzp_val_free(head);
     head = NULL;
+    { /* a test without a batch: passes that fit, the loss of a small batch written; a batch written that does not fit
+       * is refused */
+        static const long batch[3] = {400, 8, 0};
+        double loss[3] = {0, -1, -2};
+        nmzp_error e;
+        for (i = 0; i < 3; i++) {
+            begin(&r, "models.test");
+            nmzp_mw_kstr(&r.w, "name", "it-cap");
+            nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+            if (batch[i]) nmzp_mw_kint(&r.w, "batch", batch[i]);
+            if (call(g_admin, &r, &v, &e) == 0) nmzp_get_num(v, "loss", &loss[i]);
+            if (i == 0)
+                CHECK(!v && !strcmp(e.name, "out_of_memory"), "test with batch 400 is refused: %s", v ? "ok" : e.name);
+            else
+                CHECK(v != NULL, "test %s: %s", i == 1 ? "with batch 8" : "without a batch", v ? "ok" : e.message);
+            nmzp_val_free(v);
+            v = NULL;
+        }
+        CHECK(fabs(loss[2] - loss[1]) <= 1e-6 * fabs(loss[1]), "the same loss: %.9g, %.9g", loss[2], loss[1]);
+    }
     for (i = 0; i < 2; i++) {
         begin(&r, "jobs.train");
         nmzp_mw_kstr(&r.w, "model", "it-cap");

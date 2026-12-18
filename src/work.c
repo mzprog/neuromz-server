@@ -1054,7 +1054,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a) */
     if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc)) {
         int *cm = calloc((size_t)nout * nout, sizeof *cm), nc = nmz_net_class_count(net);
-        int bsz = batch > 0 ? (int)batch : 256, first;
+        int bsz = batch > 0 ? (int)batch : nmz_net_fitting_rows(net, 256, 1), first; /* (as many as fit) */
         for (first = 0; cm && first < ds->n_samples; first += bsz) {
             int rows = ds->n_samples - first < bsz ? ds->n_samples - first : bsz, k, shape[NMZ_MAX_RANK + 1], rank = 1;
             const nmz_layer *l0 = nmz_net_layer(net, 0);

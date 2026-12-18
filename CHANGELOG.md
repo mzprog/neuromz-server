@@ -30,7 +30,8 @@ speaks has its own number (protocol 1,
   the job and sent as `sample` events.
 - A waiting job's `after`: the earlier job on its model it runs after.
 - `models.copy`: a model or a saved version as a new, writable model.
-- `models.test` `batch`: the rows evaluated in a pass.
+- `models.test` `batch`: the rows evaluated in a pass; without it, passes
+  that fit the memory (the confusion matrix's too).
 - A running job's phase: training, evaluating, validating, saving.
 - Checkpoints every `jobs.checkpoint_minutes` (default 30), also within an
   epoch.
