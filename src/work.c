@@ -1151,6 +1151,7 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
     *length_set = 0;
     if ((!nmz_net_vocab(net) && !nmz_net_tokenizer(net)) || !nmz_net_is_sequence(net))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "generate needs a text model (a vocabulary or a BPE tokenizer)");
+    if (nmz_net_generate_check(net) != NMZ_OK) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
     if (nmzp_get_str(req, "prime")) g->prime = nmzp_get_str(req, "prime");
     if (get_int(req, "length", 1, 1000000, &n, e, &bad)) g->length = (int)n, *length_set = 1;
     if (get_int(req, "top_k", 0, 1000000, &n, e, &bad)) g->top_k = (int)n;

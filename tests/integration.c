@@ -4576,6 +4576,72 @@ static void t_text_rows(void) {
               str_or(nmzp_get(v, "error"), "message", ""));
         nmzp_val_free(v);
     }
+    { /* attention modes: a full block is kept with the model and trains, but cannot generate (nor sample) */
+        const char *mode[2] = {"8:attn=full", "8:attn=prefix"};
+        const char *line[2] = {"text 64 -> embed 8 -> block 8 attn=full -> out 26",
+                               "text 64 -> embed 8 -> block 8 attn=prefix -> out 26"};
+        for (k = 0; k < 2; k++) {
+            begin(&r, "models.create");
+            nmzp_mw_kstr(&r.w, "name", "it-attn");
+            nmzp_mw_key(&r.w, "args");
+            nmzp_mw_arr(&r.w);
+            nmzp_mw_str(&r.w, "text");
+            nmzp_mw_str(&r.w, "64");
+            nmzp_mw_str(&r.w, "8:embed");
+            nmzp_mw_str(&r.w, mode[k]);
+            nmzp_mw_str(&r.w, "26:out");
+            nmzp_mw_str(&r.w, "--vocab");
+            nmzp_mw_str(&r.w, "it-rows");
+            nmzp_mw_end_arr(&r.w);
+            nmzp_mw_kbool(&r.w, "overwrite", 1);
+            v = NULL;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_str(v, "line") && !strcmp(nmzp_get_str(v, "line"), line[k]),
+                  "%s: %s", mode[k], v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : e.message);
+            nmzp_val_free(v);
+            { /* read back from the store: the block's description has the mode */
+                const nmzp_val *ls;
+                const char *d = "";
+                size_t i;
+                v = get("models.describe", "name", "it-attn");
+                ls = nmzp_get(v, "layers");
+                for (i = 0; ls && i < ls->n; i++)
+                    if (!strncmp(str_or(ls->items[i], "description", ""), "block", 5)) d = str_or(ls->items[i], "description", "");
+                CHECK(strstr(d, k ? "block 8 attn=prefix (" : "block 8 attn=full (") != NULL, "stored: %s", d);
+                nmzp_val_free(v);
+            }
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-attn");
+            nmzp_mw_kstr(&r.w, "prime", "hi");
+            nmzp_mw_kint(&r.w, "length", 4);
+            v = NULL;
+            if (k == 0)
+                CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "attn=full"),
+                      "generate with a full block: refused (%s)", e.message);
+            else
+                CHECK(call(g_admin, &r, &v, &e) == 0, "generate with a prefix block (no prefix: causal): %s", e.message);
+            nmzp_val_free(v);
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", "it-attn");
+            nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+            if (k == 0) nmzp_mw_kstr(&r.w, "sample", "hi");
+            nmzp_mw_key(&r.w, "options");
+            nmzp_mw_map(&r.w);
+            nmzp_mw_kint(&r.w, "epochs", 1);
+            nmzp_mw_kfloat(&r.w, "val", 0.4);
+            nmzp_mw_end_map(&r.w);
+            submit_req(&r, id, sizeof id, "a job on the attention model");
+            v = job_end(id);
+            if (k == 0)
+                CHECK(!strcmp(str_or(v, "state", ""), "failed") &&
+                          strstr(str_or(nmzp_get(v, "error"), "message", ""), "attn=full"),
+                      "a full block's sample: the job fails (%s: %s)", str_or(v, "state", "?"),
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            else
+                CHECK(!strcmp(str_or(v, "state", ""), "succeeded"), "a prefix block trains: %s (%s)", str_or(v, "state", "?"),
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            nmzp_val_free(v);
+        }
+    }
 }
 
 /* ------------------------- training stages of one model, one after the other on the GPU */

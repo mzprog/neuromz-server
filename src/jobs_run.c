@@ -769,6 +769,10 @@ void run_job(job *j) {
         api_fail(&e, NMZP_E_INVALID_ARGUMENT, "sample: %s is not a text model (it has no vocabulary to write with)", j->model);
         goto failed;
     }
+    if (j->sample_prime && nmz_net_generate_check(net) != NMZ_OK) {
+        api_fail(&e, NMZP_E_INVALID_ARGUMENT, "sample: %s", nmz_last_error());
+        goto failed;
+    }
     o.schedule_from = (float)j->sched_from; /* a stage of a plan: its share of the plan's one schedule */
     o.schedule_span = (float)j->sched_span;
     o.resume_epoch = j->resume_epoch; /* resumed: where it goes on */

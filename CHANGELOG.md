@@ -24,6 +24,10 @@ speaks has its own number (protocol 1,
 
 ### Added
 
+- A block's attention mode (`W:attn=causal|full|prefix` in `models.create`):
+  saved with the model and shown in its description and `line`; a model
+  with `attn=full` blocks refuses `models.generate`, chat and a training
+  job's `sample` (`invalid_argument`, naming the blocks).
 - `models.grow`: Transformer blocks added to a model, its outputs unchanged
   and its optimizer state kept: a new version, or a new model with
   `new_name` (capability `model-grow`).
