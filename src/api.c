@@ -310,6 +310,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "train-validations"); /* jobs.train "validations": several validation datasets, joined */
     nmzp_mw_str(w, "model-delete");    /* models.delete: a model with its versions, "latest", "deleted" */
     nmzp_mw_str(w, "model-rename");    /* models.rename: a model with its versions */
+    nmzp_mw_str(w, "model-copy");      /* 2.2: models.copy: a model or a saved version as a new, writable model */
     nmzp_mw_str(w, "importance-partial"); /* jobs.importance sample, targets_ci95, a cancel's repeats */
     nmzp_mw_str(w, "storage");         /* storage.usage; datasets.list "sha256"; nothing deleted by default */
     nmzp_mw_str(w, "job-metrics");     /* checkpoint_every, "checkpoint"; val_auc in epoch events; jobs.status history */
@@ -749,6 +750,43 @@ static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
     if (rq->u.perms & PERM_ADMIN)
         audit_line("model_renamed", "by=%s project=%s model=%s to=%s", log_quote(rq->u.name), proj, name, to);
     return 0;
+}
+
+/* models.copy: a model, or a saved version (NAME@LABEL), as a new model of its own: writable, its file copied whole
+ * (its optimizer state too), none of the source's versions */
+static int op_copy_model(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name, *to;
+    char proj[65], save[8], path[CFG_PATH], tmp[CFG_PATH];
+    nmz_net *net = NULL;
+    nmz_status s;
+    int overwrite = 0, created = 0, r = -1;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        name_arg(rq, "new_name", "model", &to, e) || flag_arg(rq, "overwrite", &overwrite, e) || save_arg(rq, save, e))
+        return -1;
+    if (writable_model(to, e)) return -1;
+    if (!strcmp(name, to)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' is the model's own name", name);
+    if (store_model_file(proj, name, path, sizeof path, NULL, NULL, e)) return -1;
+    if (temp_path(tmp, sizeof tmp, "copy")) return api_fail(e, NMZP_E_INTERNAL, "the temporary path is too long");
+    s = nmz_file_copy(path, tmp, 0); /* (a new version of the source meanwhile replaces its name, not these bytes) */
+    if (s != NMZ_OK) {
+        plat_remove(tmp);
+        return api_lib_fail(e, s, "copying the model");
+    }
+    if (!work_load_structure(tmp, &net, e) &&
+        !store_put_model_file(proj, to, &rq->u, save, tmp, net, overwrite, NULL, &created, e)) {
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "copied_from", name);
+        nmzp_mw_kbool(w, "created", created);
+        nmzp_mw_key(w, "model");
+        if (store_model_json(proj, to, 1, w, e)) nmzp_mw_nil(w);
+        nmzp_mw_end_map(w);
+        r = 0;
+        if (rq->u.perms & PERM_ADMIN)
+            audit_line("model_copied", "by=%s project=%s model=%s to=%s", log_quote(rq->u.name), proj, name, to);
+    }
+    plat_remove(tmp); /* (moved into the store when it was put) */
+    nmz_net_free(net);
+    return r;
 }
 
 static int op_upload_model(request *rq, nmzp_mw *w, api_error *e) {
@@ -2349,6 +2387,7 @@ static const struct op {
              {"models.describe", PERM_READ, 0, op_describe, NULL},
              {"models.delete", PERM_TRAIN, 0, op_delete_model, NULL},
              {"models.rename", PERM_TRAIN, 0, op_rename_model, NULL},
+             {"models.copy", PERM_TRAIN, 0, op_copy_model, NULL},
              {"models.upload", PERM_TRAIN, OP_UPLOAD, op_upload_model, NULL},
              {"models.download", PERM_READ, 0, NULL, op_download},
              {"models.parameters", PERM_READ, 0, NULL, op_parameters},

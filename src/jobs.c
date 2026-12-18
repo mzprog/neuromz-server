@@ -170,6 +170,8 @@ void job_phase(const job *j, nmzp_mw *w) {
     }
 }
 
+static job *model_ahead(const job *j);
+
 void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "id", j->id);
@@ -234,6 +236,10 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kstr(w, "unit", "batches");
     }
     if (j->waiting[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
+    if (WAITING(j)) { /* the earlier job on its model it waits for, by id (`status`: "after jN") */
+        const job *a = model_ahead(j);
+        if (a) nmzp_mw_kstr(w, "after", a->id);
+    }
     if (j->warned) warning_objects(j, j->warned, w);
     if (j->stage_n) { /* a stage of a plan (its batch): which, of how many */
         nmzp_mw_key(w, "stage");

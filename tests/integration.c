@@ -3011,8 +3011,43 @@ static void t_plans(void) {
     }
     for (k = 0; k < 4; k++) snprintf(id[4 + k], sizeof id[4 + k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
     nmzp_val_free(v);
+    v = get("jobs.status", "id", id[7]); /* its last stage waits for an earlier job on the model: "after" names it */
+    CHECK(v && (strcmp(str_or(v, "state", ""), "queued") ||
+                (nmzp_get_str(v, "after") && strcmp(nmzp_get_str(v, "after"), id[7]) && nmzp_get_str(v, "after")[0] == 'j')),
+          "a waiting stage says the job it runs after: %s (%s)", str_or(v, "after", "none"), str_or(v, "state", "?"));
+    nmzp_val_free(v);
     for (k = 4; k < 8; k++) nmzp_val_free(job_end(id[k]));
     CHECK(steps_of("it-plan@stage8") == 80 && steps_of("it-plan@stage1") == 10, "stage8 has 80 steps; stage1 is kept");
+    v = get("jobs.status", "id", id[7]);
+    CHECK(v && !nmzp_get(v, "after"), "a finished job runs after nothing");
+    nmzp_val_free(v);
+    /* models.copy: a saved version as a new model of its own, writable (trained further), the version unchanged */
+    {
+        static const char *const to[3] = {"it-copy", "it-copy", "it-copy@x"};
+        int c, rc[3];
+        for (c = 0; c < 3; c++) {
+            begin(&r, "models.copy");
+            nmzp_mw_kstr(&r.w, "name", "it-plan@stage1");
+            nmzp_mw_kstr(&r.w, "new_name", to[c]);
+            v = NULL;
+            rc[c] = call(g_admin, &r, &v, &e);
+            CHECK(c || (v && !strcmp(str_or(v, "copied_from", ""), "it-plan@stage1")), "models.copy: %s", e.message);
+            nmzp_val_free(v);
+        }
+        CHECK(rc[0] == 0 && rc[1] != 0 && rc[2] != 0 && steps_of("it-copy") == 10,
+              "it-plan@stage1 copied as it-copy (10 steps); a taken name and a version as the copy are refused");
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-copy");
+        nmzp_mw_kstr(&r.w, "dataset", "it-plan.p01");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "--epochs");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        submit_req(&r, id[1], sizeof id[1], "a job on the copy");
+        nmzp_val_free(job_end(id[1]));
+        CHECK(steps_of("it-copy") > 10 && steps_of("it-plan@stage1") == 10, "the copy trains on; the version is unchanged");
+    }
     /* --accumulate: the result says the update's batch */
     begin(&r, "jobs.train");
     nmzp_mw_kstr(&r.w, "model", "it-plan");
