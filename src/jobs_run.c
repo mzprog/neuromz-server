@@ -146,6 +146,12 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
         nmzp_mw_arr(&w);
         for (k = 0; k < info->n_val_auc; k++) nmzp_mw_float(&w, info->val_auc[k]); /* not finite: nil */
         nmzp_mw_end_arr(&w);
+        if (info->val_output_accuracy) { /* and each one's accuracy (p >= 0.5); val_accuracy is their mean */
+            nmzp_mw_key(&w, "val_output_accuracy");
+            nmzp_mw_arr(&w);
+            for (k = 0; k < info->n_val_auc; k++) nmzp_mw_float(&w, info->val_output_accuracy[k]);
+            nmzp_mw_end_arr(&w);
+        }
     }
     if (warn) warning_objects(j, warn, &w); /* the ones found at this epoch */
     nmzp_mw_kfloat(&w, "elapsed_s", nmzp_clock() - j->t0);
@@ -331,6 +337,45 @@ static int importance_pass(int done, int total, void *ud) {
     return j->cancel || j->interrupt;
 }
 
+/* a group has all its repeats: the groups so far, for jobs.status while the job runs ("partial": the result's
+ * fields, with groups_total; imp->n_groups is the set's until the end) */
+static void importance_group(const nmz_importance *imp, int g, void *ud) {
+    job *j = (job *)ud;
+    nmzp_buf b;
+    nmzp_mw w;
+    int k;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "samples", imp->samples);
+    nmzp_mw_kint(&w, "repeats", imp->repeats);
+    nmzp_mw_kfloat(&w, "base_loss", imp->base_loss);
+    nmzp_mw_kfloat(&w, "scale_ratio", imp->scale_ratio); /* not finite: nil */
+    nmzp_mw_kint(&w, "groups_total", imp->n_groups);
+    nmzp_mw_key(&w, "groups");
+    nmzp_mw_arr(&w);
+    for (k = 0; k <= g; k++) {
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "name", imp->names[k]);
+        nmzp_mw_kint(&w, "inputs", imp->size[k]);
+        nmzp_mw_kfloat(&w, "delta", imp->delta[k]);
+        nmzp_mw_kfloat(&w, "ci95", imp->ci[k]);
+        nmzp_mw_kfloat(&w, "weight_rms", imp->weight[k]);
+        nmzp_mw_end_map(&w);
+    }
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    if (nmzp_mw_done(&w)) {
+        nmzp_buf_free(&b);
+        return;
+    }
+    plat_lock(&g_mu);
+    free(j->groups_mp);
+    j->groups_mp = (unsigned char *)b.data;
+    j->groups_n = b.len;
+    plat_unlock(&g_mu);
+}
+
 static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, int on_gpu, double *gpu_t0,
                           nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
@@ -350,6 +395,7 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit,
     }
     io.limit = (int)limit;
     io.on_pass = importance_pass;
+    io.on_group = importance_group;
     io.user = j;
     if (work_data_ex(net, j->dataset, 0, header, 0, req, 0, &ds, e)) return -1;
     if (nmz_importance_set_parse(ds, nmzp_get_str(req, "groups"), &set) != NMZ_OK) {
@@ -369,7 +415,10 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit,
     }
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "samples", imp->samples);
-    if (imp->stopped) nmzp_mw_kbool(w, "stopped", 1); /* cancelled: the repeats finished before it */
+    if (imp->stopped) { /* cancelled: the groups finished before it, each with all its repeats */
+        nmzp_mw_kbool(w, "stopped", 1);
+        nmzp_mw_kint(w, "groups_total", set->n_groups);
+    }
     nmzp_mw_kint(w, "repeats", imp->repeats);
     nmzp_mw_kfloat(w, "base_loss", imp->base_loss);
     if (isnan(imp->scale_ratio)) nmzp_mw_knil(w, "scale_ratio");
@@ -705,6 +754,8 @@ void run_job(job *j) {
         }
         plat_lock(&g_mu);
         free(j->result_mp);
+        free(j->groups_mp); /* the result has them */
+        j->groups_mp = NULL;
         j->result_mp = (unsigned char *)rb.data;
         j->result_n = rb.len;
         j->has_result = 1;
@@ -745,7 +796,8 @@ void run_job(job *j) {
                 api_fail(&e, NMZP_E_CANCELLED, "cancelled");
                 goto failed;
             }
-            if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, 0, &parts[k], &e))
+            if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, WORK_DATA_TRAIN,
+                            &parts[k], &e))
                 goto failed;
             if (k == 0) snprintf(data_src, sizeof data_src, "%s", dcache_last_source());
         }
@@ -917,6 +969,8 @@ void run_job(job *j) {
     goto done;
 failed:
     plat_lock(&g_mu);
+    free(j->groups_mp); /* an importance job's groups so far: a run again starts over */
+    j->groups_mp = NULL;
     if (j->cancel && WORKING(j) && (!e.code || e.code == NMZP_E_CANCELLED)) finish(j, J_CANCELLED);
     /* the server stopped while the job read its model and data (preparing): interrupted like a running job, so
      * it runs again after the restart; it failed before, and a batch's cancel then missed it */

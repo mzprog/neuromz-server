@@ -355,7 +355,7 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
     nmz_status s;
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts win = nmz_window_defaults();
-    int windowed = 0, chosen, flags = inputs_only, held = 0;
+    int windowed = 0, chosen, flags = inputs_only, held = 0, targets_ignored;
     *out = NULL;
     inputs_only &= 1;
     if ((chosen = data_selection(req, flags, &sel, &win, &windowed, e)) < 0) return -1;
@@ -394,7 +394,7 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
     } else { /* csv, nmzd: the parsed table, kept; the dataset is this job's (or made for it ahead) */
         char sha[65] = "";
         store_dataset_sha(t_project, dataset, sha);
-        if (sha[0] && prepared_take(dataset, sha, limit, header, flags, out)) {
+        if (sha[0] && prepared_take(dataset, sha, limit, header, flags & ~WORK_DATA_TRAIN, out)) {
             held = 1;
             dcache_note_source("prepared");
         } else if (table_data(dataset, path, !strcmp(format, "nmzd"), sha, nmz_net_input_size(net), chosen, &sel, &win,
@@ -402,9 +402,17 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
             return -1;
         }
     }
+    targets_ignored = inputs_only && ((*out)->n_outputs == 0 || !sel.targets); /* a prediction reads inputs only */
+    if (!targets_ignored && nmz_dataset_match_classes(*out, net, (flags & WORK_DATA_TRAIN) != 0) != NMZ_OK) { /* labels by name */
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s: %s", dataset, nmz_last_error());
+        if (held) work_dataset_free(*out);
+        else nmz_dataset_free(*out);
+        *out = NULL;
+        return -1;
+    }
     if (!held) work_dataset_hold(*out);
-    if ((*out)->n_inputs != nmz_net_input_size(net) ||
-        (!(inputs_only && (*out)->n_outputs == 0) && (*out)->n_outputs != nmz_net_target_size(net))) {
+    /* a prediction reads inputs only: the other columns are not targets to check, unless targets are named */
+    if ((*out)->n_inputs != nmz_net_input_size(net) || (!targets_ignored && (*out)->n_outputs != nmz_net_target_size(net))) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT,
                  "%s has %d input(s) and %d target value(s) per sample%s, but the model has %d input(s) and %d output(s)%s",
                  dataset, (*out)->n_inputs, (*out)->n_outputs, (*out)->n_classes ? " (one-hot classes)" : "",
@@ -1051,8 +1059,19 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     nmzp_mw_kfloat(w, "accuracy", acc);
     if (ds->time_steps && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY) nmzp_mw_kfloat(w, "perplexity", exp(loss));
     else nmzp_mw_knil(w, "perplexity");
-    /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a) */
-    if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc)) {
+    { /* several bce outputs: each one's accuracy (p >= 0.5; accuracy is their mean) */
+        double oa[256];
+        int no = nmz_net_output_accuracy(net, ds, oa, 256), k;
+        if (no > 0) {
+            nmzp_mw_key(w, "output_accuracy");
+            nmzp_mw_arr(w);
+            for (k = 0; k < no && k < 256; k++) nmzp_mw_float(w, oa[k]); /* another head's output: nil */
+            nmzp_mw_end_arr(w);
+        }
+    }
+    /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a);
+     * not for heads (bce outputs decide one by one: output_accuracy) */
+    if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc) && nmz_net_loss_kind(net) != NMZ_LOSS_HEADS) {
         int *cm = calloc((size_t)nout * nout, sizeof *cm), nc = nmz_net_class_count(net);
         int bsz = batch > 0 ? (int)batch : nmz_net_fitting_rows(net, 256, 1), first; /* (as many as fit) */
         for (first = 0; cm && first < ds->n_samples; first += bsz) {

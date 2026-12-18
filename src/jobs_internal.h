@@ -89,6 +89,8 @@ typedef struct job {
     char norm_from[65];       /* normalize_from: a dataset the job reads too */
     unsigned char *result_mp; /* predict, importance: the result, an encoded map */
     size_t result_n;
+    unsigned char *groups_mp; /* a running importance job: the groups finished so far ("partial"), an encoded map */
+    size_t groups_n;
     /* progress */
     int epoch, epochs, batch, batches;
     long long batches_done; /* long long: epochs x batches overflows a 32-bit long (Windows) on big jobs */
@@ -175,6 +177,7 @@ void add_sample(job *j, int epoch, char *text); /* text: malloc'd, the job's now
 void finish(job *j, int state);
 void fail_job(job *j, const api_error *e);
 int visible(const job *j, const user *u);
+int has_tag(const job *j, const char *tag); /* one of its tags */
 int may_manage(const job *j, const user *u);
 void run_job(job *j);
 void promote(void);

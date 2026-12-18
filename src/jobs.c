@@ -313,6 +313,10 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     } else {
         nmzp_mw_nil(w);
     }
+    if (j->groups_mp && WORKING(j)) { /* an importance job: the groups finished so far, final */
+        nmzp_mw_key(w, "partial");
+        nmzp_mw_raw(w, j->groups_mp, j->groups_n);
+    }
     nmzp_mw_key(w, "result");
     if (j->has_result && j->result_mp) { /* predict, importance */
         nmzp_mw_raw(w, j->result_mp, j->result_n);
@@ -447,6 +451,7 @@ void free_job(job *j) {
     free(j->sets);
     free(j->vsets);
     free(j->result_mp);
+    free(j->groups_mp);
     free(j);
 }
 
@@ -1757,7 +1762,7 @@ int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error 
 
 /* a page of jobs, newest first: in project (NULL = every project u sees), with state, batch, owner */
 /* tag is one of the job's tags */
-static int has_tag(const job *j, const char *tag) {
+int has_tag(const job *j, const char *tag) {
     size_t n = strlen(tag);
     const char *p = j->tags;
     while (*p) {

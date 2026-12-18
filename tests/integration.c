@@ -1301,6 +1301,81 @@ static void t_gaps(void) {
     begin(&r, "batches.status");
     nmzp_mw_kstr(&r.w, "id", bid);
     CHECK(!strcmp(result(g_admin, &r), "not_found"), "the batch is gone");
+    { /* class labels by name: a file numbers its labels as they first appear; a model keeps its own order */
+        static const char *const files[3][2] = {{"it-cls-a", "cat,dog,eel"}, {"it-cls-b", "eel,dog,cat"}, {"it-cls-c", "fox,dog,cat"}};
+        static const char *const xy[3] = {"1,0", "0,1", "0,0"}; /* cat, dog, eel (fox: eel's inputs) */
+        char csv[4000], tid[24] = "";
+        req m;
+        nmzp_val *tv = NULL;
+        nmzp_error te;
+        double acc = 0;
+        int f, n;
+        for (f = 0; f < 3; f++) {
+            size_t len = (size_t)snprintf(csv, sizeof csv, "x,y,label\n");
+            for (n = 0; n < 90; n++) { /* the file's order: its first three rows */
+                const char *names = files[f][1], *p = names;
+                int c = n % 3, q;
+                char lab[8];
+                for (q = 0; q < c; q++) p = strchr(p, ',') + 1;
+                snprintf(lab, sizeof lab, "%.*s", (int)(strchr(p, ',') ? strchr(p, ',') - p : (long)strlen(p)), p);
+                q = !strcmp(lab, "cat") ? 0 : !strcmp(lab, "dog") ? 1 : 2;
+                len += (size_t)snprintf(csv + len, sizeof csv - len, "%s,%s\n", xy[q], lab);
+            }
+            CHECK(!strcmp(upload(g_admin, "datasets.upload", files[f][0], "csv", csv, len, NULL), "ok"), "upload %s", files[f][0]);
+        }
+        begin(&m, "models.create");
+        nmzp_mw_kstr(&m.w, "name", "it-cls");
+        nmzp_mw_key(&m.w, "args");
+        nmzp_mw_arr(&m.w);
+        nmzp_mw_str(&m.w, "2");
+        nmzp_mw_str(&m.w, "8:relu");
+        nmzp_mw_str(&m.w, "3:softmax");
+        nmzp_mw_end_arr(&m.w);
+        nmzp_mw_kbool(&m.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &m), "ok"), "create it-cls");
+        submit("it-cls", "it-cls-a", 200, 0, "cpu", tid, sizeof tid);
+        nmzp_val_free(job_end(tid));
+        begin(&r, "models.test");
+        nmzp_mw_kstr(&r.w, "name", "it-cls");
+        nmzp_mw_kstr(&r.w, "dataset", "it-cls-b");
+        CHECK(call(g_admin, &r, &tv, &te) == 0 && nmzp_get_num(tv, "accuracy", &acc) && acc > 0.95,
+              "another file's order of the same classes tests by name (accuracy %g)", acc);
+        nmzp_val_free(tv);
+        begin(&r, "models.test");
+        nmzp_mw_kstr(&r.w, "name", "it-cls");
+        nmzp_mw_kstr(&r.w, "dataset", "it-cls-c");
+        CHECK(!strcmp(result(g_admin, &r), "invalid_argument"), "a label the model does not know is an error");
+        begin(&r, "jobs.predict"); /* predict reads the inputs: the label column is ignored, fox too */
+        nmzp_mw_kstr(&r.w, "model", "it-cls");
+        nmzp_mw_kstr(&r.w, "dataset", "it-cls-c");
+        nmzp_mw_kstr(&r.w, "inputs", "x,y");
+        submit_req(&r, id, sizeof id, "a predict job with another column");
+        v = job_end(id);
+        CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "predict --inputs ignores the other columns");
+        nmzp_val_free(v);
+        /* jobs.prune: a reader may not; a dry run lists, then the model's finished jobs go */
+        begin(&r, "jobs.prune");
+        CHECK(!strcmp(result(g_reader, &r), "forbidden"), "a reader prunes no job");
+        begin(&r, "jobs.prune");
+        nmzp_mw_kstr(&r.w, "model", "it-cls");
+        nmzp_mw_kbool(&r.w, "dry_run", 1);
+        CHECK(call(g_admin, &r, &tv, &te) == 0 && nmzp_get(tv, "deleted") && nmzp_get(tv, "deleted")->n == 2,
+              "a dry run lists the model's two finished jobs");
+        nmzp_val_free(tv);
+        begin(&r, "jobs.status");
+        nmzp_mw_kstr(&r.w, "id", tid);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "a dry run deletes nothing");
+        begin(&r, "jobs.prune");
+        nmzp_mw_kstr(&r.w, "model", "it-cls");
+        nmzp_mw_kstr(&r.w, "state", "succeeded");
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "prune the model's succeeded jobs");
+        begin(&r, "jobs.status");
+        nmzp_mw_kstr(&r.w, "id", tid);
+        CHECK(!strcmp(result(g_admin, &r), "not_found"), "the pruned job is gone");
+        begin(&r, "jobs.prune");
+        nmzp_mw_kstr(&r.w, "state", "running");
+        CHECK(!strcmp(result(g_admin, &r), "bad_request"), "only finished jobs are pruned");
+    }
     /* study windows: a minmax range, scale-only inputs, a mode per target, window ends */
     {
         req m;

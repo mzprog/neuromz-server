@@ -15,6 +15,12 @@ speaks has its own number (protocol 1,
   `save` says: no more `NAME.jID` copies, and a plan of stages on a stored
   model with `save=client` chains. `output_model` trains a copy.
 - With validation the best epoch's weights are kept.
+- Class labels are matched by name to the model's classes for every job and
+  `models.test` (a file numbers its labels as they first appear in it); an
+  unknown label fails it with its name (capability `class-match`).
+- Importance jobs run a group at a time with all its repeats; a cancelled
+  job keeps the groups finished (capability `importance-groups`).
+- `models.test` gives no confusion matrix for several bce outputs.
 
 ### Added
 
@@ -37,6 +43,11 @@ speaks has its own number (protocol 1,
   epoch.
 - Jobs of a model deleted or replaced since are marked `model_gone`.
 - Generation stops on ABORT and says when it goes past the window.
+- `jobs.prune`: finished jobs deleted now, by model, tag, state or age, and
+  the batches they leave empty; `dry_run` (capability `jobs-prune`).
+- A running importance job's `partial`: the groups finished so far.
+- `val_output_accuracy` in epoch events and `output_accuracy` in
+  `models.test` (capability `output-accuracy`).
 
 ### Fixed
 
@@ -45,6 +56,8 @@ speaks has its own number (protocol 1,
   on the older weights, and leave the interrupted one for `jobs.retry`.
 - A failed or cancelled GPU job gives its device memory back.
 - The memory pre-check counts data kept on the device.
+- A predict job without `targets` failed on a file with more columns than
+  its inputs: they were taken as targets. They are ignored now.
 
 ## 2.1.0 — 2026-12-13
 

@@ -306,6 +306,7 @@ void mcache_release_device_end(void);
 int private_files_fix(void);
 /* work.c: the datasets jobs and requests hold: held from work_data_ex, freed with work_dataset_free */
 #define WORK_DATA_VALIDATION 2 /* work_data_ex's inputs_only: this is the validation dataset (val_rows) */
+#define WORK_DATA_TRAIN 4      /* work_data_ex's inputs_only: training data (a new model takes its class labels) */
 void work_dataset_hold(const nmz_dataset *ds);
 void work_dataset_free(nmz_dataset *ds);
 void work_datasets_json(nmzp_mw *w);
@@ -454,6 +455,9 @@ int jobs_list_json(const char *project, const char *state, const char *batch, co
                    long limit, const user *u, nmzp_mw *w, api_error *e);
 int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e); /* finished jobs */
+/* the finished jobs u may delete (project NULL: in every project u sees), filters NULL or 0 = any */
+int jobs_prune(const char *project, const char *model, const char *tag, const char *state, long long older_than_s,
+               int dry_run, const user *u, nmzp_mw *w, api_error *e);
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error *e); /* history */
 int jobs_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *e);

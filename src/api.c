@@ -326,6 +326,10 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "train-resume");    /* 2.2: a job resumes from its checkpoint after a restart: "resumed" */
     nmzp_mw_str(w, "train-sample");    /* 2.2: jobs.train "sample", "sample_length"; a job's "sample"; "sample" events */
     nmzp_mw_str(w, "test-batch");      /* 2.2: models.test "batch": the passes' rows */
+    nmzp_mw_str(w, "jobs-prune");      /* 2.2: jobs.prune */
+    nmzp_mw_str(w, "importance-groups"); /* 2.2: a group at a time; a running job's "partial"; a cancel's "groups_total" */
+    nmzp_mw_str(w, "output-accuracy"); /* 2.2: epoch "val_output_accuracy", models.test "output_accuracy" */
+    nmzp_mw_str(w, "class-match");     /* 2.2: class labels matched by name to the model's classes */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -2286,6 +2290,22 @@ static int op_batch_delete(request *rq, nmzp_mw *w, api_error *e) {
     return job_id(rq, &id, e) || jobs_batch_delete(id, &rq->u, w, e) ? -1 : 0;
 }
 
+/* jobs.prune: the finished jobs that the filters let through, now (and batches left empty) */
+static int op_prune_jobs(request *rq, nmzp_mw *w, api_error *e) {
+    const char *model, *tag, *state;
+    char proj[65];
+    long long older = 0;
+    int all = 0, dry = 0;
+    if (str_or_nil(rq, "model", &model, e) || str_or_nil(rq, "tag", &tag, e) || str_or_nil(rq, "state", &state, e) ||
+        flag_arg(rq, "all_projects", &all, e) || flag_arg(rq, "dry_run", &dry, e))
+        return -1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "older_than")) && !nmzp_get_int(rq->args, "older_than", &older))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"older_than\" is an int (seconds)");
+    if (all) return jobs_prune(NULL, model, tag, state, older, dry, &rq->u, w, e) ? -1 : 0; /* the projects one sees */
+    if (api_project(rq, ROLE_READER, proj, e)) return -1;
+    return jobs_prune(proj, model, tag, state, older, dry, &rq->u, w, e) ? -1 : 0;
+}
+
 static int op_delete_job(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
     return job_id(rq, &id, e) || jobs_delete(id, &rq->u, w, e) ? -1 : 0;
@@ -2422,6 +2442,7 @@ static const struct op {
              {"jobs.status", PERM_READ, 0, op_status, NULL},
              {"jobs.cancel", PERM_TRAIN, 0, op_cancel, NULL},
              {"jobs.delete", PERM_TRAIN, 0, op_delete_job, NULL},
+             {"jobs.prune", PERM_TRAIN, 0, op_prune_jobs, NULL},
              {"jobs.subscribe", PERM_READ, 0, NULL, op_subscribe},
              {"jobs.model", PERM_READ, 0, NULL, op_job_model},
              {"jobs.retry", PERM_TRAIN, 0, op_retry, NULL},
