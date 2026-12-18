@@ -4530,6 +4530,52 @@ static void t_text_rows(void) {
     CHECK(n_train == 3 && n_val == 2 && random, "3 rows train, 2 validate, taken at random (%lld, %lld, %d)", n_train, n_val,
           random);
     nmzp_val_free(v);
+    { /* models.grow: two blocks more, the same test loss and the same text; then it trains on */
+        double loss[2] = {-1, -2};
+        char text[2][64] = {"", "?"};
+        for (k = 0; k < 2; k++) {
+            if (k) {
+                begin(&r, "models.grow");
+                nmzp_mw_kstr(&r.w, "name", "it-rows");
+                nmzp_mw_kint(&r.w, "add", 2);
+                v = NULL;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_str(v, "line") &&
+                          !strcmp(nmzp_get_str(v, "line"), "text 64 -> embed 8 -> block 8 x3 -> out 26"),
+                      "models.grow by 2: %s", v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : e.message);
+                nmzp_val_free(v);
+            }
+            begin(&r, "models.test");
+            nmzp_mw_kstr(&r.w, "name", "it-rows");
+            nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+            v = NULL;
+            if (call(g_admin, &r, &v, &e) == 0) nmzp_get_num(v, "loss", &loss[k]);
+            nmzp_val_free(v);
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-rows");
+            nmzp_mw_kstr(&r.w, "prime", "hi");
+            nmzp_mw_kint(&r.w, "length", 8);
+            nmzp_mw_kint(&r.w, "seed", 3);
+            v = NULL;
+            if (call(g_admin, &r, &v, &e) == 0 && nmzp_get(v, "texts") && nmzp_get(v, "texts")->n)
+                snprintf(text[k], sizeof text[k], "%s", nmzp_str(nmzp_get(v, "texts")->items[0]));
+            nmzp_val_free(v);
+        }
+        CHECK(loss[0] > 0 && fabs(loss[0] - loss[1]) <= 1e-6 * loss[0] && !strcmp(text[0], text[1]),
+              "grown, the same test loss (%.7g, %.7g) and text ('%s', '%s')", loss[0], loss[1], text[0], text[1]);
+        begin(&r, "jobs.train"); /* as the job before it: 5 rows, 2 of them to validate */
+        nmzp_mw_kstr(&r.w, "model", "it-rows");
+        nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_kfloat(&r.w, "val", 0.4);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job on the grown model");
+        v = job_end(id);
+        CHECK(!strcmp(str_or(v, "state", ""), "succeeded"), "the grown model trains on: %s (%s)", str_or(v, "state", "?"),
+              str_or(nmzp_get(v, "error"), "message", ""));
+        nmzp_val_free(v);
+    }
 }
 
 /* ------------------------- training stages of one model, one after the other on the GPU */

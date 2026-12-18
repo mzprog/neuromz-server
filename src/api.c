@@ -311,6 +311,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "model-delete");    /* models.delete: a model with its versions, "latest", "deleted" */
     nmzp_mw_str(w, "model-rename");    /* models.rename: a model with its versions */
     nmzp_mw_str(w, "model-copy");      /* 2.2: models.copy: a model or a saved version as a new, writable model */
+    nmzp_mw_str(w, "model-grow");      /* 2.2: models.grow: Transformer blocks added, the outputs unchanged */
     nmzp_mw_str(w, "importance-partial"); /* jobs.importance sample, targets_ci95, a cancel's repeats */
     nmzp_mw_str(w, "storage");         /* storage.usage; datasets.list "sha256"; nothing deleted by default */
     nmzp_mw_str(w, "job-metrics");     /* checkpoint_every, "checkpoint"; val_auc in epoch events; jobs.status history */
@@ -1671,6 +1672,45 @@ static int op_reinit(request *rq, nmzp_mw *w, api_error *e) {
     return r;
 }
 
+/* models.grow: "add" Transformer blocks after the model's last, each passing its input through (the model computes what
+ * it did), the old weights' optimizer state kept: a new version of the model, or with "new_name" a new model (the
+ * source as it was) */
+static int op_grow_model(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[65], storage[8], save[8], claim[48] = "";
+    nmz_net *net = NULL;
+    const char *name, *to = NULL, *out;
+    long long add = 0;
+    int r = -1;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) || save_arg(rq, save, e))
+        return -1;
+    if (!nmzp_get_int(rq->args, "add", &add) || add < 1 || add > 1000)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"add\" is an int 1 .. 1000");
+    if (!nmzp_is_nil(nmzp_get(rq->args, "new_name")) && name_arg(rq, "new_name", "model", &to, e)) return -1;
+    out = to ? to : name;
+    if (writable_model(out, e)) return -1;
+    if (to && !strcmp(name, to)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' is the model's own name", name);
+    if (store_model_file(proj, name, path, sizeof path, NULL, storage, e)) return -1;
+    if (!to && change_begin(proj, name, "grow", claim, e)) return -1;
+    if (!work_load(path, &net, e)) {
+        nmz_status s = nmz_net_grow(net, (int)add);
+        if (s != NMZ_OK) {
+            api_lib_fail(e, s, "grow");
+        } else if (!store_put_model(proj, out, &rq->u, to ? save : storage, net, !to, to ? NULL : claim, NULL, NULL, e)) {
+            nmzp_mw_map(w);
+            char line[512];
+            nmzp_mw_kint(w, "added", add);
+            nmzp_mw_key(w, "model");
+            if (store_model_json(proj, out, 1, w, e)) nmzp_mw_nil(w);
+            if (nmz_net_text_line(net, line, sizeof line) > 0) nmzp_mw_kstr(w, "line", line); /* a text model, as models.create */
+            nmzp_mw_end_map(w);
+            r = 0;
+        }
+    }
+    if (!to) store_model_unclaim(proj, name, claim);
+    nmz_net_free(net);
+    return r;
+}
+
 /* models.set's generation settings: "length" (0: none), "temperature" (0: none, generation uses 0.7), "end"
  * ("": none), and the chat format "chat_user", "chat_agent" ("": none) */
 static int set_generation(nmz_net *net, const nmzp_val *a, api_error *e) {
@@ -2425,6 +2465,7 @@ static const struct op {
              {"models.survival", PERM_READ, OP_REFERENCE, op_survival, NULL},
              {"models.attention", PERM_READ, 0, op_attention, NULL},
              {"models.reinit", PERM_TRAIN, 0, op_reinit, NULL},
+             {"models.grow", PERM_TRAIN, 0, op_grow_model, NULL},
              {"models.set", PERM_TRAIN, 0, op_set, NULL},
              {"datasets.upload", PERM_TRAIN, OP_UPLOAD, op_upload_dataset, NULL},
              {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},

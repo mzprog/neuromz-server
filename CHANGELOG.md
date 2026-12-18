@@ -24,6 +24,9 @@ speaks has its own number (protocol 1,
 
 ### Added
 
+- `models.grow`: Transformer blocks added to a model, its outputs unchanged
+  and its optimizer state kept: a new version, or a new model with
+  `new_name` (capability `model-grow`).
 - Training plans (`train-plans`): `jobs.train` `stages` and `split`. Data
   larger than `jobs.split_mb` (10) or `jobs.split_rows` (10000) is cut into
   parts (`NAME.p01` ...) and trained as a chain of stages, one batch; the
