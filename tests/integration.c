@@ -4751,6 +4751,88 @@ static void t_text_rows(void) {
             }
             nmzp_val_free(v);
         }
+        /* an image-output model on the same CSV (its text ignored): noisy inputs, PSNR, a PNG back */
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        {
+            const char *a[] = {"3x4x4", "res(", "4:conv:k=3", "3:conv:k=3", ")", "3:out", "--seed", "1"};
+            for (i = 0; i < sizeof a / sizeof a[0]; i++) nmzp_mw_str(&r.w, a[i]);
+        }
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0, "an image-output model: %s", e.message);
+        nmzp_val_free(v);
+        v = get("models.describe", "name", "it-den");
+        {
+            const nmzp_val *im = nmzp_get(v, "image_output");
+            long long d[3] = {0, 0, 0};
+            for (i = 0; im && i < im->n && i < 3; i++) nmzp_int(im->items[i], &d[i]);
+            CHECK(im && im->n == 3 && d[0] == 3 && d[1] == 4 && d[2] == 4, "describe: image_output [3, 4, 4]");
+        }
+        nmzp_val_free(v);
+        for (k = 0; k < 2; k++) { /* without noise: refused; with it: trains, its PSNR in the result */
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", "it-den");
+            nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+            if (k) {
+                nmzp_mw_kfloat(&r.w, "noise", 25);
+                nmzp_mw_kint(&r.w, "noise_seed", 2);
+            }
+            nmzp_mw_key(&r.w, "options");
+            nmzp_mw_map(&r.w);
+            nmzp_mw_kint(&r.w, "epochs", 3);
+            nmzp_mw_kfloat(&r.w, "val", 0.2);
+            nmzp_mw_end_map(&r.w);
+            submit_req(&r, id, sizeof id, "a job on the image-output model");
+            v = job_end(id);
+            if (!k)
+                CHECK(!strcmp(str_or(v, "state", ""), "failed") &&
+                          strstr(str_or(nmzp_get(v, "error"), "message", ""), "noise"),
+                      "train without noise: the job fails (%s: %s)", str_or(v, "state", "?"),
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            else {
+                double ps = 0, vps = 0;
+                const nmzp_val *res = nmzp_get(v, "result");
+                CHECK(!strcmp(str_or(v, "state", ""), "succeeded") && nmzp_get_num(res, "psnr", &ps) &&
+                          nmzp_get_num(res, "val_psnr", &vps) && ps > 5 && vps > 5,
+                      "the image-output model trains, PSNR %.2f / val %.2f dB (%s)", ps, vps,
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            }
+            nmzp_val_free(v);
+        }
+        begin(&r, "models.test");
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kfloat(&r.w, "noise", 25);
+        v = NULL;
+        {
+            double ps = 0, ips = 0;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "psnr", &ps) && nmzp_get_num(v, "input_psnr", &ips) &&
+                      ips > 15 && ips < 30 && nmzp_is_nil(nmzp_get(v, "accuracy")),
+                  "models.test with noise: PSNR %.2f dB, the noisy input's %.2f dB (%s)", ps, ips, e.message);
+        }
+        nmzp_val_free(v);
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_kbin(&r.w, "image", red, sizeof red);
+        v = NULL;
+        {
+            const nmzp_val *png;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "kind", ""), "image") && (png = nmzp_get(v, "image")) &&
+                      png->type == NMZP_BIN && png->len > 8 && !memcmp(png->s, "\x89PNG", 4),
+                  "generate on the image-output model: a PNG (%s)", e.message);
+        }
+        nmzp_val_free(v);
+        begin(&r, "models.test"); /* noise for a model without an image output */
+        nmzp_mw_kstr(&r.w, "name", "it-join");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kfloat(&r.w, "noise", 25);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image-output"), "noise on a join model: %s", e.message);
+        nmzp_val_free(v);
     }
 }
 
@@ -4946,13 +5028,14 @@ int main(int argc, char **argv) {
         path_in(models, sizeof models, "models");
         path_in(sets, sizeof sets, "datasets");
         {
-            static char dirs[4][1100];
+            static char dirs[5][1100];
             int d;
             snprintf(dirs[0], sizeof dirs[0], "%s", models);
             snprintf(dirs[1], sizeof dirs[1], "%s", sets);
             plat_join(dirs[2], sizeof dirs[2], sets, ".partial"); /* and no interrupted upload's bytes */
             path_in(dirs[3], sizeof dirs[3], "jobs");
-            for (d = 0; d < 4; d++) {
+            plat_join(dirs[4], sizeof dirs[4], sets, ".images"); /* nor images (images.missing counts them) */
+            for (d = 0; d < 5; d++) {
                 plat_mkdirs(dirs[d]);
                 plat_list_dir(dirs[d], "", remove_in, dirs[d]); /* a failed run must not leave models behind */
             }

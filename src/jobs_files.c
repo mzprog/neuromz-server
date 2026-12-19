@@ -279,6 +279,8 @@ void write_job(job *j) { /* lock held */
         num_j(&w, "accuracy", j->res.accuracy);
         num_j(&w, "val_loss", j->res.val_loss);
         num_j(&w, "val_accuracy", j->res.val_accuracy);
+        num_j(&w, "psnr", j->res.psnr);
+        num_j(&w, "val_psnr", j->res.val_psnr);
         nmzp_jw_kbool(&w, "converged", j->res.converged);
         nmzp_jw_kbool(&w, "stopped", j->res.stopped);
         nmzp_jw_kint(&w, "best_epoch", j->res.best_epoch);

@@ -327,6 +327,10 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         num_or_null(w, "accuracy", j->res.accuracy, 1);
         num_or_null(w, "val_loss", j->res.val_loss, 1);
         num_or_null(w, "val_accuracy", j->res.val_accuracy, 1);
+        if (!isnan(j->res.psnr)) { /* an image output's, in dB */
+            num_or_null(w, "psnr", j->res.psnr, 1);
+            num_or_null(w, "val_psnr", j->res.val_psnr, 1);
+        }
         nmzp_mw_kbool(w, "converged", j->res.converged);
         nmzp_mw_kbool(w, "stopped", j->res.stopped);
         nmzp_mw_kint(w, "best_epoch", j->res.best_epoch);
@@ -915,6 +919,8 @@ static void load_job(const char *file, void *ud) {
         j->res.accuracy = nmzp_json_get_num(r, "accuracy", &d) ? (float)d : NAN;
         j->res.val_loss = nmzp_json_get_num(r, "val_loss", &d) ? (float)d : NAN;
         j->res.val_accuracy = nmzp_json_get_num(r, "val_accuracy", &d) ? (float)d : NAN;
+        j->res.psnr = nmzp_json_get_num(r, "psnr", &d) ? d : NAN;
+        j->res.val_psnr = nmzp_json_get_num(r, "val_psnr", &d) ? d : NAN;
         if (nmzp_json_get_bool(r, "converged", &b)) j->res.converged = b;
         if (nmzp_json_get_bool(r, "stopped", &b)) j->res.stopped = b;
         if (nmzp_json_get_num(r, "best_epoch", &d)) j->res.best_epoch = (int)d;

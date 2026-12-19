@@ -137,6 +137,10 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     num_or_null(&w, "accuracy", info->accuracy, 1);
     num_or_null(&w, "val_loss", info->val_loss, 1);
     num_or_null(&w, "val_accuracy", info->val_accuracy, 1);
+    if (!isnan(info->psnr)) { /* an image output's, in dB */
+        num_or_null(&w, "psnr", info->psnr, 1);
+        num_or_null(&w, "val_psnr", info->val_psnr, 1);
+    }
     nmzp_mw_kfloat(&w, "learning_rate", info->learning_rate);
     nmzp_mw_kint(&w, "clipped_batches", info->clipped_batches);
     nmzp_mw_kbool(&w, "improved", info->improved);
