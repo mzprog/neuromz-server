@@ -27,7 +27,9 @@ speaks has its own number (protocol 1,
 - Image-output models (capability `image-output`): `noise` and `noise_seed`
   where their data is read (training, validation, `models.test`), PSNR in
   epoch events and job results, `models.test` `psnr` and `input_psnr`,
-  `models.describe` `image_output`, `models.generate` returns a PNG.
+  `models.describe` `image_output`, `models.generate` returns a PNG. A
+  `jobs.train` without `noise` is refused when it is submitted, with the
+  CLI's message (`--noise N`), not when the job starts.
 - Image models (capability `image-text`): `images.missing` and
   `images.upload` keep a project's PNG images by SHA-256 (checked against
   it); an image model's CSV names them `sha256:HEX` and trains, tests and

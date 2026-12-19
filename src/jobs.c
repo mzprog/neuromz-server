@@ -1605,6 +1605,11 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         free(vsets);
             return -1;
         }
+    if (train && store_model_image_output(project, model)) { /* as the job would, before it is queued */
+        double noise = 0;
+        if (!nmzp_get_num(req, "noise", &noise) || !(noise > 0))
+            return free(sets), free(vsets), api_fail(e, NMZP_E_INVALID_ARGUMENT, WORK_NOISE_NEEDED, "trains on");
+    }
     if ((norm_from && store_dataset_files(project, norm_from, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
         (train && work_options(req, &probe, e))) { /* the options are checked now, applied by the worker */
         free(sets);

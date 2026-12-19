@@ -387,8 +387,7 @@ static int image_data(nmz_net *net, const char *dataset, const char *path, const
     if (!nmzp_is_nil(nmzp_get(req, "noise")) && (!nmzp_get_num(req, "noise", &noise) || !(noise > 0 && noise <= 255)))
         return api_fail(e, NMZP_E_BAD_REQUEST, "noise is the noise's sigma on the 0..255 scale (> 0, at most 255)");
     if (!(noise > 0))
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "an image-output model %s noisy copies of its images: give noise (sigma on 0..255, e.g. 25)",
-                        flags & WORK_DATA_TRAIN ? "trains on" : "is tested on");
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, WORK_NOISE_NEEDED, flags & WORK_DATA_TRAIN ? "trains on" : "is tested on");
     if (!nmzp_is_nil(nmzp_get(req, "noise_seed")) && (!nmzp_get_int(req, "noise_seed", &seed) || seed < 0))
         return api_fail(e, NMZP_E_BAD_REQUEST, "noise_seed is a non-negative integer");
     image_in(net, to.image);
@@ -1243,7 +1242,7 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
                        uint64_t *seed, int *length_set, float **image, api_error *e) {
     long n;
     double d;
-    int bad = 0, b, c, h, wd;
+    int bad = 0, b, c = 0, h = 0, wd = 0; /* c, h, wd: set when img (MSVC C4701 cannot see it) */
     size_t ib = 0;
     *image = NULL;
     const unsigned char *img = nmzp_bin(nmzp_get(req, "image"), &ib);

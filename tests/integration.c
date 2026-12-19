@@ -4773,7 +4773,7 @@ static void t_text_rows(void) {
             CHECK(im && im->n == 3 && d[0] == 3 && d[1] == 4 && d[2] == 4, "describe: image_output [3, 4, 4]");
         }
         nmzp_val_free(v);
-        for (k = 0; k < 2; k++) { /* without noise: refused; with it: trains, its PSNR in the result */
+        for (k = 0; k < 2; k++) { /* without noise: refused at submission; with it: trains, its PSNR in the result */
             begin(&r, "jobs.train");
             nmzp_mw_kstr(&r.w, "model", "it-den");
             nmzp_mw_kstr(&r.w, "dataset", "it-caps");
@@ -4786,14 +4786,16 @@ static void t_text_rows(void) {
             nmzp_mw_kint(&r.w, "epochs", 3);
             nmzp_mw_kfloat(&r.w, "val", 0.2);
             nmzp_mw_end_map(&r.w);
+            if (!k) {
+                CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT &&
+                          strstr(e.message, "trains on noisy copies of its images: give --noise N"),
+                      "train without noise: refused at submission (%s)", e.message);
+                nmzp_val_free(v);
+                continue;
+            }
             submit_req(&r, id, sizeof id, "a job on the image-output model");
             v = job_end(id);
-            if (!k)
-                CHECK(!strcmp(str_or(v, "state", ""), "failed") &&
-                          strstr(str_or(nmzp_get(v, "error"), "message", ""), "noise"),
-                      "train without noise: the job fails (%s: %s)", str_or(v, "state", "?"),
-                      str_or(nmzp_get(v, "error"), "message", ""));
-            else {
+            {
                 double ps = 0, vps = 0;
                 const nmzp_val *res = nmzp_get(v, "result");
                 CHECK(!strcmp(str_or(v, "state", ""), "succeeded") && nmzp_get_num(res, "psnr", &ps) &&

@@ -25,7 +25,7 @@
 #define SERVER_NAME "neuromz-server"
 /* "2.0.0-dev" until the first release; the protocol has its
  * own version (NMZP_VERSION) and number (NMZP_PROTOCOL_MAJOR) */
-#define SERVER_VERSION "2.1.0"
+#define SERVER_VERSION "2.2.0-dev"
 /* this build: "SHA DATE", the git short SHA of the source ("-dirty": a modified tree) and the build
  * date, UTC; in --version, the start-up log, server.info and server.capabilities */
 const char *server_build_id(void);
@@ -218,6 +218,7 @@ int store_model_claim(const char *project, const char *name, const char *job, ap
 int store_model_handover(const char *project, const char *name, const char *from, const char *to);
 void store_model_unclaim(const char *project, const char *name, const char *job);
 int store_model_exists(const char *project, const char *name);
+int store_model_image_output(const char *project, const char *name); /* 1: an image-output model (C:out) */
 int store_model_stage_max(const char *project, const char *model); /* the largest N of its versions MODEL@stageN, 0 */
 /* datasets */
 /* the file at `from` (in the partial folder: an upload, or a dataset made from one) becomes the dataset */
@@ -311,6 +312,8 @@ int private_files_fix(void);
 /* work.c: the datasets jobs and requests hold: held from work_data_ex, freed with work_dataset_free */
 #define WORK_DATA_VALIDATION 2 /* work_data_ex's inputs_only: this is the validation dataset (val_rows) */
 #define WORK_DATA_TRAIN 4      /* work_data_ex's inputs_only: training data (a new model takes its class labels) */
+/* an image-output model without noise ("trains on" / "is tested on"): refused at submission and by the job */
+#define WORK_NOISE_NEEDED "an image-output model %s noisy copies of its images: give --noise N (sigma on 0..255, e.g. 25)"
 void work_dataset_hold(const nmz_dataset *ds);
 void work_dataset_free(nmz_dataset *ds);
 void work_datasets_json(nmzp_mw *w);

@@ -712,6 +712,21 @@ int store_model_exists(const char *project, const char *name) {
     return r;
 }
 
+/* from the description the store keeps (work_describe's "image_output"): no file is read */
+int store_model_image_output(const char *project, const char *name) {
+    mrec *m;
+    nmzp_val *v = NULL;
+    char err[64];
+    int r;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m && m->desc_short) v = nmzp_decode(m->desc_short, m->desc_short_n, err, sizeof err);
+    plat_unlock(&g_mu);
+    r = v && !nmzp_is_nil(nmzp_get(v, "image_output"));
+    nmzp_val_free(v);
+    return r;
+}
+
 int store_model_file(const char *project, const char *name, char *path, size_t n, long *version, char *storage,
                      api_error *e) {
     mrec *m;
