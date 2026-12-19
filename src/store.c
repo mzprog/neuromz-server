@@ -1758,3 +1758,34 @@ void partial_sweep(long long now) {
     plat_list_dir(dir, ".import", partial_old, &now);
     plat_list_dir(dir, ".upload", partial_old, &now);
 }
+
+/* ------------------------------------------------------------- images */
+
+/* DATASETS[/.projects/P]/.images/HEX.png (no dataset's file: theirs end in .data) */
+static int image_dir(const char *project, char *out, size_t n) {
+    char dir[CFG_PATH];
+    return set_dir(project, dir, sizeof dir) || plat_join(out, n, dir, ".images");
+}
+
+int store_image_path(const char *project, const char *hex, char *out, size_t n) {
+    char dir[CFG_PATH], file[80];
+    size_t i;
+    for (i = 0; i < 64; i++)
+        if (!hex[i] || !strchr("0123456789abcdef", hex[i])) return -1;
+    if (hex[64]) return -1;
+    snprintf(file, sizeof file, "%s.png", hex);
+    return image_dir(project, dir, sizeof dir) || plat_join(out, n, dir, file);
+}
+
+int store_put_image(const char *project, const char *hex, const void *p, size_t n) {
+    char dir[CFG_PATH], path[CFG_PATH], tmp[CFG_PATH + 8];
+    if (store_image_path(project, hex, path, sizeof path) || image_dir(project, dir, sizeof dir) || plat_mkdirs(dir))
+        return -1;
+    if (plat_exists(path)) return 0; /* the same bytes */
+    snprintf(tmp, sizeof tmp, "%s.part", path);
+    if (plat_write_file(tmp, p, n) || plat_rename_replace(tmp, path)) {
+        plat_remove(tmp);
+        return -1;
+    }
+    return 0;
+}

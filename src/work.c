@@ -349,6 +349,20 @@ static int prepared_take(const char *dataset, const char *sha, int limit, int he
     return 0;
 }
 
+/* an image an image,text CSV names here: sha256:HEX, sent with the CSV (images.upload); never a path of this server */
+static int image_file(const char *value, char *path, size_t n, char *err, size_t errn, void *ud) {
+    (void)ud;
+    if (strncmp(value, "sha256:", 7) || store_image_path(t_project, value + 7, path, n)) {
+        snprintf(err, errn, "'%.80s': on a server the images come with their CSV (the program uploads them)", value);
+        return 1;
+    }
+    if (!plat_exists(path)) {
+        snprintf(err, errn, "the image %.20s... is not on the server: upload the CSV again", value);
+        return 1;
+    }
+    return 0;
+}
+
 int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *req,
                  int inputs_only, nmz_dataset **out, api_error *e) {
     char path[CFG_PATH], labels[CFG_PATH], format[16];
@@ -380,6 +394,10 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
         to.max_len = nmz_net_context_length(net) > 0 ? nmz_net_context_length(net) : 0;
         to.input_column = sel.inputs;
         to.output_column = sel.targets;
+        if (nmz_net_image_input(net, &to.image[0], &to.image[1], &to.image[2], &to.image_steps)) {
+            if (!rows) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "an image model reads a csv of image,text rows; '%s' is %s", dataset, format);
+            to.image_file = image_file;
+        }
         if ((s = rows ? nmz_dataset_load_text_csv(out, path, &to) : nmz_dataset_load_text(out, path, &to)) != NMZ_OK)
             return api_lib_fail(e, s, "reading the text");
         if (limit > 0 && limit < (*out)->n_samples) nmz_dataset_truncate(*out, limit);
@@ -439,6 +457,17 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
     for (i = 0; l0 && i < l0->in_rank; i++) nmzp_mw_int(w, l0->in_shape[i] == NMZ_ANY_LENGTH ? -1 : l0->in_shape[i]);
     nmzp_mw_end_arr(w);
     nmzp_mw_kint(w, "outputs", nmz_net_output_size(net));
+    { /* a join model's image: channels, height, width */
+        int c, h, wd;
+        if (nmz_net_image_input(net, &c, &h, &wd, NULL)) {
+            nmzp_mw_key(w, "image");
+            nmzp_mw_arr(w);
+            nmzp_mw_int(w, c);
+            nmzp_mw_int(w, h);
+            nmzp_mw_int(w, wd);
+            nmzp_mw_end_arr(w);
+        }
+    }
     nmzp_mw_kstr(w, "loss", nmz_loss_name(nmz_net_loss_kind(net)));
     nmzp_mw_kstr(w, "normalization", nmz_norm_name(nmz_net_normalization(net, NULL, NULL, NULL, NULL)));
     if (v) nmzp_mw_kint(w, "vocab_size", v->size);
@@ -1139,10 +1168,13 @@ static int line_in_file(const char *path, const char *full) {
 /* the options of models.generate and models.generate_stream (top_p, stop as a str or a list,
  * repetition_penalty, end); stops[] points into req */
 static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const char **stops, long *count,
-                       uint64_t *seed, int *length_set, api_error *e) {
+                       uint64_t *seed, int *length_set, float **image, api_error *e) {
     long n;
     double d;
-    int bad = 0, b;
+    int bad = 0, b, c, h, wd;
+    size_t ib = 0;
+    *image = NULL;
+    const unsigned char *img = nmzp_bin(nmzp_get(req, "image"), &ib);
     const nmzp_val *sv = nmzp_get(req, "stop"), *ev = nmzp_get(req, "end");
     *g = nmz_net_gen_opts(net); /* the model's length, temperature (0.7) and end */
     g->on_step = gen_aborted;
@@ -1199,13 +1231,24 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
         *length_set = 0;
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "no output length: set length N, or generate ... --length N");
     }
+    if (img && !nmz_net_image_input(net, &c, &h, &wd, NULL))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"image\": this model reads no image");
+    if (img) { /* a join model's: the file's bytes (PNG) */
+        if (!(*image = malloc((size_t)c * h * wd * sizeof **image))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        if (nmz_image_decode(img, ib, c, h, wd, *image) != NMZ_OK) {
+            free(*image);
+            *image = NULL;
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"image\": %s", nmz_last_error());
+        }
+        g->image = *image;
+    }
     *length_set = 1;
     return 0;
 }
 
 /* models.generate_stream: one running text, each piece to on_text as it is produced */
-int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         int *window, api_error *e) {
+static int work_generate_stream_with(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
+                         int *window, api_error *e, float **image) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];
     const nmz_vocab *v = nmz_net_vocab(net);
@@ -1214,7 +1257,7 @@ int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void 
     int length_set;
     char *out = NULL;
     nmz_status s;
-    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
+    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, image, e)) return -1;
     if (v && v->items) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "streaming is for running text, not a model of items");
     if (count > 1) return api_fail(e, NMZP_E_BAD_REQUEST, "streaming is for one text (count 1)");
     *window = nmz_gen_window(net, &g); /* the stream's head says so, before the text */
@@ -1226,10 +1269,18 @@ int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void 
     return 0;
 }
 
+int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
+                         int *window, api_error *e) {
+    float *image = NULL; /* "image": a join model's, decoded */
+    int r = work_generate_stream_with(net, req, on_text, arg, window, e, &image);
+    free(image);
+    return r;
+}
+
 /* chat.turn: the prime is the conversation so far (the program builds it); the session's cache keeps what it
  * shares with the last turn's, so only the new text is encoded. A chat ends at the end of a text too. */
-int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
-                   void *arg, int *reused, int *cached, api_error *e) {
+static int work_chat_turn_with(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
+                   void *arg, int *reused, int *cached, api_error *e, float **image) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];
     long count;
@@ -1240,7 +1291,7 @@ int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int 
     char *bytes = NULL;
     size_t n = 0;
     const unsigned char *b = nmzp_bin(nmzp_get(req, "prime"), &n);
-    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
+    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, image, e)) return -1;
     if (count > 1) return api_fail(e, NMZP_E_BAD_REQUEST, "a chat turn is one answer (count 1)");
     if (b) { /* the conversation as bytes: a byte-level model's answers need not be valid UTF-8 */
         if (memchr(b, 0, n)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"prime\" has a zero byte");
@@ -1267,7 +1318,15 @@ int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int 
     return 0;
 }
 
-int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
+int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
+                   void *arg, int *reused, int *cached, api_error *e) {
+    float *image = NULL; /* "image": a join model's, decoded */
+    int r = work_chat_turn_with(net, gen, req, on_text, arg, reused, cached, e, &image);
+    free(image);
+    return r;
+}
+
+static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e, float **image) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];
     const nmz_vocab *v = nmz_net_vocab(net);
@@ -1276,7 +1335,7 @@ int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     long count = 0;
     int length_set = 0, new_only = 0, b, i;
     uint64_t seed = 1;
-    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, e)) return -1;
+    if (gen_options(net, req, &g, stops, &count, &seed, &length_set, image, e)) return -1;
     if (nmzp_get_bool(req, "new_only", &b)) new_only = b;
     if (nmz_gen_window(net, &g)) nmzp_mw_kint(w, "window", nmz_gen_window(net, &g)); /* the text slides past it */
     if (dataset) {
@@ -1376,6 +1435,13 @@ int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         free(seen);
     }
     return 0;
+}
+
+int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
+    float *image = NULL; /* "image": a join model's, decoded */
+    int r = work_generate_with(net, req, w, e, &image);
+    free(image);
+    return r;
 }
 
 /* --------------------------------------------------------------- trace */

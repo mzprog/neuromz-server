@@ -254,6 +254,10 @@ long long store_owner_usage(const char *owner);
 int store_project_count(const char *project); /* models and datasets */
 int store_project_purge(const char *project, api_error *e); /* deletes them all */
 int store_dataset_sha(const char *project, const char *name, char out[65]);  /* 0 = it exists */
+/* a project's images (an image,text CSV names them sha256:HEX): their files by SHA-256 (64 lowercase hex digits; -1:
+ * not one), and one stored */
+int store_image_path(const char *project, const char *hex, char *out, size_t n);
+int store_put_image(const char *project, const char *hex, const void *p, size_t n);
 int store_model_version(const char *project, const char *name, long *version); /* 0 = it exists */
 /* the model's file and its stamp: a number that changes at every write of the file, in this process */
 int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,

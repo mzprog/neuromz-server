@@ -4642,6 +4642,110 @@ static void t_text_rows(void) {
             nmzp_val_free(v);
         }
     }
+    { /* an image model: images kept by hash (checked), its CSV naming them, training and generate with an image */
+        static const unsigned char red[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x78, 0x26, 0x27, 0x07, 0x44, 0x0c, 0x10, 0x40, 0x1c, 0x07, 0x00, 0x0d, 0x53, 0x09, 0x11, 0x1e, 0x53, 0x7f, 0x5d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        static const unsigned char blue[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x13, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x03, 0x39, 0xb9, 0x67, 0x40, 0xc4, 0x40, 0x1c, 0x07, 0x00, 0xca, 0x64, 0x09, 0x11, 0x10, 0xc9, 0x71, 0x95, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        const unsigned char *img[2] = {red, blue};
+        size_t isz[2] = {sizeof red, sizeof blue}, i;
+        char hex[2][65], csv[2400];
+        unsigned char both[sizeof red + sizeof blue];
+        nmzp_client c;
+        for (i = 0; i < 2; i++) nmzp_sha256_hex(img[i], isz[i], hex[i]);
+        memcpy(both, red, sizeof red);
+        memcpy(both + sizeof red, blue, sizeof blue);
+        for (k = 0; k < 3; k++) { /* missing, a wrong file (refused), the two */
+            begin(&r, k == 0 ? "images.missing" : "images.upload");
+            nmzp_mw_key(&r.w, "hashes");
+            nmzp_mw_arr(&r.w);
+            for (i = 0; i < 2; i++) nmzp_mw_str(&r.w, hex[k == 1 ? 1 - i : i]);
+            nmzp_mw_end_arr(&r.w);
+            if (k) {
+                nmzp_mw_key(&r.w, "sizes");
+                nmzp_mw_arr(&r.w);
+                for (i = 0; i < 2; i++) nmzp_mw_int(&r.w, (long long)isz[i]);
+                nmzp_mw_end_arr(&r.w);
+                nmzp_mw_kint(&r.w, "size", (long long)sizeof both);
+            }
+            nmzp_mw_end_map(&r.w);
+            v = NULL;
+            nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+            if (k == 0) {
+                const nmzp_val *m;
+                CHECK(nmzp_call(&c, &r.b, &v, &e) == 0 && (m = nmzp_get(v, "missing")) && m->n == 2,
+                      "images.missing: both (%s)", e.message);
+            } else if (k == 1) {
+                CHECK(nmzp_call_upload_mem(&c, &r.b, both, sizeof both, &v, &e) != 0 && !strcmp(e.name, "integrity_error"),
+                      "images.upload of files not of their hashes: integrity_error (%s)", e.name);
+            } else {
+                long long stored = 0;
+                CHECK(nmzp_call_upload_mem(&c, &r.b, both, sizeof both, &v, &e) == 0 && nmzp_get_int(v, "stored", &stored) &&
+                          stored == 2,
+                      "images.upload: %s", e.message);
+            }
+            nmzp_client_close(&c);
+            nmzp_buf_free(&r.b);
+            nmzp_val_free(v);
+        }
+        snprintf(csv, sizeof csv, "image,text\n");
+        for (i = 0; i < 20; i++)
+            snprintf(csv + strlen(csv), sizeof csv - strlen(csv), "sha256:%s,%s\n", hex[i % 2], i % 2 ? "blue" : "red");
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-caps", "csv", csv, strlen(csv), NULL), "ok"), "upload it-caps");
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-join");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        {
+            const char *a[] = {"join(", "image", "3x4x4", "16:patch:k=2", "+", "text", "8", "16:embed", ")",
+                               "16:attn=prefix", "96:out", "--seed", "5", "--lr", "0.01"};
+            for (i = 0; i < sizeof a / sizeof a[0]; i++) nmzp_mw_str(&r.w, a[i]);
+        }
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "line", ""), "join( image 3x4x4 + text 8 ) 16 -> block 16 "
+                                                                              "attn=prefix -> out 96"),
+              "a join model: %s", v ? str_or(v, "line", "") : e.message);
+        nmzp_val_free(v);
+        v = get("models.describe", "name", "it-join");
+        {
+            const nmzp_val *im = nmzp_get(v, "image");
+            long long d[3] = {0, 0, 0};
+            for (i = 0; im && i < im->n && i < 3; i++) nmzp_int(im->items[i], &d[i]);
+            CHECK(im && im->n == 3 && d[0] == 3 && d[1] == 4 && d[2] == 4, "describe: image [3, 4, 4]");
+        }
+        nmzp_val_free(v);
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-join");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 60);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job on the join model");
+        v = job_end(id);
+        CHECK(!strcmp(str_or(v, "state", ""), "succeeded"), "the join model trains: %s (%s)", str_or(v, "state", "?"),
+              str_or(nmzp_get(v, "error"), "message", ""));
+        nmzp_val_free(v);
+        for (k = 0; k < 2; k++) { /* with its image: the text about it; without: refused */
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-join");
+            nmzp_mw_kint(&r.w, "seed", 1);
+            nmzp_mw_kfloat(&r.w, "temperature", 0.1);
+            if (!k) nmzp_mw_kbin(&r.w, "image", blue, sizeof blue);
+            v = NULL;
+            if (!k) {
+                const nmzp_val *t;
+                const char *s1;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && (t = nmzp_get(v, "texts")) && t->n == 1 &&
+                          (s1 = nmzp_str(t->items[0])) && !strcmp(s1, "blue"),
+                      "generate with the image: the text about it (%s)", e.message);
+            } else {
+                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image"), "generate without the image: %s",
+                      e.message);
+            }
+            nmzp_val_free(v);
+        }
+    }
 }
 
 /* ------------------------- training stages of one model, one after the other on the GPU */

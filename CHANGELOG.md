@@ -24,6 +24,11 @@ speaks has its own number (protocol 1,
 
 ### Added
 
+- Image models (capability `image-text`): `images.missing` and
+  `images.upload` keep a project's PNG images by SHA-256 (checked against
+  it); an image model's CSV names them `sha256:HEX` and trains, tests and
+  validates on them; `models.describe` `image`; `models.generate`,
+  `generate_stream` and `chat.turn` take `image` (a PNG's bytes).
 - A block's attention mode (`W:attn=causal|full|prefix` in `models.create`):
   saved with the model and shown in its description and `line`; a model
   with `attn=full` blocks refuses `models.generate`, chat and a training

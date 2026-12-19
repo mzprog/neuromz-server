@@ -328,6 +328,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "train-sample");    /* 2.2: jobs.train "sample", "sample_length"; a job's "sample"; "sample" events */
     nmzp_mw_str(w, "test-batch");      /* 2.2: models.test "batch": the passes' rows */
     nmzp_mw_str(w, "jobs-prune");      /* 2.2: jobs.prune */
+    nmzp_mw_str(w, "image-text");      /* 2.2: images.missing, images.upload; image,text CSVs; models.generate "image" */
     nmzp_mw_str(w, "importance-groups"); /* 2.2: a group at a time; a running job's "partial"; a cancel's "groups_total" */
     nmzp_mw_str(w, "output-accuracy"); /* 2.2: epoch "val_output_accuracy", models.test "output_accuracy" */
     nmzp_mw_str(w, "class-match");     /* 2.2: class labels matched by name to the model's classes */
@@ -1913,6 +1914,81 @@ done:
     return r;
 }
 
+/* ------------------------------------------------------------- images */
+
+#define IMAGES_PER_CALL 10000
+
+/* "hashes": a list of SHA-256 (64 lowercase hex digits), at most IMAGES_PER_CALL */
+static int image_hashes(const request *rq, const nmzp_val **out, api_error *e) {
+    const nmzp_val *v = nmzp_get(rq->args, "hashes");
+    char p[CFG_PATH];
+    size_t k;
+    if (!v || v->type != NMZP_ARRAY || v->n > IMAGES_PER_CALL)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"hashes\" is a list of at most %d SHA-256 (hex)", IMAGES_PER_CALL);
+    for (k = 0; k < v->n; k++)
+        if (!nmzp_str(v->items[k]) || store_image_path("default", nmzp_str(v->items[k]), p, sizeof p))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"hashes\": item %zu is not a SHA-256 (64 lowercase hex digits)", k + 1);
+    *out = v;
+    return 0;
+}
+
+/* images.missing: which of these images (an image,text CSV's) the project lacks */
+static int op_images_missing(request *rq, nmzp_mw *w, api_error *e) {
+    const nmzp_val *v;
+    char proj[65], p[CFG_PATH];
+    size_t k;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || image_hashes(rq, &v, e)) return -1;
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "missing");
+    nmzp_mw_arr(w);
+    for (k = 0; k < v->n; k++)
+        if (store_image_path(proj, nmzp_str(v->items[k]), p, sizeof p) || !plat_exists(p)) nmzp_mw_str(w, nmzp_str(v->items[k]));
+    nmzp_mw_end_arr(w);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* images.upload: the stream is the images' files one after another ("sizes"), each checked against its "hashes" */
+static int op_images_upload(request *rq, nmzp_mw *w, api_error *e) {
+    const nmzp_val *v, *sz = nmzp_get(rq->args, "sizes");
+    char proj[65], hex[65];
+    size_t k, at = 0, n = 0;
+    long long total = 0;
+    char *data = NULL;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || image_hashes(rq, &v, e)) return -1;
+    if (!sz || sz->type != NMZP_ARRAY || sz->n != v->n)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"sizes\" is a list of the images' sizes in bytes, one per hash");
+    for (k = 0; k < sz->n; k++) {
+        long long b;
+        if (sz->items[k]->type != NMZP_INT || (b = sz->items[k]->i) <= 0 || b > (64ll << 20))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sizes\": item %zu is not a size of 1 byte to 64 MiB", k + 1);
+        total += b;
+    }
+    if (total != plat_file_size(rq->file) || total > (256ll << 20))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "the stream is the images' files, %lld bytes (at most 256 MiB a call)", total);
+    if (!(data = plat_read_file(rq->file, (size_t)total, &n)) || n != (size_t)total) {
+        free(data);
+        return api_fail(e, NMZP_E_INTERNAL, "cannot read the uploaded images");
+    }
+    for (k = 0; k < v->n; at += (size_t)sz->items[k]->i, k++) {
+        size_t b = (size_t)sz->items[k]->i;
+        nmzp_sha256_hex(data + at, b, hex);
+        if (strcmp(hex, nmzp_str(v->items[k])) || b < 8 || memcmp(data + at, "\x89PNG\r\n\x1a\n", 8)) {
+            free(data);
+            return api_fail(e, NMZP_E_INTEGRITY, "image %zu is not the PNG file of its hash", k + 1);
+        }
+        if (store_put_image(proj, hex, data + at, b)) {
+            free(data);
+            return api_fail(e, NMZP_E_INTERNAL, "cannot store the images");
+        }
+    }
+    free(data);
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "stored", (long long)v->n);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
 /* how many bytes of an interrupted upload the server holds */
 static int op_upload_offset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *sha = nmzp_get_str(rq->args, "sha256");
@@ -2475,6 +2551,8 @@ static const struct op {
              {"datasets.derive", PERM_TRAIN, OP_UPLOAD, op_derive_dataset, NULL},
              {"datasets.register", PERM_TRAIN, 0, op_register_dataset, NULL},
              {"datasets.list", PERM_READ, 0, op_list_datasets, NULL},
+             {"images.missing", PERM_TRAIN, 0, op_images_missing, NULL},
+             {"images.upload", PERM_TRAIN, OP_UPLOAD, op_images_upload, NULL},
              {"storage.usage", PERM_READ, 0, op_storage_usage, NULL},
              {"datasets.describe", PERM_READ, 0, op_describe_dataset, NULL},
              {"datasets.delete", PERM_TRAIN, 0, op_delete_dataset, NULL},
