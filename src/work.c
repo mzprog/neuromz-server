@@ -369,10 +369,13 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
     nmz_status s;
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts win = nmz_window_defaults();
-    int windowed = 0, chosen, flags = inputs_only, held = 0, targets_ignored;
+    int windowed = 0, chosen, flags = inputs_only, held = 0, targets_ignored, resize = 0;
     *out = NULL;
     inputs_only &= 1;
     if ((chosen = data_selection(req, flags, &sel, &win, &windowed, e)) < 0) return -1;
+    nmzp_get_bool(req, "resize", &resize); /* an image of another size fitted, not refused */
+    if (resize && !nmz_net_image_input(net, NULL, NULL, NULL, NULL))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "resize is for an image model's images");
     if (!dataset || !*dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "a dataset is needed");
     if (store_dataset_files(t_project, dataset, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) return -1;
     if (nmz_net_is_sequence(net)) {
@@ -394,6 +397,7 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
         to.max_len = nmz_net_context_length(net) > 0 ? nmz_net_context_length(net) : 0;
         to.input_column = sel.inputs;
         to.output_column = sel.targets;
+        to.image_resize = resize;
         if (nmz_net_image_input(net, &to.image[0], &to.image[1], &to.image[2], &to.image_steps)) {
             if (!rows) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "an image model reads a csv of image,text rows; '%s' is %s", dataset, format);
             to.image_file = image_file;
@@ -1233,9 +1237,11 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
     }
     if (img && !nmz_net_image_input(net, &c, &h, &wd, NULL))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"image\": this model reads no image");
-    if (img) { /* a join model's: the file's bytes (PNG) */
+    if (img) { /* a join model's: the file's bytes (PNG); "resize": of another size, fitted */
+        int resize = 0;
+        nmzp_get_bool(req, "resize", &resize);
         if (!(*image = malloc((size_t)c * h * wd * sizeof **image))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
-        if (nmz_image_decode(img, ib, c, h, wd, *image) != NMZ_OK) {
+        if (nmz_image_decode(img, ib, c, h, wd, resize, *image) != NMZ_OK) {
             free(*image);
             *image = NULL;
             return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"image\": %s", nmz_last_error());
