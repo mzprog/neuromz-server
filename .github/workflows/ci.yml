@@ -10,8 +10,8 @@
 # try one.
 name: CI
 # Local checks are the rule (scripts/linux-check.sh and the Windows check): CI only shows visitors that a
-# release works. It runs on pushes to pre-release (fast-forwarded from 2.1.0-dev) and to the release branch
-# (main; master until it is renamed), on tags, and by hand; never on 2.1.0-dev.
+# release works. It runs on pushes to pre-release (fast-forwarded from 2.2.0-dev) and to the release branch
+# (main; master until it is renamed), on tags, and by hand; never on 2.2.0-dev.
 on:
   push:
     branches: [pre-release, main, master]

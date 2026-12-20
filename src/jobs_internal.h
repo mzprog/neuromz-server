@@ -27,6 +27,10 @@ struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while t
 #define JOB_FILE_EXT {".json", ".events", ".out.csv"}
 enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_FILES };
 
+#define JOB_SAMPLES 10         /* the samples a job keeps (the newest) */
+#define JOB_SAMPLE_LENGTH 200  /* a sample's characters (tokens) when the request does not say */
+#define JOB_SAMPLE_MAX 4000    /* and at most */
+
 typedef struct job {
     char id[24], project[65], batch_id[24], owner[65], model[65], dataset[65], validation[65];
     char tags[104]; /* the job's tags, comma-separated (at most 4 names) */
@@ -36,6 +40,27 @@ typedef struct job {
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
+    int ckpt_minutes, ckpt_batch; /* ... and every ckpt_minutes during an epoch; the last one's batch of its epoch */
+    double ckpt_t;                /* when the last checkpoint was written (or the training started)            */
+    char phase[12];               /* running: training, evaluating, validating, saving ("" before)             */
+    /* a stage of a plan (its request's "stage"): its number in the plan and the plan's stages (0: no plan), and its
+     * share of the plan's one schedule (nmz_train_opts schedule_from, schedule_span) */
+    int stage_k, stage_n;
+    double sched_from, sched_span;
+    /* resumed after a restart from its checkpoint: the epoch it went on in and the batches of it done before (0 = a
+     * run from the start); resumes = how many times */
+    int resume_epoch, resumes;
+    long resume_batch;
+    /* --sample: a short text generated from the model after each epoch (each stage: at its end), the last ones kept */
+    char *sample_prime;
+    int sample_length;
+    struct job_sample {
+        int epoch;
+        char *text;
+    } samples[JOB_SAMPLES];
+    int n_samples;
+    int run_batch, run_accumulate; /* the run's mini-batch and the mini-batches an update (the result says them) */
+    long long ph_done, ph_total;  /* evaluating, validating: the samples measured of the pass's                */
     nmz_net *run_net;           /* the net a training job trains (while it runs; not kept) */
     const nmz_dataset *run_ds;  /* the rows the health checks run on (while it runs; not kept) */
     struct prefetch *run_pf;    /* the model's next training job's datasets, parsed meanwhile (while it runs) */
@@ -46,6 +71,8 @@ typedef struct job {
     double wp_value;
     const user *run_owner;
     char device_req[8], device[8], save[8], output_model[80], dataset_sha[65], validation_sha[65];
+    char from_model[65]; /* output_model: the model the job copied into its model at the submission ("" = none) */
+    int model_gone;      /* its model was deleted since (or replaced by another of the same name): not that model's job */
     unsigned owner_perms;
     int owner_legacy;
     long seq, model_version, attempt;
@@ -62,6 +89,8 @@ typedef struct job {
     char norm_from[65];       /* normalize_from: a dataset the job reads too */
     unsigned char *result_mp; /* predict, importance: the result, an encoded map */
     size_t result_n;
+    unsigned char *groups_mp; /* a running importance job: the groups finished so far ("partial"), an encoded map */
+    size_t groups_n;
     /* progress */
     int epoch, epochs, batch, batches;
     long long batches_done; /* long long: epochs x batches overflows a 32-bit long (Windows) on big jobs */
@@ -120,6 +149,7 @@ int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
 int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
 int sets_sha(const char *project, char (*sets)[65], int n, char out[65]);
 void fill_from_body(job *j);
+void job_extras(job *j, const nmzp_val *req);
 void write_job(job *j);
 void append_event(job *j, const jevent *ev);
 void remove_job_files(const char *id);
@@ -131,6 +161,7 @@ int gpu_exhausted(const job *j);
 void num_or_null(nmzp_mw *w, const char *k, double v, int have);
 long long steps_total(const job *j);
 void job_object(const job *j, nmzp_mw *w);
+void job_phase(const job *j, nmzp_mw *w);
 void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] of those bits */
 void push_event(job *j, const char *type, const void *data, size_t n);
 void push_state(job *j, const char *type);
@@ -140,9 +171,13 @@ int jobs_worker(void);         /* this worker's number (1 ...), 0 outside the wo
 void run_kept_drop(const char *unless); /* the net this worker kept goes, unless it is for job `unless` */
 batch *find_batch(const char *id);
 void free_job(job *j);
+void drop_samples(job *j);
+char *job_strdup(const char *s); /* malloc'd copy, NULL when out of memory */
+void add_sample(job *j, int epoch, char *text); /* text: malloc'd, the job's now */
 void finish(job *j, int state);
 void fail_job(job *j, const api_error *e);
 int visible(const job *j, const user *u);
+int has_tag(const job *j, const char *tag); /* one of its tags */
 int may_manage(const job *j, const user *u);
 void run_job(job *j);
 void promote(void);

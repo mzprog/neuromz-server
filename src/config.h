@@ -30,9 +30,11 @@ typedef struct server_config {
     /* [jobs] */
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
+    int checkpoint_minutes; /* ... and every N minutes during an epoch; 0 = never */
+    int split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
     /* [limits] */
-    int max_frame_mb, max_inflight, max_epochs;
+    int max_frame_mb, max_inflight, max_epochs, max_generate_count;
     int max_message_mb; /* a request or an answer larger than a frame, as a stream (§8.3): at most this; 0 = none */
     int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
     /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */

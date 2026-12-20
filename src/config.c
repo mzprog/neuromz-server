@@ -162,6 +162,16 @@ static const key k_keys[] = {
      "A training job saves its model as MODEL@checkpoint every N epochs (a read-only version that\n"
      "test and predict read while it trains), when the request does not say (checkpoint_every);\n"
      "0 = none unless asked."},
+    {"jobs", "checkpoint_minutes", T_INT, "30", 0, 100000, NULL, F(checkpoint_minutes),
+     "A training job also saves MODEL@checkpoint every N minutes while it trains, within an epoch\n"
+     "too, so that a crash or a stop loses at most N minutes of work, when the request does not say\n"
+     "(checkpoint_minutes); 0 = never. The default, 30, costs one model write per half hour."},
+    {"jobs", "split_mb", T_INT, "10", 0, 1000000, NULL, F(split_mb),
+     "A training request that asks for it (split; `train` does for one large file or a folder) is cut\n"
+     "into parts of at most this many MiB, trained one after the other as the stages of a plan: data\n"
+     "too large for one job (a tensor too large) trains in parts. 0 = no limit by size."},
+    {"jobs", "split_rows", T_INT, "10000", 0, 1000000000, NULL, F(split_rows),
+     "... and of at most this many rows of a CSV dataset (text is cut by size). 0 = no limit by rows."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
     {"jobs", "resume_interrupted", T_BOOL, "true", 0, 0, NULL, F(resume_interrupted),
@@ -188,6 +198,9 @@ static const key k_keys[] = {
      "uncompressed uploads only (the capability upload-zstd is not announced)."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
+    {"limits", "max_generate_count", T_INT, "64", 1, 10000, NULL, F(max_generate_count),
+     "The most texts or images one generate request may ask for (count): they are made while\n"
+     "the request waits, on one of the server's threads. A larger count is refused at once."},
     {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
      "Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its\n"
      "attention cache between turns on its device (one on the GPU keeps the GPU until it ends).\n"

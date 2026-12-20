@@ -196,6 +196,97 @@ int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     return r;
 }
 
+/* who may delete a batch: its owner with train, the project's owner, or an admin */
+static int may_delete_batch(const batch *b, const user *u) {
+    return (u->perms & PERM_ADMIN) || (accounts_role(b->project, u) >= ROLE_TRAINER &&
+                                       (!strcmp(b->owner, u->name) || accounts_role(b->project, u) >= ROLE_OWNER));
+}
+
+static int listed(job *const *v, int n, const job *j) {
+    int k;
+    for (k = 0; k < n; k++)
+        if (v[k] == j) return 1;
+    return 0;
+}
+
+/* jobs.prune: now, what keep_finished_hours would delete later: the succeeded, failed and cancelled jobs u may
+ * delete that the filters let through, and each batch whose last job goes with them. Waiting, running and
+ * interrupted jobs (an interrupted one runs again) stay, and so does a job being followed. */
+int jobs_prune(const char *project, const char *model, const char *tag, const char *state, long long older_than_s,
+               int dry_run, const user *u, nmzp_mw *w, api_error *e) {
+    job *j, **gone = NULL;
+    batch **pb;
+    int n = 0, cap = 0, followed = 0, k, nb = 0;
+    long long now = nmzp_now();
+    if (state && *state && strcmp(state, "succeeded") && strcmp(state, "failed") && strcmp(state, "cancelled"))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "state is succeeded, failed or cancelled: only finished jobs are pruned");
+    if (older_than_s < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "older_than is seconds, 0 or more");
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next) {
+        if (project ? strcmp(j->project, project) != 0 : !visible(j, u)) continue;
+        if (j->state != J_SUCCEEDED && j->state != J_FAILED && j->state != J_CANCELLED) continue;
+        if ((state && *state && strcmp(state, k_state[j->state])) || (model && *model && strcmp(model, j->model)) ||
+            (tag && *tag && !has_tag(j, tag)) || now - j->finished < older_than_s || !may_delete(j, u))
+            continue;
+        if (j->watchers) {
+            followed++;
+            continue;
+        }
+        if (n == cap) {
+            job **g = realloc(gone, (size_t)(cap = cap ? cap * 2 : 64) * sizeof *g);
+            if (!g) {
+                plat_unlock(&g_mu);
+                free(gone);
+                return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+            }
+            gone = g;
+        }
+        gone[n++] = j;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kbool(w, "dry_run", dry_run);
+    nmzp_mw_key(w, "deleted");
+    nmzp_mw_arr(w);
+    for (k = 0; k < n; k++) nmzp_mw_str(w, gone[k]->id);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "batches"); /* those whose last job is among them */
+    nmzp_mw_arr(w);
+    for (pb = &g_batches; *pb;) {
+        batch *b = *pb;
+        int mine = 0, left = 0;
+        for (j = g_jobs; j && !left; j = j->next)
+            if (!strcmp(j->batch_id, b->id)) {
+                if (listed(gone, n, j)) mine = 1;
+                else left = 1;
+            }
+        if (!mine || left || !may_delete_batch(b, u)) {
+            pb = &b->next;
+            continue;
+        }
+        nmzp_mw_str(w, b->id);
+        nb++;
+        if (dry_run) {
+            pb = &b->next;
+            continue;
+        }
+        {
+            char p[CFG_PATH];
+            if (!job_file(b->id, ".batch.json", p, sizeof p)) plat_remove(p);
+        }
+        *pb = b->next;
+        free(b);
+    }
+    nmzp_mw_end_arr(w);
+    nmzp_mw_kint(w, "followed", followed); /* being followed right now: kept */
+    nmzp_mw_end_map(w);
+    for (k = 0; k < n && !dry_run; k++) unlink_job(gone[k]);
+    plat_unlock(&g_mu);
+    free(gone);
+    if (!dry_run && (n || nb))
+        log_line(LOG_INFO, "job", "message=%s jobs=%d batches=%d user=%s", log_quote("pruned"), n, nb, log_quote(u->name));
+    return 0;
+}
+
 int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     batch *b, **pb;
     job *j, *next;
@@ -279,6 +370,7 @@ static int batch_payload(nmzp_buf *b, const job *j) { /* lock held */
     nmzp_mw_kfloat(&w, "learning_rate", j->lr);
     nmzp_mw_kint(&w, "done", j->batches_done);
     nmzp_mw_kint(&w, "total", steps_total(j));
+    if (j->phase[0]) job_phase(j, &w);
     nmzp_mw_end_map(&w);
     r = nmzp_mw_done(&w) || event_payload(b, "batch", 0, d.data, d.len);
     nmzp_buf_free(&d);

@@ -204,8 +204,9 @@ sharing `jobs_internal.h`.
   spliced into answers, so a listing loads no model. JSON-text descriptions of an older store are
   rebuilt from the `.nmz` files once, at start-up.
 - **Writers claim.** A job writing its model (`save=server` training, or training a client model)
-  claims it (see the model queue); a claimed model cannot be deleted or overwritten. A `save=client`
-  job on a stored model writes a new model `NAME.jID`, so many may train from one.
+  claims it (see the model queue); a claimed model cannot be deleted or overwritten. A training job
+  always writes the model it trains (2.2.0): `save` never turns it into another model. To train from
+  one model into another, `output_model` copies it at submission, and the job trains the copy.
 - **`upload_sha256`** is the SHA-256 of the bytes `models.upload` received, kept with that version;
   every other write clears it. Clients skip uploading an unchanged file (capability `model-dedupe`).
 - **An upload is checked as it is read, then kept as sent**: the library reads the whole file
@@ -347,9 +348,12 @@ sharing `jobs_internal.h`.
   `keep_finished_hours` when positive (default 0); a batch goes with its last job.
 - **Restarts:** queued jobs reclaim their models and datasets. A job found running (a crash) or
   interrupted by a stop is re-queued when its model version and dataset SHA-256s (a hash of hashes
-  for several) are unchanged: training is deterministic, so the rerun gives the same result
-  (`resume_interrupted` turns it off). Otherwise it is `interrupted`, reason in its error, until
-  `jobs.retry`.
+  for several) are unchanged (`resume_interrupted` turns it off). Otherwise it is `interrupted`,
+  reason in its error, until `jobs.retry`. A training job re-queued so goes on from
+  `MODEL@checkpoint` when that checkpoint is its own (`store_model_job`): the epoch after a whole
+  epoch's checkpoint, else the checkpoint's epoch at its batch (`resume_epoch`, `resume_batch`; the
+  library skips the batches done and puts the schedule where it was); without one it runs from the
+  start. `resumed` (times, epoch, batch) is in the job; `jobs.retry` always starts again.
 - **Cancel:** a flag makes `on_batch` return non-zero and the library stops after the batch. A
   queued or held job ends `cancelled` at once. A cancelled training job writes its finished batches
   by the save rules (PROTOCOL.md, jobs). A running or preparing job asked to stop shows `cancelling`
@@ -437,9 +441,26 @@ sharing `jobs_internal.h`.
   and checks for cancel and stop every 16,384 rows; importance reports passes.
 - **A training result** has `early_stopped`, `target_loss`, `norm_fit_rows`, `train_samples`,
   `val_samples` (lazy windows too) and `val_random` (item validation rows are random).
-- **Checkpoints:** every `checkpoint_every` epochs (the request's, else `[jobs]`, default 0) the
-  epoch callback, outside the lock, stores `MODEL@checkpoint` (a read-only version); a failed save
-  is logged and training goes on (`checkpoint_epoch`, `checkpoint`).
+- **Plans** (`jobs_plan.c`, capability `train-plans`): a `jobs.train` with `stages` (one stage per
+  dataset) or `split` becomes one batch of training jobs on the model, each from the one before.
+  With `split`, a dataset larger than `[jobs] split_mb` (10) or, for a CSV, `split_rows` (10 000;
+  the "tensor too large" failure was past that) is cut into stored datasets `NAME.p01` ...: text
+  at line ends, CSV rows with the header repeated in each (a part whose SHA-256 is stored already
+  is reused). The stages share one schedule: each gets `schedule_from` and `schedule_span`, its
+  share of the plan by bytes, so the warmup happens once and the decay runs to the end of the
+  last stage (`nmz_train_opts.schedule_from/span`). Labels are `stageN`, N going on from the
+  largest stored `@stageN` of the model and of its queued jobs (plans are serialized by their own
+  lock), or the request's `labels` / `as` (the last stage's). A stage that cannot be queued cancels
+  the ones queued before it. The answer is the plan (stages, how each dataset was cut) and the jobs.
+- **Samples:** `sample` (a prime) makes a training job of a text model generate `sample_length`
+  (200, at most 4000) characters with seed 1 after each epoch, or at the end of a plan's stage,
+  outside the lock; the newest 10 are kept in the job (`sample`) and sent as `sample` events. A
+  failed generation is logged and training goes on.
+- **Checkpoints:** every `checkpoint_every` epochs (the request's, else `[jobs]`, default 0), and
+  every `checkpoint_minutes` (the request's, else `[jobs] checkpoint_minutes`, default 30; 0 none),
+  also between an epoch's batches, the callback, outside the lock, stores `MODEL@checkpoint` (a
+  read-only version); a failed save is logged and training goes on (`checkpoint_epoch`,
+  `checkpoint_batch`, `checkpoint`).
 - **Metrics:** jobs train with `output_metrics` on: bce outputs' AUC on epoch events (one extra
   validation pass, only with bce heads and a validation split).
 - **Collapse checks:** the program's checks and thresholds (dead relu units, constant outputs, a

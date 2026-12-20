@@ -44,6 +44,79 @@ static int health_now(job *j, int epoch) {
     return bits;
 }
 
+/* MODEL@checkpoint, a read-only version others read while this job trains on: the net as it is now, at batch
+ * at_batch of epoch `epoch` (all of its batches: its end). Outside the lock; a failed save is logged and training
+ * goes on */
+static void checkpoint(job *j, int epoch, int at_batch) {
+    char ver[100];
+    int created = 0;
+    api_error ce;
+    if (!j->run_net || !j->run_owner) return;
+    memset(&ce, 0, sizeof ce);
+    snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
+    if (strlen(ver) <= 64 &&
+        !store_put_model(j->project, ver, j->run_owner, "server", j->run_net, 1, NULL, NULL, &created, &ce)) {
+        store_model_set_job(j->project, ver, j->id);
+        plat_lock(&g_mu);
+        j->ckpt_epoch = epoch;
+        j->ckpt_batch = at_batch;
+        j->ckpt_t = nmzp_clock();
+        push_state(j, "state");
+        plat_unlock(&g_mu);
+    } else {
+        log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(ce.message[0] ? ce.message : "the checkpoint was not saved"));
+    }
+}
+
+/* checkpoint_minutes since the last checkpoint (or the start of the training) */
+static int checkpoint_due(const job *j) {
+    return j->ckpt_minutes > 0 && nmzp_clock() - j->ckpt_t >= j->ckpt_minutes * 60.0;
+}
+
+/* --sample: the model's continuation of the prime now (between epochs: the training's graphs are recorded again at the
+ * start of the next one, and the generation has a random generator of its own), kept with the job and sent as a
+ * "sample" event. Outside the lock; a failed one is logged and training goes on */
+static void make_sample(job *j, nmz_net *net, int epoch) {
+    nmz_gen_opts g;
+    char *text = NULL;
+    nmz_status s;
+    if (!j->sample_prime) return;
+    g = nmz_net_gen_opts(net); /* the model's temperature and end */
+    g.prime = j->sample_prime;
+    g.length = j->sample_length;
+    g.seed = 1; /* the same draw each time: the texts differ by what the model learned */
+    if ((s = nmz_net_generate(net, &g, &text, NULL)) != NMZ_OK || !text) {
+        log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(nmz_last_error()));
+        free(text);
+        return;
+    }
+    plat_lock(&g_mu);
+    {
+        nmzp_buf b;
+        nmzp_mw w;
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_kint(&w, "epoch", epoch);
+        nmzp_mw_kstr(&w, "text", text);
+        nmzp_mw_end_map(&w);
+        if (!nmzp_mw_done(&w)) push_event(j, "sample", b.data, b.len);
+        nmzp_buf_free(&b);
+    }
+    add_sample(j, epoch, text);
+    write_job(j);
+    plat_unlock(&g_mu);
+}
+
+static void set_phase(job *j, const char *phase) { /* lock held */
+    if (strcmp(j->phase, phase)) {
+        snprintf(j->phase, sizeof j->phase, "%s", phase);
+        j->ph_done = j->ph_total = 0;
+        j->batch_seq++;
+        plat_cond_broadcast(&g_events);
+    }
+}
+
 static int on_epoch(const nmz_epoch_info *info, void *ud) {
     job *j = (job *)ud;
     nmzp_buf b;
@@ -64,6 +137,10 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     num_or_null(&w, "accuracy", info->accuracy, 1);
     num_or_null(&w, "val_loss", info->val_loss, 1);
     num_or_null(&w, "val_accuracy", info->val_accuracy, 1);
+    if (!isnan(info->psnr)) { /* an image output's, in dB */
+        num_or_null(&w, "psnr", info->psnr, 1);
+        num_or_null(&w, "val_psnr", info->val_psnr, 1);
+    }
     nmzp_mw_kfloat(&w, "learning_rate", info->learning_rate);
     nmzp_mw_kint(&w, "clipped_batches", info->clipped_batches);
     nmzp_mw_kbool(&w, "improved", info->improved);
@@ -73,6 +150,12 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
         nmzp_mw_arr(&w);
         for (k = 0; k < info->n_val_auc; k++) nmzp_mw_float(&w, info->val_auc[k]); /* not finite: nil */
         nmzp_mw_end_arr(&w);
+        if (info->val_output_accuracy) { /* and each one's accuracy (p >= 0.5); val_accuracy is their mean */
+            nmzp_mw_key(&w, "val_output_accuracy");
+            nmzp_mw_arr(&w);
+            for (k = 0; k < info->n_val_auc; k++) nmzp_mw_float(&w, info->val_output_accuracy[k]);
+            nmzp_mw_end_arr(&w);
+        }
     }
     if (warn) warning_objects(j, warn, &w); /* the ones found at this epoch */
     nmzp_mw_kfloat(&w, "elapsed_s", nmzp_clock() - j->t0);
@@ -84,23 +167,9 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     stop = j->cancel || j->interrupt || g_stopping;
     plat_unlock(&g_mu);
     nmzp_buf_free(&b);
-    if (!stop && j->ckpt_every > 0 && info->epoch % j->ckpt_every == 0 && j->run_net && j->run_owner) {
-        /* MODEL@checkpoint, a read-only version others read while this job trains on */
-        char ver[100];
-        int created = 0;
-        api_error ce;
-        memset(&ce, 0, sizeof ce);
-        snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
-        if (strlen(ver) <= 64 && !store_put_model(j->project, ver, j->run_owner, "server", j->run_net, 1, NULL, NULL, &created, &ce)) {
-            store_model_set_job(j->project, ver, j->id);
-            plat_lock(&g_mu);
-            j->ckpt_epoch = info->epoch;
-            push_state(j, "state");
-            plat_unlock(&g_mu);
-        } else {
-            log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(ce.message[0] ? ce.message : "the checkpoint was not saved"));
-        }
-    }
+    if (!stop && ((j->ckpt_every > 0 && info->epoch % j->ckpt_every == 0) || checkpoint_due(j)))
+        checkpoint(j, info->epoch, j->batches);
+    if (!stop && !j->stage_n && j->run_net) make_sample(j, j->run_net, info->epoch); /* plain training: each epoch's */
     return stop;
 }
 
@@ -114,11 +183,29 @@ static int on_batch(const nmz_batch_info *info, void *ud) {
     if (isfinite(info->loss)) j->loss = info->loss;
     j->lr = info->learning_rate;
     j->batch_seq++;
+    set_phase(j, "training");
     stop = j->cancel || j->interrupt || g_stopping;
     plat_unlock(&g_mu);
     if (j->batch_seq % 8 == 0) plat_cond_broadcast(&g_events); /* live batch events: a few per second at most */
+    if (!stop && checkpoint_due(j) && info->batch < info->n_batches) /* (an epoch's last: at its end, measured) */
+        checkpoint(j, info->epoch, info->batch);
     if (!stop && j->run_pf && prefetch_due(j->run_pf, nmzp_clock())) /* the next stage, submitted since */
         prefetch_next(j, j->run_pf);
+    return stop;
+}
+
+/* the passes that measure an epoch: the phase and its samples, live (a few events per second at most) */
+static int on_phase(const nmz_phase_info *info, void *ud) {
+    job *j = (job *)ud;
+    int stop;
+    plat_lock(&g_mu);
+    set_phase(j, info->phase == NMZ_PHASE_VALIDATING ? "validating" : "evaluating");
+    j->ph_done = info->done;
+    j->ph_total = info->total;
+    j->batch_seq++;
+    stop = j->cancel || j->interrupt || g_stopping;
+    plat_unlock(&g_mu);
+    if (info->done == 0 || info->done == info->total) plat_cond_broadcast(&g_events);
     return stop;
 }
 
@@ -254,6 +341,45 @@ static int importance_pass(int done, int total, void *ud) {
     return j->cancel || j->interrupt;
 }
 
+/* a group has all its repeats: the groups so far, for jobs.status while the job runs ("partial": the result's
+ * fields, with groups_total; imp->n_groups is the set's until the end) */
+static void importance_group(const nmz_importance *imp, int g, void *ud) {
+    job *j = (job *)ud;
+    nmzp_buf b;
+    nmzp_mw w;
+    int k;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "samples", imp->samples);
+    nmzp_mw_kint(&w, "repeats", imp->repeats);
+    nmzp_mw_kfloat(&w, "base_loss", imp->base_loss);
+    nmzp_mw_kfloat(&w, "scale_ratio", imp->scale_ratio); /* not finite: nil */
+    nmzp_mw_kint(&w, "groups_total", imp->n_groups);
+    nmzp_mw_key(&w, "groups");
+    nmzp_mw_arr(&w);
+    for (k = 0; k <= g; k++) {
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "name", imp->names[k]);
+        nmzp_mw_kint(&w, "inputs", imp->size[k]);
+        nmzp_mw_kfloat(&w, "delta", imp->delta[k]);
+        nmzp_mw_kfloat(&w, "ci95", imp->ci[k]);
+        nmzp_mw_kfloat(&w, "weight_rms", imp->weight[k]);
+        nmzp_mw_end_map(&w);
+    }
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    if (nmzp_mw_done(&w)) {
+        nmzp_buf_free(&b);
+        return;
+    }
+    plat_lock(&g_mu);
+    free(j->groups_mp);
+    j->groups_mp = (unsigned char *)b.data;
+    j->groups_n = b.len;
+    plat_unlock(&g_mu);
+}
+
 static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, int on_gpu, double *gpu_t0,
                           nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
@@ -273,6 +399,7 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit,
     }
     io.limit = (int)limit;
     io.on_pass = importance_pass;
+    io.on_group = importance_group;
     io.user = j;
     if (work_data_ex(net, j->dataset, 0, header, 0, req, 0, &ds, e)) return -1;
     if (nmz_importance_set_parse(ds, nmzp_get_str(req, "groups"), &set) != NMZ_OK) {
@@ -292,7 +419,10 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit,
     }
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "samples", imp->samples);
-    if (imp->stopped) nmzp_mw_kbool(w, "stopped", 1); /* cancelled: the repeats finished before it */
+    if (imp->stopped) { /* cancelled: the groups finished before it, each with all its repeats */
+        nmzp_mw_kbool(w, "stopped", 1);
+        nmzp_mw_kint(w, "groups_total", set->n_groups);
+    }
     nmzp_mw_kint(w, "repeats", imp->repeats);
     nmzp_mw_kfloat(w, "base_loss", imp->base_loss);
     if (isnan(imp->scale_ratio)) nmzp_mw_knil(w, "scale_ratio");
@@ -532,6 +662,9 @@ void run_job(job *j) {
         t_kept = NULL;
     }
     run_kept_drop(NULL);
+    plat_lock(&g_mu);
+    j->phase[0] = '\0'; /* (a job run again) */
+    plat_unlock(&g_mu);
     work_prepared_start(j->id); /* the datasets made for this job ahead, if any (others go) */
     snprintf(owner.name, sizeof owner.name, "%s", j->owner);
     owner.perms = j->owner_perms;
@@ -570,7 +703,22 @@ void run_job(job *j) {
         nmz_backend_thread_peak_reset(); /* the job's GPU memory peak counts from here */
     }
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
-    if (kept && kept_version == version && !strcmp(j->type, "train")) { /* the file is still the net it saved */
+    if (j->resume_epoch > 0) { /* resumed after a restart: the net of its checkpoint, the run goes on from there */
+        char ver[100], cstorage[8];
+        long cv;
+        api_error ce;
+        memset(&ce, 0, sizeof ce);
+        snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
+        if (store_model_file(j->project, ver, path, sizeof path, &cv, cstorage, &ce)) { /* gone since: from the start */
+            log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote("its checkpoint is gone: it runs from the start"));
+            plat_lock(&g_mu);
+            j->resume_epoch = 0;
+            j->resume_batch = 0;
+            plat_unlock(&g_mu);
+            if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
+        }
+    }
+    if (kept && kept_version == version && !strcmp(j->type, "train") && !j->resume_epoch) { /* the file is still the net it saved */
         char msg[160];
         net = kept;
         kept = NULL;
@@ -610,6 +758,8 @@ void run_job(job *j) {
         }
         plat_lock(&g_mu);
         free(j->result_mp);
+        free(j->groups_mp); /* the result has them */
+        j->groups_mp = NULL;
         j->result_mp = (unsigned char *)rb.data;
         j->result_n = rb.len;
         j->has_result = 1;
@@ -619,6 +769,18 @@ void run_job(job *j) {
     }
     o = *nmz_net_train_config(net);
     if (work_options(req, &o, &e)) goto failed;
+    if (j->sample_prime && (!nmz_net_is_sequence(net) || (!nmz_net_vocab(net) && !nmz_net_tokenizer(net)))) {
+        api_fail(&e, NMZP_E_INVALID_ARGUMENT, "sample: %s is not a text model (it has no vocabulary to write with)", j->model);
+        goto failed;
+    }
+    if (j->sample_prime && nmz_net_generate_check(net) != NMZ_OK) {
+        api_fail(&e, NMZP_E_INVALID_ARGUMENT, "sample: %s", nmz_last_error());
+        goto failed;
+    }
+    o.schedule_from = (float)j->sched_from; /* a stage of a plan: its share of the plan's one schedule */
+    o.schedule_span = (float)j->sched_span;
+    o.resume_epoch = j->resume_epoch; /* resumed: where it goes on */
+    o.resume_batch = j->resume_batch;
     max_epochs = settings_int(j->project, j->owner, SET_MAX_EPOCHS);
     if (o.max_epochs > max_epochs) {
         api_fail(&e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", o.max_epochs,
@@ -642,7 +804,8 @@ void run_job(job *j) {
                 api_fail(&e, NMZP_E_CANCELLED, "cancelled");
                 goto failed;
             }
-            if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, 0, &parts[k], &e))
+            if (work_data_ex(net, j->n_sets ? j->sets[k] : j->dataset, (int)limit, header, o.seq_len, req, WORK_DATA_TRAIN,
+                            &parts[k], &e))
                 goto failed;
             if (k == 0) snprintf(data_src, sizeof data_src, "%s", dcache_last_source());
         }
@@ -718,12 +881,18 @@ void run_job(job *j) {
          * rate and warm-up worked out from the run's rate and updates), as the library will train */
         long per_epoch = nmz_train_batches(&o, (const nmz_dataset *const *)parts, n_parts, vds);
         nmz_train_opts run = o;
-        nmz_train_resolve(&run, per_epoch * o.max_epochs);
+        nmz_train_resolve(&run, nmz_train_schedule_updates(&o, per_epoch));
         nmz_train_describe(&run, cfg, sizeof cfg);
         plat_lock(&g_mu);
         snprintf(j->config, sizeof j->config, "%s", cfg);
         if (per_epoch > 0) j->batches = (int)per_epoch;
         j->epochs = o.max_epochs;
+        j->run_batch = o.batch_size;
+        j->run_accumulate = o.accumulate > 1 ? o.accumulate : 1;
+        if (j->resume_epoch > 0) { /* the batches before the checkpoint count as done */
+            j->batches_done = (long long)(j->resume_epoch - 1) * j->batches + j->resume_batch;
+            j->epoch = j->resume_epoch - 1;
+        }
         j->target_loss = o.target_loss;
         j->model_version = version; /* what a resume after a restart checks */
         plat_unlock(&g_mu);
@@ -731,12 +900,14 @@ void run_job(job *j) {
     }
     o.on_epoch = on_epoch;
     o.on_batch = on_batch;
+    o.on_phase = on_phase;
     o.user = j;
     o.output_metrics = 1; /* each epoch's AUC of the bce outputs, when there is a validation split */
     plat_lock(&g_mu);
     j->run_net = net; /* for the checkpoints */
     j->run_pf = &pf;
     j->run_owner = &owner;
+    j->ckpt_t = nmzp_clock(); /* checkpoint_minutes count from here */
     j->run_ds = parts ? parts[0] : ds; /* the health checks' rows, as the program takes them */
     j->health_rows = o.batch_size > 0 && o.batch_size < 256 ? o.batch_size : 256;
     j->health_every = o.max_epochs >= 10 ? o.max_epochs / 10 : 1;
@@ -773,21 +944,20 @@ void run_job(job *j) {
     }
     if (on_gpu) /* this job's own: its thread's tensors at most (the library's per-thread peak), not the server's peak since it started */
         j->gpu_peak_mb = (double)nmz_backend_thread_peak() / 1048576.0;
-    /* where the result goes (PROTOCOL.md §14) */
+    if (j->stage_n && res.epochs > 0) make_sample(j, net, res.epochs); /* a stage: one sample, at its end */
+    /* where the result goes (PROTOCOL.md §14): the trained weights replace the model's, as its new version, so the
+     * job queued after it on the model starts from them. "save": "server" keeps a client model in the store from
+     * now on; "client" leaves the model where it is */
     if (j->batches_done > 0) {
         int created = 0;
-        if (!strcmp(j->save, "client") && !strcmp(storage, "server")) {
-            char out[160];
-            snprintf(out, sizeof out, "%s.%s", j->model, j->id);
-            if (strlen(out) > 64) snprintf(out, sizeof out, "m.%s", j->id);
-            if (store_put_model(j->project, out, &owner, "client", net, 1, NULL, NULL, &created, &e)) goto failed;
-            store_model_set_job(j->project, out, j->id);
-            snprintf(j->output_model, sizeof j->output_model, "%.64s", out); /* at most 64, above */
-        } else {
-            if (store_put_model(j->project, j->model, &owner, j->save, net, 2, j->id, NULL, &created, &e)) goto failed;
-            snprintf(j->output_model, sizeof j->output_model, "%s", j->model);
-            saved_model = 1; /* the model's file is this net now */
-        }
+        plat_lock(&g_mu);
+        set_phase(j, "saving");
+        plat_unlock(&g_mu);
+        if (store_put_model(j->project, j->model, &owner, !strcmp(j->save, "server") ? "server" : storage, net, 2, j->id,
+                            NULL, &created, &e))
+            goto failed;
+        snprintf(j->output_model, sizeof j->output_model, "%s", j->model);
+        saved_model = 1; /* the model's file is this net now */
         if (j->as[0]) { /* also a read-only saved version MODEL@as (replaced when the same version is saved again) */
             char ver[100];
             int vc = 0;
@@ -807,6 +977,8 @@ void run_job(job *j) {
     goto done;
 failed:
     plat_lock(&g_mu);
+    free(j->groups_mp); /* an importance job's groups so far: a run again starts over */
+    j->groups_mp = NULL;
     if (j->cancel && WORKING(j) && (!e.code || e.code == NMZP_E_CANCELLED)) finish(j, J_CANCELLED);
     /* the server stopped while the job read its model and data (preparing): interrupted like a running job, so
      * it runs again after the restart; it failed before, and a batch's cancel then missed it */
@@ -838,6 +1010,13 @@ done:
         plat_cond_broadcast(&g_work);
         plat_unlock(&g_mu);
         mcache_gpu_job_end();
+    }
+    if (on_gpu) { /* failed, stopped or run again: its buffers, grown for this run, go now (not at the next release) */
+        int ended_ok;
+        plat_lock(&g_mu);
+        ended_ok = j->state == J_SUCCEEDED;
+        plat_unlock(&g_mu);
+        if (!ended_ok) nmz_backend_thread_release(1);
     }
     work_device_done();
     prefetch_end(&pf);

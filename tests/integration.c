@@ -96,6 +96,8 @@ static int start_server(const char *extra_key, const char *extra_value) {
     argv[a++] = "--set";
     argv[a++] = "jobs.max_concurrent=2";
     argv[a++] = "--set";
+    argv[a++] = "jobs.split_rows=50"; /* a plan's parts: 50 rows (t_plans) */
+    argv[a++] = "--set";
     argv[a++] = "network.handshake_timeout_s=2";
     argv[a++] = "--set";
     argv[a++] = "network.idle_timeout_s=10";
@@ -1299,6 +1301,81 @@ static void t_gaps(void) {
     begin(&r, "batches.status");
     nmzp_mw_kstr(&r.w, "id", bid);
     CHECK(!strcmp(result(g_admin, &r), "not_found"), "the batch is gone");
+    { /* class labels by name: a file numbers its labels as they first appear; a model keeps its own order */
+        static const char *const files[3][2] = {{"it-cls-a", "cat,dog,eel"}, {"it-cls-b", "eel,dog,cat"}, {"it-cls-c", "fox,dog,cat"}};
+        static const char *const xy[3] = {"1,0", "0,1", "0,0"}; /* cat, dog, eel (fox: eel's inputs) */
+        char csv[4000], tid[24] = "";
+        req m;
+        nmzp_val *tv = NULL;
+        nmzp_error te;
+        double acc = 0;
+        int f, n;
+        for (f = 0; f < 3; f++) {
+            size_t len = (size_t)snprintf(csv, sizeof csv, "x,y,label\n");
+            for (n = 0; n < 90; n++) { /* the file's order: its first three rows */
+                const char *names = files[f][1], *p = names;
+                int c = n % 3, q;
+                char lab[8];
+                for (q = 0; q < c; q++) p = strchr(p, ',') + 1;
+                snprintf(lab, sizeof lab, "%.*s", (int)(strchr(p, ',') ? strchr(p, ',') - p : (long)strlen(p)), p);
+                q = !strcmp(lab, "cat") ? 0 : !strcmp(lab, "dog") ? 1 : 2;
+                len += (size_t)snprintf(csv + len, sizeof csv - len, "%s,%s\n", xy[q], lab);
+            }
+            CHECK(!strcmp(upload(g_admin, "datasets.upload", files[f][0], "csv", csv, len, NULL), "ok"), "upload %s", files[f][0]);
+        }
+        begin(&m, "models.create");
+        nmzp_mw_kstr(&m.w, "name", "it-cls");
+        nmzp_mw_key(&m.w, "args");
+        nmzp_mw_arr(&m.w);
+        nmzp_mw_str(&m.w, "2");
+        nmzp_mw_str(&m.w, "8:relu");
+        nmzp_mw_str(&m.w, "3:softmax");
+        nmzp_mw_end_arr(&m.w);
+        nmzp_mw_kbool(&m.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &m), "ok"), "create it-cls");
+        submit("it-cls", "it-cls-a", 200, 0, "cpu", tid, sizeof tid);
+        nmzp_val_free(job_end(tid));
+        begin(&r, "models.test");
+        nmzp_mw_kstr(&r.w, "name", "it-cls");
+        nmzp_mw_kstr(&r.w, "dataset", "it-cls-b");
+        CHECK(call(g_admin, &r, &tv, &te) == 0 && nmzp_get_num(tv, "accuracy", &acc) && acc > 0.95,
+              "another file's order of the same classes tests by name (accuracy %g)", acc);
+        nmzp_val_free(tv);
+        begin(&r, "models.test");
+        nmzp_mw_kstr(&r.w, "name", "it-cls");
+        nmzp_mw_kstr(&r.w, "dataset", "it-cls-c");
+        CHECK(!strcmp(result(g_admin, &r), "invalid_argument"), "a label the model does not know is an error");
+        begin(&r, "jobs.predict"); /* predict reads the inputs: the label column is ignored, fox too */
+        nmzp_mw_kstr(&r.w, "model", "it-cls");
+        nmzp_mw_kstr(&r.w, "dataset", "it-cls-c");
+        nmzp_mw_kstr(&r.w, "inputs", "x,y");
+        submit_req(&r, id, sizeof id, "a predict job with another column");
+        v = job_end(id);
+        CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "predict --inputs ignores the other columns");
+        nmzp_val_free(v);
+        /* jobs.prune: a reader may not; a dry run lists, then the model's finished jobs go */
+        begin(&r, "jobs.prune");
+        CHECK(!strcmp(result(g_reader, &r), "forbidden"), "a reader prunes no job");
+        begin(&r, "jobs.prune");
+        nmzp_mw_kstr(&r.w, "model", "it-cls");
+        nmzp_mw_kbool(&r.w, "dry_run", 1);
+        CHECK(call(g_admin, &r, &tv, &te) == 0 && nmzp_get(tv, "deleted") && nmzp_get(tv, "deleted")->n == 2,
+              "a dry run lists the model's two finished jobs");
+        nmzp_val_free(tv);
+        begin(&r, "jobs.status");
+        nmzp_mw_kstr(&r.w, "id", tid);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "a dry run deletes nothing");
+        begin(&r, "jobs.prune");
+        nmzp_mw_kstr(&r.w, "model", "it-cls");
+        nmzp_mw_kstr(&r.w, "state", "succeeded");
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "prune the model's succeeded jobs");
+        begin(&r, "jobs.status");
+        nmzp_mw_kstr(&r.w, "id", tid);
+        CHECK(!strcmp(result(g_admin, &r), "not_found"), "the pruned job is gone");
+        begin(&r, "jobs.prune");
+        nmzp_mw_kstr(&r.w, "state", "running");
+        CHECK(!strcmp(result(g_admin, &r), "bad_request"), "only finished jobs are pruned");
+    }
     /* study windows: a minmax range, scale-only inputs, a mode per target, window ends */
     {
         req m;
@@ -1650,17 +1727,19 @@ static void f64_cache_file(const char *name, void *ud) {
 }
 
 static double f64_train(const char *dataset, char *st, size_t stn) {
+    static int runs;
     req r;
-    char id[24];
+    char id[24], copy[32];
     nmzp_val *v;
     double loss = -1;
+    snprintf(copy, sizeof copy, "it-f64-%d", ++runs);
     begin(&r, "jobs.train");
     nmzp_mw_kstr(&r.w, "model", "it-f64");
     nmzp_mw_kstr(&r.w, "dataset", dataset);
     nmzp_mw_kstr(&r.w, "inputs", "open..close");
     nmzp_mw_kstr(&r.w, "targets", "next");
     nmzp_mw_kbool(&r.w, "header", 1);
-    nmzp_mw_kstr(&r.w, "save", "client"); /* the stored model stays as it was: every job starts from it */
+    nmzp_mw_kstr(&r.w, "output_model", copy); /* a copy trains: the model stays as it was, every job starts from it */
     nmzp_mw_key(&r.w, "window");
     nmzp_mw_map(&r.w);
     nmzp_mw_kint(&r.w, "size", 8);
@@ -1677,6 +1756,9 @@ static double f64_train(const char *dataset, char *st, size_t stn) {
     if (v) nmzp_get_num(nmzp_get(v, "result"), "loss", &loss);
     if (v && strcmp(st, "succeeded")) printf("  %s: %s\n", dataset, str_err(v));
     nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", copy);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete the copy %s", copy);
     return loss;
 }
 
@@ -2111,6 +2193,15 @@ static void t_generate_stream(void) {
         CHECK(t && strlen(t) == 4 + got.len && !memcmp(t + 4, got.data, got.len), "the streamed text is the whole one's");
     }
     nmzp_val_free(v);
+    { /* more texts than max_generate_count (64): refused at once, saying the limit */
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-prose");
+        nmzp_mw_kint(&r.w, "count", 65);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT && strstr(e.message, "max_generate_count 64"),
+              "generate of 65 texts: %s", e.message);
+        nmzp_val_free(v);
+    }
     v = NULL;
     nmzp_buf_free(&got);
     /* refused: several texts; a model of items */
@@ -2710,6 +2801,26 @@ static void t_memory_cap(void) {
     CHECK(download_to("it-cap", 1, &before, &head) == 0, "download it-cap");
     nmzp_val_free(head);
     head = NULL;
+    { /* a test without a batch: passes that fit, the loss of a small batch written; a batch written that does not fit
+       * is refused */
+        static const long batch[3] = {400, 8, 0};
+        double loss[3] = {0, -1, -2};
+        nmzp_error e;
+        for (i = 0; i < 3; i++) {
+            begin(&r, "models.test");
+            nmzp_mw_kstr(&r.w, "name", "it-cap");
+            nmzp_mw_kstr(&r.w, "dataset", "it-mid");
+            if (batch[i]) nmzp_mw_kint(&r.w, "batch", batch[i]);
+            if (call(g_admin, &r, &v, &e) == 0) nmzp_get_num(v, "loss", &loss[i]);
+            if (i == 0)
+                CHECK(!v && !strcmp(e.name, "out_of_memory"), "test with batch 400 is refused: %s", v ? "ok" : e.name);
+            else
+                CHECK(v != NULL, "test %s: %s", i == 1 ? "with batch 8" : "without a batch", v ? "ok" : e.message);
+            nmzp_val_free(v);
+            v = NULL;
+        }
+        CHECK(fabs(loss[2] - loss[1]) <= 1e-6 * fabs(loss[1]), "the same loss: %.9g, %.9g", loss[2], loss[1]);
+    }
     for (i = 0; i < 2; i++) {
         begin(&r, "jobs.train");
         nmzp_mw_kstr(&r.w, "model", "it-cap");
@@ -2766,6 +2877,375 @@ static int download_to(const char *name, int params, nmzp_buf *file, nmzp_val **
     nmzp_client_close(&c);
     nmzp_buf_free(&r.b);
     return rc;
+}
+
+/* the training steps a model holds (its file, downloaded), -1 when it cannot be read */
+static long long steps_of(const char *name) {
+    nmzp_buf file;
+    nmzp_val *head = NULL;
+    char p[1100];
+    FILE *f;
+    nmz_net *net = NULL;
+    long long steps = -1;
+    nmzp_buf_init(&file);
+    if (download_to(name, 1, &file, &head) == 0) {
+        path_in(p, sizeof p, "it-steps.nmz");
+        if ((f = fopen(p, "wb")) != NULL) {
+            fwrite(file.data, 1, file.len, f);
+            fclose(f);
+        }
+        if (nmz_net_load(&net, p) == NMZ_OK) steps = nmz_net_step(net);
+        nmz_net_free(net);
+        remove(p);
+    }
+    nmzp_val_free(head);
+    nmzp_buf_free(&file);
+    return steps;
+}
+
+/* 2.2.0: training updates the model it trains, save=client on a stored model too: stages queued at once chain
+ * (each starts from the one before: the steps add up) and the model stays stored, with no NAME.jID; the jobs of a
+ * model deleted and made again are marked model_gone, and not that model's */
+static void t_train_updates(void) {
+    char id[3][24], label[24], msg[64];
+    long long v0 = 0, v1 = 0, st[3];
+    nmzp_val *v;
+    nmzp_error e;
+    const nmzp_val *items;
+    int k, gone = 0, jid_named = 0;
+    size_t i;
+    req r;
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-upd");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "4:tanh");
+    nmzp_mw_str(&r.w, "1:sigmoid");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "3");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kstr(&r.w, "save", "server");
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "create it-upd (stored on the server)");
+    v = get("models.describe", "name", "it-upd");
+    nmzp_get_int(v, "version", &v0);
+    nmzp_val_free(v);
+    for (k = 0; k < 3; k++) { /* queued at once, as `train A B C --stages` with save=client */
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-upd");
+        nmzp_mw_kstr(&r.w, "dataset", "it-xor");
+        nmzp_mw_kstr(&r.w, "save", "client");
+        snprintf(label, sizeof label, "stage%d", k + 1);
+        nmzp_mw_kstr(&r.w, "as", label);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 2);
+        nmzp_mw_kint(&r.w, "batch", 1);
+        nmzp_mw_end_map(&r.w);
+        snprintf(msg, sizeof msg, "stage %d", k + 1);
+        submit_req(&r, id[k], sizeof id[k], msg);
+    }
+    for (k = 0; k < 3; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded") && nmzp_get_str(v, "output_model") &&
+                  !strcmp(nmzp_get_str(v, "output_model"), "it-upd"),
+              "stage %d (%s) succeeded and trained it-upd itself", k + 1, id[k]);
+        nmzp_val_free(v);
+        snprintf(label, sizeof label, "it-upd@stage%d", k + 1);
+        st[k] = steps_of(label);
+    }
+    CHECK(st[0] == 8 && st[1] == 2 * st[0] && st[2] == 3 * st[0],
+          "each stage started from the one before: %lld, %lld, %lld steps (8 a stage)", st[0], st[1], st[2]);
+    CHECK(steps_of("it-upd") == st[2], "it-upd is the last stage's model");
+    v = get("models.describe", "name", "it-upd");
+    nmzp_get_int(v, "version", &v1);
+    CHECK(v1 == v0 + 3, "a version a stage: %lld -> %lld", v0, v1);
+    CHECK(nmzp_get_str(v, "storage") && !strcmp(nmzp_get_str(v, "storage"), "server"), "it-upd is still stored on the server");
+    nmzp_val_free(v);
+    begin(&r, "models.list");
+    nmzp_mw_kint(&r.w, "limit", 1000);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.list: %s", e.message);
+    items = nmzp_get(v, "items");
+    for (i = 0; items && i < items->n; i++)
+        jid_named |= nmzp_get_str(items->items[i], "name") && !strncmp(nmzp_get_str(items->items[i], "name"), "it-upd.j", 8);
+    CHECK(items && !jid_named, "no model it-upd.jID");
+    nmzp_val_free(v);
+    /* deleted and made again: the old jobs are not the new model's */
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-upd");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd");
+    mc_create("it-upd", "2", "4", "1", NULL);
+    v = get("jobs.status", "id", id[0]);
+    CHECK(nmzp_get_bool(v, "model_gone", &gone) && gone, "a job of the deleted it-upd is marked model_gone");
+    nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-upd");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd again");
+}
+
+static const char *str_or(const nmzp_val *v, const char *key, const char *dflt) {
+    const char *s = v ? nmzp_get_str(v, key) : NULL;
+    return s ? s : dflt;
+}
+
+/* a job's epochs as its history has them: each epoch's learning rate, in order (at most max); the count */
+static int epoch_rates(const char *id, double *lr, int max) {
+    req r;
+    nmzp_val *v = NULL;
+    const nmzp_val *h;
+    size_t i;
+    int n = 0;
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    nmzp_mw_kbool(&r.w, "history", 1);
+    if (call(g_admin, &r, &v, NULL) != 0) {
+        nmzp_val_free(v);
+        return 0;
+    }
+    h = nmzp_get(v, "history");
+    for (i = 0; h && i < h->n && n < max; i++)
+        if (nmzp_get_num(h->items[i], "learning_rate", &lr[n])) n++;
+    nmzp_val_free(v);
+    return n;
+}
+
+/* a plan's request: model it-plan trained on it-plan, cut into parts of 50 rows (the server's split_rows here), 2
+ * epochs of 5 updates a stage, warmup over the first quarter of the plan's updates */
+static void plan_req(req *r) {
+    static const char *const args[] = {"--epochs", "2", "--batch", "10", "--lr", "0.2", "--schedule", "warmup-cosine",
+                                       "--warmup", "25%", "--no-shuffle", NULL};
+    int k;
+    begin(r, "jobs.train");
+    nmzp_mw_kstr(&r->w, "model", "it-plan");
+    nmzp_mw_kstr(&r->w, "dataset", "it-plan");
+    nmzp_mw_kbool(&r->w, "split", 1);
+    nmzp_mw_key(&r->w, "args");
+    nmzp_mw_arr(&r->w);
+    for (k = 0; args[k]; k++) nmzp_mw_str(&r->w, args[k]);
+    nmzp_mw_end_arr(&r->w);
+}
+
+/* 2.2.0 (train-plans): a dataset larger than split_rows is cut into parts, trained as a chain of stages (versions
+ * stage1..4, each from the one before: the steps add up) with one learning-rate schedule (the warmup once, then the
+ * rate falls to the last stage's end); a second plan's stages go on at stage5; --accumulate's result */
+static void t_plans(void) {
+    char csv[200 * 24 + 32], id[8][24], name[64];
+    size_t n = 0;
+    int k, rates = 0, falls = 1;
+    double lr[16], rate[8];
+    long long v0 = 0, v1 = 0, st[4], parts = 0, stages = 0;
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    const nmzp_val *plan, *jobs, *items;
+    req r;
+    n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
+    for (k = 0; k < 200; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-plan", "csv", csv, n, NULL), "ok"), "upload it-plan (200 rows)");
+    mc_create("it-plan", "2", "4:tanh", "1:sigmoid", NULL);
+    v = get("models.describe", "name", "it-plan");
+    nmzp_get_int(v, "version", &v0);
+    nmzp_val_free(v);
+    plan_req(&r);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan with split: %s", e.message);
+    plan = nmzp_get(v, "plan");
+    jobs = nmzp_get(v, "jobs");
+    items = nmzp_get(plan, "items");
+    nmzp_get_int(plan, "stages", &stages);
+    nmzp_get_int(nmzp_at(nmzp_get(plan, "datasets"), 0), "parts", &parts);
+    CHECK(stages == 4 && parts == 4 && jobs && jobs->n == 4 && items && items->n == 4 && nmzp_get_str(plan, "batch"),
+          "200 rows cut into %lld parts of 50: %lld stages, a batch", parts, stages);
+    if (!jobs || jobs->n != 4) { /* (nothing to wait for) */
+        nmzp_val_free(v);
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        const nmzp_val *it = nmzp_at(items, (size_t)k);
+        double f = -1, s = -1;
+        snprintf(id[k], sizeof id[k], "%.23s", str_or(nmzp_at(jobs, (size_t)k), "id", ""));
+        snprintf(name, sizeof name, "stage%d", k + 1);
+        nmzp_get_num(it, "schedule_from", &f);
+        nmzp_get_num(it, "schedule_span", &s);
+        CHECK(!strcmp(str_or(it, "label", ""), name) && fabs(f - 0.25 * k) < 1e-9 && fabs(s - 0.25) < 1e-9,
+              "stage %d: %s, its quarter of the schedule from %g (span %g)", k + 1, str_or(it, "label", "?"), f, s);
+        snprintf(name, sizeof name, "it-plan.p%02d", k + 1);
+        CHECK(nmzp_str(nmzp_at(nmzp_get(it, "datasets"), 0)) && !strcmp(nmzp_str(nmzp_at(nmzp_get(it, "datasets"), 0)), name),
+              "stage %d trains on %s", k + 1, name);
+    }
+    nmzp_val_free(v);
+    v = get("datasets.describe", "name", "it-plan.p02");
+    CHECK(v != NULL, "the part it-plan.p02 is a dataset");
+    nmzp_val_free(v);
+    for (k = 0; k < 4; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "stage %d (%s) succeeded", k + 1, id[k]);
+        nmzp_val_free(v);
+        snprintf(name, sizeof name, "it-plan@stage%d", k + 1);
+        st[k] = steps_of(name);
+        lr[0] = lr[1] = 0;
+        rates += epoch_rates(id[k], lr, 16) == 2;
+        rate[2 * k] = lr[0];
+        rate[2 * k + 1] = lr[1];
+    }
+    CHECK(st[0] == 10 && st[1] == 20 && st[2] == 30 && st[3] == 40,
+          "each stage started from the one before: %lld, %lld, %lld, %lld steps (10 a stage)", st[0], st[1], st[2], st[3]);
+    v = get("models.describe", "name", "it-plan");
+    nmzp_get_int(v, "version", &v1);
+    nmzp_val_free(v);
+    CHECK(v1 == v0 + 4, "a version a stage: %lld -> %lld", v0, v1);
+    /* one schedule: the warmup over stage 1 (updates 1-10), then the rate falls at every epoch to the plan's end */
+    for (k = 2; k < 8; k++) falls &= rate[k] < rate[k - 1];
+    CHECK(rates == 4 && rate[0] < rate[1] && falls,
+          "the rate warms up once and falls over the 4 stages: %.4g %.4g | %.4g %.4g | %.4g %.4g | %.4g %.4g", rate[0],
+          rate[1], rate[2], rate[3], rate[4], rate[5], rate[6], rate[7]);
+    /* a second plan on the model: its stages are 5..8, the parts (the same bytes) kept */
+    plan_req(&r);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a second plan: %s", e.message);
+    items = nmzp_get(nmzp_get(v, "plan"), "items");
+    CHECK(items && items->n == 4 && !strcmp(str_or(nmzp_at(items, 0), "label", ""), "stage5") &&
+              !strcmp(str_or(nmzp_at(items, 3), "label", ""), "stage8"),
+          "the second plan's stages go on: %s ... %s", items ? str_or(nmzp_at(items, 0), "label", "?") : "?",
+          items && items->n ? str_or(nmzp_at(items, items->n - 1), "label", "?") : "?");
+    if (!items || items->n != 4) {
+        nmzp_val_free(v);
+        return;
+    }
+    for (k = 0; k < 4; k++) snprintf(id[4 + k], sizeof id[4 + k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
+    nmzp_val_free(v);
+    v = get("jobs.status", "id", id[7]); /* its last stage waits for an earlier job on the model: "after" names it */
+    CHECK(v && (strcmp(str_or(v, "state", ""), "queued") ||
+                (nmzp_get_str(v, "after") && strcmp(nmzp_get_str(v, "after"), id[7]) && nmzp_get_str(v, "after")[0] == 'j')),
+          "a waiting stage says the job it runs after: %s (%s)", str_or(v, "after", "none"), str_or(v, "state", "?"));
+    nmzp_val_free(v);
+    for (k = 4; k < 8; k++) nmzp_val_free(job_end(id[k]));
+    CHECK(steps_of("it-plan@stage8") == 80 && steps_of("it-plan@stage1") == 10, "stage8 has 80 steps; stage1 is kept");
+    v = get("jobs.status", "id", id[7]);
+    CHECK(v && !nmzp_get(v, "after"), "a finished job runs after nothing");
+    nmzp_val_free(v);
+    /* models.copy: a saved version as a new model of its own, writable (trained further), the version unchanged */
+    {
+        static const char *const to[3] = {"it-copy", "it-copy", "it-copy@x"};
+        int c, rc[3];
+        for (c = 0; c < 3; c++) {
+            begin(&r, "models.copy");
+            nmzp_mw_kstr(&r.w, "name", "it-plan@stage1");
+            nmzp_mw_kstr(&r.w, "new_name", to[c]);
+            v = NULL;
+            rc[c] = call(g_admin, &r, &v, &e);
+            CHECK(c || (v && !strcmp(str_or(v, "copied_from", ""), "it-plan@stage1")), "models.copy: %s", e.message);
+            nmzp_val_free(v);
+        }
+        CHECK(rc[0] == 0 && rc[1] != 0 && rc[2] != 0 && steps_of("it-copy") == 10,
+              "it-plan@stage1 copied as it-copy (10 steps); a taken name and a version as the copy are refused");
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-copy");
+        nmzp_mw_kstr(&r.w, "dataset", "it-plan.p01");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "--epochs");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        submit_req(&r, id[1], sizeof id[1], "a job on the copy");
+        nmzp_val_free(job_end(id[1]));
+        CHECK(steps_of("it-copy") > 10 && steps_of("it-plan@stage1") == 10, "the copy trains on; the version is unchanged");
+    }
+    /* --accumulate: the result says the update's batch */
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-plan");
+    nmzp_mw_kstr(&r.w, "dataset", "it-plan.p01");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--batch");
+    nmzp_mw_str(&r.w, "5");
+    nmzp_mw_str(&r.w, "--accumulate");
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id[0], sizeof id[0], "a job with --accumulate 2");
+    v = job_end(id[0]);
+    {
+        long long b = 0, a = 0;
+        nmzp_get_int(nmzp_get(v, "result"), "batch_size", &b);
+        nmzp_get_int(nmzp_get(v, "result"), "accumulate", &a);
+        CHECK(b == 5 && a == 2 && steps_of("it-plan") == 90, "--batch 5 --accumulate 2: the result says %lld x %lld; 10 "
+              "backward passes over 50 rows (5 updates; %lld steps)", b, a, steps_of("it-plan"));
+    }
+    nmzp_val_free(v);
+}
+
+/* 2.2.0 (train-resume): a job running when the server is killed resumes from its checkpoint when it starts again:
+ * the epochs after it, to the same end (the steps of an uninterrupted run); jobs.status says where it went on. The
+ * job queued behind it on the model (a plan's next stage) waits for it, then starts from its weights */
+static void t_train_resume(void) {
+    char csv[3000 * 24], id[24], next[24];
+    size_t n = 0;
+    int k;
+    long long ep = 0, rb = -1, times = 0, epochs = 0;
+    nmzp_val *v;
+    req r;
+    n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
+    for (k = 0; k < 3000; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-res", "csv", csv, n, NULL), "ok"), "upload it-res (3000 rows)");
+    mc_create("it-res", "2", "32:tanh", "1:sigmoid", NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-res");
+    nmzp_mw_kstr(&r.w, "dataset", "it-res");
+    nmzp_mw_kint(&r.w, "checkpoint_every", 1);
+    nmzp_mw_kstr(&r.w, "as", "long"); /* its result, kept while the next job trains the model */
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "40");
+    nmzp_mw_str(&r.w, "--batch");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--target-loss");
+    nmzp_mw_str(&r.w, "0");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id, sizeof id, "a long job with a checkpoint every epoch");
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-res");
+    nmzp_mw_kstr(&r.w, "dataset", "it-res");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_str(&r.w, "--batch");
+    nmzp_mw_str(&r.w, "1");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, next, sizeof next, "a job queued behind it on the model");
+    for (k = 0; k < 1200; k++) { /* its checkpoint at epoch 2 at least */
+        long long ce = 0;
+        v = get("jobs.status", "id", id);
+        nmzp_get_int(nmzp_get(v, "checkpoint"), "epoch", &ce);
+        nmzp_val_free(v);
+        if (ce >= 2) break;
+        nmzp_sleep_ms(50);
+    }
+    proc_kill(&g_proc); /* a crash, in the middle of an epoch */
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again after the kill");
+    v = job_end(id);
+    for (k = 0; k < 10 && v && strcmp(str_or(v, "state", ""), "succeeded"); k++) { /* (60 s each) */
+        nmzp_val_free(v);
+        v = job_end(id);
+    }
+    nmzp_get_int(nmzp_get(v, "resumed"), "epoch", &ep);
+    nmzp_get_int(nmzp_get(v, "resumed"), "batch", &rb);
+    nmzp_get_int(nmzp_get(v, "resumed"), "times", &times);
+    nmzp_get_int(nmzp_get(v, "result"), "epochs", &epochs);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && ep >= 3 && rb == 0 && times == 1 && epochs == 40,
+          "the job resumed from its checkpoint: %s, at epoch %lld (batch %lld, %lld time), %lld epochs in all",
+          v ? str_or(v, "state", "?") : "gone", ep, rb, times, epochs);
+    nmzp_val_free(v);
+    CHECK(steps_of("it-res@long") == 40LL * 3000, "the steps of an uninterrupted run: %lld", steps_of("it-res@long"));
+    v = job_end(next);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && steps_of("it-res") == 41LL * 3000,
+          "the job queued behind it ran after it, from its weights: %s, %lld steps", v ? str_or(v, "state", "?") : "gone",
+          steps_of("it-res"));
+    nmzp_val_free(v);
 }
 
 static void t_structure(void) {
@@ -4059,6 +4539,414 @@ static void t_text_rows(void) {
     CHECK(n_train == 3 && n_val == 2 && random, "3 rows train, 2 validate, taken at random (%lld, %lld, %d)", n_train, n_val,
           random);
     nmzp_val_free(v);
+    { /* models.grow: two blocks more, the same test loss and the same text; then it trains on */
+        double loss[2] = {-1, -2};
+        char text[2][64] = {"", "?"};
+        for (k = 0; k < 2; k++) {
+            if (k) {
+                begin(&r, "models.grow");
+                nmzp_mw_kstr(&r.w, "name", "it-rows");
+                nmzp_mw_kint(&r.w, "add", 2);
+                v = NULL;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_str(v, "line") &&
+                          !strcmp(nmzp_get_str(v, "line"), "text 64 -> embed 8 -> block 8 x3 -> out 26"),
+                      "models.grow by 2: %s", v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : e.message);
+                nmzp_val_free(v);
+            }
+            begin(&r, "models.test");
+            nmzp_mw_kstr(&r.w, "name", "it-rows");
+            nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+            v = NULL;
+            if (call(g_admin, &r, &v, &e) == 0) nmzp_get_num(v, "loss", &loss[k]);
+            nmzp_val_free(v);
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-rows");
+            nmzp_mw_kstr(&r.w, "prime", "hi");
+            nmzp_mw_kint(&r.w, "length", 8);
+            nmzp_mw_kint(&r.w, "seed", 3);
+            v = NULL;
+            if (call(g_admin, &r, &v, &e) == 0 && nmzp_get(v, "texts") && nmzp_get(v, "texts")->n)
+                snprintf(text[k], sizeof text[k], "%s", nmzp_str(nmzp_get(v, "texts")->items[0]));
+            nmzp_val_free(v);
+        }
+        CHECK(loss[0] > 0 && fabs(loss[0] - loss[1]) <= 1e-6 * loss[0] && !strcmp(text[0], text[1]),
+              "grown, the same test loss (%.7g, %.7g) and text ('%s', '%s')", loss[0], loss[1], text[0], text[1]);
+        begin(&r, "jobs.train"); /* as the job before it: 5 rows, 2 of them to validate */
+        nmzp_mw_kstr(&r.w, "model", "it-rows");
+        nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_kfloat(&r.w, "val", 0.4);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job on the grown model");
+        v = job_end(id);
+        CHECK(!strcmp(str_or(v, "state", ""), "succeeded"), "the grown model trains on: %s (%s)", str_or(v, "state", "?"),
+              str_or(nmzp_get(v, "error"), "message", ""));
+        nmzp_val_free(v);
+    }
+    { /* attention modes: a full block is kept with the model and trains, but cannot generate (nor sample) */
+        const char *mode[2] = {"8:attn=full", "8:attn=prefix"};
+        const char *line[2] = {"text 64 -> embed 8 -> block 8 attn=full -> out 26",
+                               "text 64 -> embed 8 -> block 8 attn=prefix -> out 26"};
+        for (k = 0; k < 2; k++) {
+            begin(&r, "models.create");
+            nmzp_mw_kstr(&r.w, "name", "it-attn");
+            nmzp_mw_key(&r.w, "args");
+            nmzp_mw_arr(&r.w);
+            nmzp_mw_str(&r.w, "text");
+            nmzp_mw_str(&r.w, "64");
+            nmzp_mw_str(&r.w, "8:embed");
+            nmzp_mw_str(&r.w, mode[k]);
+            nmzp_mw_str(&r.w, "26:out");
+            nmzp_mw_str(&r.w, "--vocab");
+            nmzp_mw_str(&r.w, "it-rows");
+            nmzp_mw_end_arr(&r.w);
+            nmzp_mw_kbool(&r.w, "overwrite", 1);
+            v = NULL;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_str(v, "line") && !strcmp(nmzp_get_str(v, "line"), line[k]),
+                  "%s: %s", mode[k], v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : e.message);
+            nmzp_val_free(v);
+            { /* read back from the store: the block's description has the mode */
+                const nmzp_val *ls;
+                const char *d = "";
+                size_t i;
+                v = get("models.describe", "name", "it-attn");
+                ls = nmzp_get(v, "layers");
+                for (i = 0; ls && i < ls->n; i++)
+                    if (!strncmp(str_or(ls->items[i], "description", ""), "block", 5)) d = str_or(ls->items[i], "description", "");
+                CHECK(strstr(d, k ? "block 8 attn=prefix (" : "block 8 attn=full (") != NULL, "stored: %s", d);
+                nmzp_val_free(v);
+            }
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-attn");
+            nmzp_mw_kstr(&r.w, "prime", "hi");
+            nmzp_mw_kint(&r.w, "length", 4);
+            v = NULL;
+            if (k == 0)
+                CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "attn=full"),
+                      "generate with a full block: refused (%s)", e.message);
+            else
+                CHECK(call(g_admin, &r, &v, &e) == 0, "generate with a prefix block (no prefix: causal): %s", e.message);
+            nmzp_val_free(v);
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", "it-attn");
+            nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+            if (k == 0) nmzp_mw_kstr(&r.w, "sample", "hi");
+            nmzp_mw_key(&r.w, "options");
+            nmzp_mw_map(&r.w);
+            nmzp_mw_kint(&r.w, "epochs", 1);
+            nmzp_mw_kfloat(&r.w, "val", 0.4);
+            nmzp_mw_end_map(&r.w);
+            submit_req(&r, id, sizeof id, "a job on the attention model");
+            v = job_end(id);
+            if (k == 0)
+                CHECK(!strcmp(str_or(v, "state", ""), "failed") &&
+                          strstr(str_or(nmzp_get(v, "error"), "message", ""), "attn=full"),
+                      "a full block's sample: the job fails (%s: %s)", str_or(v, "state", "?"),
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            else
+                CHECK(!strcmp(str_or(v, "state", ""), "succeeded"), "a prefix block trains: %s (%s)", str_or(v, "state", "?"),
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            nmzp_val_free(v);
+        }
+    }
+    { /* an image model: images kept by hash (checked), its CSV naming them, training and generate with an image */
+        static const unsigned char red[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x78, 0x26, 0x27, 0x07, 0x44, 0x0c, 0x10, 0x40, 0x1c, 0x07, 0x00, 0x0d, 0x53, 0x09, 0x11, 0x1e, 0x53, 0x7f, 0x5d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        static const unsigned char blue[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x13, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x03, 0x39, 0xb9, 0x67, 0x40, 0xc4, 0x40, 0x1c, 0x07, 0x00, 0xca, 0x64, 0x09, 0x11, 0x10, 0xc9, 0x71, 0x95, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        /* the blue one at 8x8: refused, or with "resize" fitted to the model's 4x4 */
+        static const unsigned char blue8[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x02, 0x00, 0x00, 0x00, 0x4b, 0x6d, 0x29, 0xdc, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x40, 0x02, 0x72, 0x72, 0xcf, 0xe0, 0x88, 0x61, 0x68, 0x49, 0x00, 0x00, 0x38, 0x0b, 0x24, 0x41, 0xc1, 0x3c, 0xf3, 0x8d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        const unsigned char *img[2] = {red, blue};
+        size_t isz[2] = {sizeof red, sizeof blue}, i;
+        char hex[2][65], csv[2400];
+        unsigned char both[sizeof red + sizeof blue];
+        nmzp_client c;
+        for (i = 0; i < 2; i++) nmzp_sha256_hex(img[i], isz[i], hex[i]);
+        memcpy(both, red, sizeof red);
+        memcpy(both + sizeof red, blue, sizeof blue);
+        for (k = 0; k < 3; k++) { /* missing, a wrong file (refused), the two */
+            begin(&r, k == 0 ? "images.missing" : "images.upload");
+            nmzp_mw_key(&r.w, "hashes");
+            nmzp_mw_arr(&r.w);
+            for (i = 0; i < 2; i++) nmzp_mw_str(&r.w, hex[k == 1 ? 1 - i : i]);
+            nmzp_mw_end_arr(&r.w);
+            if (k) {
+                nmzp_mw_key(&r.w, "sizes");
+                nmzp_mw_arr(&r.w);
+                for (i = 0; i < 2; i++) nmzp_mw_int(&r.w, (long long)isz[i]);
+                nmzp_mw_end_arr(&r.w);
+                nmzp_mw_kint(&r.w, "size", (long long)sizeof both);
+            }
+            nmzp_mw_end_map(&r.w);
+            v = NULL;
+            nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+            if (k == 0) {
+                const nmzp_val *m;
+                CHECK(nmzp_call(&c, &r.b, &v, &e) == 0 && (m = nmzp_get(v, "missing")) && m->n == 2,
+                      "images.missing: both (%s)", e.message);
+            } else if (k == 1) {
+                CHECK(nmzp_call_upload_mem(&c, &r.b, both, sizeof both, &v, &e) != 0 && !strcmp(e.name, "integrity_error"),
+                      "images.upload of files not of their hashes: integrity_error (%s)", e.name);
+            } else {
+                long long stored = 0;
+                CHECK(nmzp_call_upload_mem(&c, &r.b, both, sizeof both, &v, &e) == 0 && nmzp_get_int(v, "stored", &stored) &&
+                          stored == 2,
+                      "images.upload: %s", e.message);
+            }
+            nmzp_client_close(&c);
+            nmzp_buf_free(&r.b);
+            nmzp_val_free(v);
+        }
+        snprintf(csv, sizeof csv, "image,text\n");
+        for (i = 0; i < 20; i++)
+            snprintf(csv + strlen(csv), sizeof csv - strlen(csv), "sha256:%s,%s\n", hex[i % 2], i % 2 ? "blue" : "red");
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-caps", "csv", csv, strlen(csv), NULL), "ok"), "upload it-caps");
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-join");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        {
+            const char *a[] = {"join(", "image", "3x4x4", "16:patch:k=2", "+", "text", "8", "16:embed", ")",
+                               "16:attn=prefix", "96:out", "--seed", "5", "--lr", "0.01"};
+            for (i = 0; i < sizeof a / sizeof a[0]; i++) nmzp_mw_str(&r.w, a[i]);
+        }
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "line", ""), "join( image 3x4x4 + text 8 ) 16 -> block 16 "
+                                                                              "attn=prefix -> out 96"),
+              "a join model: %s", v ? str_or(v, "line", "") : e.message);
+        nmzp_val_free(v);
+        v = get("models.describe", "name", "it-join");
+        {
+            const nmzp_val *im = nmzp_get(v, "image");
+            long long d[3] = {0, 0, 0};
+            for (i = 0; im && i < im->n && i < 3; i++) nmzp_int(im->items[i], &d[i]);
+            CHECK(im && im->n == 3 && d[0] == 3 && d[1] == 4 && d[2] == 4, "describe: image [3, 4, 4]");
+        }
+        nmzp_val_free(v);
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-join");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 60);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job on the join model");
+        v = job_end(id);
+        CHECK(!strcmp(str_or(v, "state", ""), "succeeded"), "the join model trains: %s (%s)", str_or(v, "state", "?"),
+              str_or(nmzp_get(v, "error"), "message", ""));
+        nmzp_val_free(v);
+        for (k = 0; k < 4; k++) { /* with its image (or one of 8x8 resized): the text about it; without, or 8x8: refused */
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-join");
+            nmzp_mw_kint(&r.w, "seed", 1);
+            nmzp_mw_kfloat(&r.w, "temperature", 0.1);
+            if (k != 1) nmzp_mw_kbin(&r.w, "image", k ? blue8 : blue, k ? sizeof blue8 : sizeof blue);
+            if (k == 3) nmzp_mw_kbool(&r.w, "resize", 1);
+            v = NULL;
+            if (k == 2) {
+                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "8x8") && strstr(e.message, "--resize"),
+                      "generate with an image of another size: %s", e.message);
+            } else if (k != 1) {
+                const nmzp_val *t;
+                const char *s1;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && (t = nmzp_get(v, "texts")) && t->n == 1 &&
+                          (s1 = nmzp_str(t->items[0])) && !strcmp(s1, "blue"),
+                      "generate with the image%s: the text about it (%s)", k ? " resized" : "", e.message);
+            } else {
+                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image"), "generate without the image: %s",
+                      e.message);
+            }
+            nmzp_val_free(v);
+        }
+        /* an image-output model on the same CSV (its text ignored): noisy inputs, PSNR, a PNG back */
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        {
+            const char *a[] = {"3x4x4", "res(", "4:conv:k=3", "3:conv:k=3", ")", "3:out", "--seed", "1"};
+            for (i = 0; i < sizeof a / sizeof a[0]; i++) nmzp_mw_str(&r.w, a[i]);
+        }
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0, "an image-output model: %s", e.message);
+        nmzp_val_free(v);
+        v = get("models.describe", "name", "it-den");
+        {
+            const nmzp_val *im = nmzp_get(v, "image_output");
+            long long d[3] = {0, 0, 0};
+            for (i = 0; im && i < im->n && i < 3; i++) nmzp_int(im->items[i], &d[i]);
+            CHECK(im && im->n == 3 && d[0] == 3 && d[1] == 4 && d[2] == 4, "describe: image_output [3, 4, 4]");
+        }
+        nmzp_val_free(v);
+        for (k = 0; k < 2; k++) { /* without noise: refused at submission; with it: trains, its PSNR in the result */
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", "it-den");
+            nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+            if (k) {
+                nmzp_mw_kfloat(&r.w, "noise", 25);
+                nmzp_mw_kint(&r.w, "noise_seed", 2);
+            }
+            nmzp_mw_key(&r.w, "options");
+            nmzp_mw_map(&r.w);
+            nmzp_mw_kint(&r.w, "epochs", 3);
+            nmzp_mw_kfloat(&r.w, "val", 0.2);
+            nmzp_mw_end_map(&r.w);
+            if (!k) {
+                CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT &&
+                          strstr(e.message, "trains on noisy copies of its images: give --noise N"),
+                      "train without noise: refused at submission (%s)", e.message);
+                nmzp_val_free(v);
+                continue;
+            }
+            submit_req(&r, id, sizeof id, "a job on the image-output model");
+            v = job_end(id);
+            {
+                double ps = 0, vps = 0;
+                const nmzp_val *res = nmzp_get(v, "result");
+                CHECK(!strcmp(str_or(v, "state", ""), "succeeded") && nmzp_get_num(res, "psnr", &ps) &&
+                          nmzp_get_num(res, "val_psnr", &vps) && ps > 5 && vps > 5,
+                      "the image-output model trains, PSNR %.2f / val %.2f dB (%s)", ps, vps,
+                      str_or(nmzp_get(v, "error"), "message", ""));
+            }
+            nmzp_val_free(v);
+        }
+        begin(&r, "models.test");
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kfloat(&r.w, "noise", 25);
+        v = NULL;
+        {
+            double ps = 0, ips = 0;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "psnr", &ps) && nmzp_get_num(v, "input_psnr", &ips) &&
+                      ips > 15 && ips < 30 && nmzp_is_nil(nmzp_get(v, "accuracy")),
+                  "models.test with noise: PSNR %.2f dB, the noisy input's %.2f dB (%s)", ps, ips, e.message);
+        }
+        nmzp_val_free(v);
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_kbin(&r.w, "image", red, sizeof red);
+        v = NULL;
+        {
+            const nmzp_val *png;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "kind", ""), "image") && (png = nmzp_get(v, "image")) &&
+                      png->type == NMZP_BIN && png->len > 8 && !memcmp(png->s, "\x89PNG", 4),
+                  "generate on the image-output model: a PNG (%s)", e.message);
+        }
+        nmzp_val_free(v);
+        begin(&r, "models.test"); /* noise for a model without an image output */
+        nmzp_mw_kstr(&r.w, "name", "it-join");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kfloat(&r.w, "noise", 25);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image-output"), "noise on a join model: %s", e.message);
+        nmzp_val_free(v);
+        /* a diffusion model on the same CSV: text to image, its draws from noise_seed, generate's PNGs */
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        {
+            const char *a[] = {"join(", "text", "8", "8:embed", "+", "image", "3x4x4", "8:patch:k=2", ")", "8:attn=full",
+                               "3:unpatch:k=2", "3:out", "--diffusion", "--seed", "1"};
+            for (i = 0; i < sizeof a / sizeof a[0]; i++) nmzp_mw_str(&r.w, a[i]);
+        }
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "line", ""), "join( text 8 + image 3x4x4 + timestep ) 8 -> "
+                                                                              "block 8 attn=full -> unpatch 3x4x4"),
+              "a diffusion model: %s", v ? str_or(v, "line", "") : e.message);
+        nmzp_val_free(v);
+        v = get("models.describe", "name", "it-dif");
+        {
+            const nmzp_val *df = nmzp_get(v, "diffusion");
+            long long T = 0;
+            CHECK(df && nmzp_get_int(df, "timesteps", &T) && T == 1000 && !strcmp(str_or(df, "predicts", ""), "noise") &&
+                      nmzp_get(v, "image_output") && nmzp_get(v, "image"),
+                  "describe: diffusion, image and image_output");
+        }
+        nmzp_val_free(v);
+        begin(&r, "jobs.train"); /* no noise needed: it draws its own */
+        nmzp_mw_kstr(&r.w, "model", "it-dif");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kint(&r.w, "noise_seed", 2);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 3);
+        nmzp_mw_kfloat(&r.w, "val", 0.2);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job on the diffusion model");
+        v = job_end(id);
+        {
+            double l = 0;
+            CHECK(!strcmp(str_or(v, "state", ""), "succeeded") && nmzp_get_num(nmzp_get(v, "result"), "loss", &l) && l > 0,
+                  "the diffusion model trains, loss %g (%s)", l, str_or(nmzp_get(v, "error"), "message", ""));
+        }
+        nmzp_val_free(v);
+        {
+            double l[2] = {0, 0};
+            for (k = 0; k < 3; k++) { /* the same noise_seed: the same mse; noise: refused */
+                begin(&r, "models.test");
+                nmzp_mw_kstr(&r.w, "name", "it-dif");
+                nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+                nmzp_mw_kint(&r.w, "noise_seed", 3);
+                if (k == 2) nmzp_mw_kfloat(&r.w, "noise", 25);
+                v = NULL;
+                if (k < 2)
+                    CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "loss", &l[k]) && l[k] > 0 &&
+                              nmzp_is_nil(nmzp_get(v, "accuracy")),
+                          "models.test on the diffusion model: mse %g (%s)", l[k], e.message);
+                else
+                    CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "draws its own"), "noise on a diffusion model: %s",
+                          e.message);
+                nmzp_val_free(v);
+            }
+            CHECK(l[0] == l[1], "models.test's draws are fixed: %g, %g", l[0], l[1]);
+        }
+        {
+            const nmzp_val *im;
+            unsigned char first[4096];
+            size_t n1 = 0;
+            for (k = 0; k < 2; k++) { /* 2 images, then 1 of the same seed: the first again */
+                begin(&r, "models.generate");
+                nmzp_mw_kstr(&r.w, "name", "it-dif");
+                nmzp_mw_kstr(&r.w, "prime", "blue");
+                nmzp_mw_kint(&r.w, "steps", 5);
+                nmzp_mw_kint(&r.w, "seed", 7);
+                nmzp_mw_kint(&r.w, "count", k ? 1 : 2);
+                v = NULL;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "kind", ""), "images") && (im = nmzp_get(v, "images")) &&
+                          im->type == NMZP_ARRAY && im->n == (size_t)(k ? 1 : 2) && im->items[0]->type == NMZP_BIN &&
+                          !memcmp(im->items[0]->s, "\x89PNG", 4) && im->items[0]->len < sizeof first,
+                      "generate on the diffusion model: %d PNG(s) (%s)", k ? 1 : 2, e.message);
+                if (!k && v && (im = nmzp_get(v, "images")) && im->n && im->items[0]->len < sizeof first) {
+                    n1 = im->items[0]->len;
+                    memcpy(first, im->items[0]->s, n1);
+                } else if (k && v && (im = nmzp_get(v, "images")) && im->n) {
+                    CHECK(im->items[0]->len == n1 && !memcmp(im->items[0]->s, first, n1), "the seed's first image again");
+                }
+                nmzp_val_free(v);
+            }
+        }
+        begin(&r, "models.generate"); /* steps beyond the model's timesteps */
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_kint(&r.w, "steps", 5000);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "steps"), "generate with 5000 steps: %s", e.message);
+        nmzp_val_free(v);
+        begin(&r, "models.generate"); /* more images than max_generate_count (64): refused at once, saying the limit */
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_kint(&r.w, "count", 65);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT &&
+                  strstr(e.message, "max_generate_count 64") && strstr(e.message, "smaller --count"),
+              "generate of 65 images: %s", e.message);
+        nmzp_val_free(v);
+    }
 }
 
 /* ------------------------- training stages of one model, one after the other on the GPU */
@@ -4253,13 +5141,14 @@ int main(int argc, char **argv) {
         path_in(models, sizeof models, "models");
         path_in(sets, sizeof sets, "datasets");
         {
-            static char dirs[4][1100];
+            static char dirs[5][1100];
             int d;
             snprintf(dirs[0], sizeof dirs[0], "%s", models);
             snprintf(dirs[1], sizeof dirs[1], "%s", sets);
             plat_join(dirs[2], sizeof dirs[2], sets, ".partial"); /* and no interrupted upload's bytes */
             path_in(dirs[3], sizeof dirs[3], "jobs");
-            for (d = 0; d < 4; d++) {
+            plat_join(dirs[4], sizeof dirs[4], sets, ".images"); /* nor images (images.missing counts them) */
+            for (d = 0; d < 5; d++) {
                 plat_mkdirs(dirs[d]);
                 plat_list_dir(dirs[d], "", remove_in, dirs[d]); /* a failed run must not leave models behind */
             }
@@ -4370,6 +5259,9 @@ int main(int argc, char **argv) {
     t_log();
     t_fuzz();
     t_structure();
+    t_train_updates();
+    t_plans();
+    t_train_resume();
     t_model_ops();
     t_token_model();
     t_text_rows();

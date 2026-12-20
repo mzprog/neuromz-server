@@ -160,6 +160,18 @@ void warning_objects(const job *j, int bits, nmzp_mw *w) {
     nmzp_mw_end_arr(w);
 }
 
+/* a running training job's phase: "phase" (training, evaluating, validating, saving) and, while it measures,
+ * "phase_done" of "phase_total" samples (lock held) */
+void job_phase(const job *j, nmzp_mw *w) {
+    nmzp_mw_kstr(w, "phase", j->phase);
+    if (!strcmp(j->phase, "evaluating") || !strcmp(j->phase, "validating")) {
+        nmzp_mw_kint(w, "phase_done", j->ph_done);
+        nmzp_mw_kint(w, "phase_total", j->ph_total);
+    }
+}
+
+static job *model_ahead(const job *j);
+
 void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "id", j->id);
@@ -189,6 +201,8 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_end_arr(w);
     nmzp_mw_kstr(w, "owner", j->owner);
     nmzp_mw_kstr(w, "model", j->model);
+    if (j->from_model[0]) nmzp_mw_kstr(w, "from_model", j->from_model); /* output_model: copied from this one */
+    if (j->model_gone) nmzp_mw_kbool(w, "model_gone", 1); /* the model it ran on is gone: not the one of that name now */
     nmzp_mw_kstr(w, "dataset", j->dataset);
     if (j->n_sets > 1) { /* a multi-file run: every dataset, in order */
         int k;
@@ -222,7 +236,47 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kstr(w, "unit", "batches");
     }
     if (j->waiting[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
+    if (WAITING(j)) { /* the earlier job on its model it waits for, by id (`status`: "after jN") */
+        const job *a = model_ahead(j);
+        if (a) nmzp_mw_kstr(w, "after", a->id);
+    }
     if (j->warned) warning_objects(j, j->warned, w);
+    if (j->stage_n) { /* a stage of a plan (its batch): which, of how many */
+        nmzp_mw_key(w, "stage");
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "k", j->stage_k);
+        nmzp_mw_kint(w, "n", j->stage_n);
+        if (j->sched_span > 0) {
+            nmzp_mw_kfloat(w, "schedule_from", j->sched_from);
+            nmzp_mw_kfloat(w, "schedule_span", j->sched_span);
+        }
+        nmzp_mw_end_map(w);
+    }
+    if (j->resumes) { /* resumed after a restart from its checkpoint: where it went on */
+        nmzp_mw_key(w, "resumed");
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "times", j->resumes);
+        nmzp_mw_kint(w, "epoch", j->resume_epoch);
+        nmzp_mw_kint(w, "batch", j->resume_batch);
+        nmzp_mw_end_map(w);
+    }
+    if (j->sample_prime) { /* --sample: the prime, and the texts made so far (the newest last) */
+        int k;
+        nmzp_mw_key(w, "sample");
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "prime", j->sample_prime);
+        nmzp_mw_kint(w, "length", j->sample_length);
+        nmzp_mw_key(w, "texts");
+        nmzp_mw_arr(w);
+        for (k = 0; k < j->n_samples; k++) {
+            nmzp_mw_map(w);
+            nmzp_mw_kint(w, "epoch", j->samples[k].epoch);
+            nmzp_mw_kstr(w, "text", j->samples[k].text);
+            nmzp_mw_end_map(w);
+        }
+        nmzp_mw_end_arr(w);
+        nmzp_mw_end_map(w);
+    }
     if (j->ckpt_epoch > 0) { /* the last checkpoint */
         char v[100];
         snprintf(v, sizeof v, "%s@checkpoint", j->model);
@@ -230,6 +284,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_map(w);
         nmzp_mw_kstr(w, "model", v);
         nmzp_mw_kint(w, "epoch", j->ckpt_epoch);
+        nmzp_mw_kint(w, "batch", j->ckpt_batch); /* the batches of that epoch it holds (all of them: its end) */
         nmzp_mw_end_map(w);
     }
     if (WAITING(j)) {
@@ -253,9 +308,14 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         num_or_null(w, "val_accuracy", j->vacc, j->epoch > 0);
         nmzp_mw_kfloat(w, "learning_rate", j->lr);
         nmzp_mw_kfloat(w, "elapsed_s", WORKING(j) ? nmzp_clock() - j->t0 : j->elapsed);
+        if (j->state == J_RUNNING && j->phase[0]) job_phase(j, w);
         nmzp_mw_end_map(w);
     } else {
         nmzp_mw_nil(w);
+    }
+    if (j->groups_mp && WORKING(j)) { /* an importance job: the groups finished so far, final */
+        nmzp_mw_key(w, "partial");
+        nmzp_mw_raw(w, j->groups_mp, j->groups_n);
     }
     nmzp_mw_key(w, "result");
     if (j->has_result && j->result_mp) { /* predict, importance */
@@ -267,6 +327,10 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         num_or_null(w, "accuracy", j->res.accuracy, 1);
         num_or_null(w, "val_loss", j->res.val_loss, 1);
         num_or_null(w, "val_accuracy", j->res.val_accuracy, 1);
+        if (!isnan(j->res.psnr)) { /* an image output's, in dB */
+            num_or_null(w, "psnr", j->res.psnr, 1);
+            num_or_null(w, "val_psnr", j->res.val_psnr, 1);
+        }
         nmzp_mw_kbool(w, "converged", j->res.converged);
         nmzp_mw_kbool(w, "stopped", j->res.stopped);
         nmzp_mw_kint(w, "best_epoch", j->res.best_epoch);
@@ -278,6 +342,10 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
             nmzp_mw_kbool(w, "val_random", j->res.val_random);
         }
         nmzp_mw_kfloat(w, "target_loss", j->target_loss);
+        if (j->run_batch > 0) { /* the mini-batch, and the update's samples: batch x accumulate */
+            nmzp_mw_kint(w, "batch_size", j->run_batch);
+            nmzp_mw_kint(w, "accumulate", j->run_accumulate > 1 ? j->run_accumulate : 1);
+        }
         nmzp_mw_end_map(w);
     } else {
         nmzp_mw_nil(w);
@@ -354,12 +422,40 @@ static void free_events(job *j) {
     j->n_ev = j->cap_ev = 0;
 }
 
+char *job_strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *d = malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
+/* the samples go (a job freed, or run again from its start) */
+void drop_samples(job *j) {
+    int k;
+    for (k = 0; k < j->n_samples; k++) free(j->samples[k].text);
+    j->n_samples = 0;
+}
+
+/* a sample made at epoch: kept, the oldest going past JOB_SAMPLES (lock held) */
+void add_sample(job *j, int epoch, char *text) {
+    if (j->n_samples == JOB_SAMPLES) {
+        free(j->samples[0].text);
+        memmove(j->samples, j->samples + 1, (JOB_SAMPLES - 1) * sizeof j->samples[0]);
+        j->n_samples--;
+    }
+    j->samples[j->n_samples].epoch = epoch;
+    j->samples[j->n_samples++].text = text;
+}
+
 void free_job(job *j) {
+    drop_samples(j);
+    free(j->sample_prime);
     free_events(j);
     free(j->body);
     free(j->sets);
     free(j->vsets);
     free(j->result_mp);
+    free(j->groups_mp);
     free(j);
 }
 
@@ -738,6 +834,7 @@ static void load_job(const char *file, void *ud) {
     S(as, "as");
     S(owner, "owner");
     S(model, "model");
+    S(from_model, "from_model");
     S(dataset, "dataset");
     S(validation, "validation");
     S(dataset_sha, "dataset_sha");
@@ -756,6 +853,13 @@ static void load_job(const char *file, void *ud) {
     N(order, "order", double);
     N(ckpt_every, "checkpoint_every", int);
     N(ckpt_epoch, "checkpoint_epoch", int);
+    N(ckpt_minutes, "checkpoint_minutes", int);
+    N(ckpt_batch, "checkpoint_batch", int);
+    N(resumes, "resumes", int);
+    N(resume_epoch, "resume_epoch", int);
+    N(resume_batch, "resume_batch", long);
+    N(run_batch, "run_batch", int);
+    N(run_accumulate, "run_accumulate", int);
     N(warned, "warned", int);
     N(wd_units, "warn_dead_units", int);
     N(wd_relu, "warn_relu_units", int);
@@ -788,12 +892,25 @@ static void load_job(const char *file, void *ud) {
         b = 0;
         nmzp_json_get_bool(o, "pending_resume", &b);
         j->pending_resume = b;
+        b = 0;
+        nmzp_json_get_bool(o, "model_gone", &b);
+        j->model_gone = b;
     }
     j->loss = nmzp_json_get_num(o, "loss", &d) ? d : NAN;
     j->acc = nmzp_json_get_num(o, "accuracy", &d) ? d : NAN;
     j->vloss = nmzp_json_get_num(o, "val_loss", &d) ? d : NAN;
     j->vacc = nmzp_json_get_num(o, "val_accuracy", &d) ? d : NAN;
     j->lr = nmzp_json_get_num(o, "learning_rate", &d) ? d : 0;
+    {
+        const nmzp_json *sa = nmzp_json_get(o, "samples");
+        size_t k;
+        for (k = 0; sa && sa->type == NMZP_JSON_ARRAY && k < sa->n; k++) {
+            const nmzp_json *it = nmzp_json_at(sa, k);
+            const char *t = nmzp_json_get_str(it, "text");
+            char *own;
+            if (t && nmzp_json_get_num(it, "epoch", &d) && (own = job_strdup(t)) != NULL) add_sample(j, (int)d, own);
+        }
+    }
     if ((r = nmzp_json_get(o, "result")) && r->type == NMZP_JSON_OBJECT) {
         int b;
         j->has_result = 1;
@@ -802,6 +919,8 @@ static void load_job(const char *file, void *ud) {
         j->res.accuracy = nmzp_json_get_num(r, "accuracy", &d) ? (float)d : NAN;
         j->res.val_loss = nmzp_json_get_num(r, "val_loss", &d) ? (float)d : NAN;
         j->res.val_accuracy = nmzp_json_get_num(r, "val_accuracy", &d) ? (float)d : NAN;
+        j->res.psnr = nmzp_json_get_num(r, "psnr", &d) ? d : NAN;
+        j->res.val_psnr = nmzp_json_get_num(r, "val_psnr", &d) ? d : NAN;
         if (nmzp_json_get_bool(r, "converged", &b)) j->res.converged = b;
         if (nmzp_json_get_bool(r, "stopped", &b)) j->res.stopped = b;
         if (nmzp_json_get_num(r, "best_epoch", &d)) j->res.best_epoch = (int)d;
@@ -937,9 +1056,43 @@ static const char *resume_unsafe(const job *j) {
     return NULL;
 }
 
+/* a training job found running (a crash) or interrupted by a stop goes on from its last checkpoint, the one this run
+ * wrote (MODEL@checkpoint, made by this job): in its epoch after the batches it holds, or the next epoch when it holds
+ * a whole one; without one, from the start (lock held) */
+static void resume_point(job *j) {
+    char ver[100], who[24] = "";
+    snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
+    if (strcmp(j->type, "train") || j->ckpt_epoch < 1 || strlen(ver) > 64 || store_model_job(j->project, ver, who) ||
+        strcmp(who, j->id)) {
+        j->resume_epoch = 0;
+        j->resume_batch = 0;
+        j->epoch = j->batch = 0;
+        j->batches_done = 0;
+        drop_samples(j);
+        return;
+    }
+    if (j->batches > 0 && j->ckpt_batch >= j->batches && j->ckpt_epoch < j->epochs) {
+        j->resume_epoch = j->ckpt_epoch + 1;
+        j->resume_batch = 0;
+    } else { /* within its epoch (the last epoch, whole: measured, then saved) */
+        j->resume_epoch = j->ckpt_epoch;
+        j->resume_batch = j->ckpt_batch;
+    }
+    j->resumes++;
+    j->epoch = j->resume_epoch - 1;
+    j->batch = 0;
+}
+
 static void restore(void) { /* lock held: the state of each job after a restart */
     job *j;
     int queued = 0, held = 0, promoted = 0, resumed = 0, interrupted = 0;
+    for (j = g_jobs; j; j = j->next) /* the jobs that had started claim their models first (the list is newest first):
+                                      * so the jobs queued behind one on its model (its plan's next stage) wait for it */
+        if (WORKING(j) || (j->state == J_INTERRUPTED && j->pending_resume)) {
+            api_error e;
+            memset(&e, 0, sizeof e);
+            hold(j, &e); /* (a failure is said below, where hold is asked again) */
+        }
     for (j = g_jobs; j; j = j->next) {
         api_error e;
         memset(&e, 0, sizeof e);
@@ -950,8 +1103,7 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                 j->state = J_QUEUED;
                 j->attempt++;
                 j->started = 0;
-                j->epoch = j->batch = 0;
-                j->batches_done = 0;
+                resume_point(j);
                 j->err_code[0] = j->err_msg[0] = '\0';
                 push_state(j, "state");
                 resumed++;
@@ -1119,6 +1271,31 @@ int jobs_using_model(const char *project, const char *model, int versions, char 
     return found;
 }
 
+/* model NAME of the project is gone (deleted, or a new model took its name): its finished jobs say so, and are not
+ * the jobs of a model of that name made later (status MODEL) */
+void jobs_model_gone(const char *project, const char *model) {
+    job *j;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next)
+        if (!j->model_gone && !strcmp(j->project, project) && !strcmp(j->model, model) && !WAITING(j) && !WORKING(j)) {
+            j->model_gone = 1;
+            write_job(j);
+        }
+    plat_unlock(&g_mu);
+}
+
+/* model NAME of the project is called TO now: its jobs go with it */
+void jobs_model_renamed(const char *project, const char *model, const char *to) {
+    job *j;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next)
+        if (!j->model_gone && !strcmp(j->project, project) && !strcmp(j->model, model) && !WAITING(j) && !WORKING(j)) {
+            snprintf(j->model, sizeof j->model, "%s", to);
+            write_job(j);
+        }
+    plat_unlock(&g_mu);
+}
+
 void jobs_forget_project(const char *project) {
     job **pp;
     batch **pb;
@@ -1278,7 +1455,21 @@ static int place(job *j, int *state, api_error *e) {
     return 0;
 }
 
+/* the copy a job was to train (output_model), when the job was refused after all */
+static void undo_copy(const char *project, const char *into, const user *u) {
+    api_error ue;
+    memset(&ue, 0, sizeof ue);
+    (void)store_delete_model(project, into, u, 1, NULL, &ue);
+}
+
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e) {
+    int stages = 0, split = 0;
+    nmzp_get_bool(req, "stages", &stages);
+    nmzp_get_bool(req, "split", &split);
+    if (stages || split) return jobs_submit_plan(project, req, u, w, e); /* a plan of stages */
+    if (!nmzp_is_nil(nmzp_get(req, "labels")))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"labels\" names the versions of a plan's stages (stages, split); one "
+                        "job: \"as\"");
     return jobs_submit_type(project, "train", req, u, w, e);
 }
 
@@ -1298,18 +1489,51 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     long max_epochs;
     char tags[104] = "";
     const char *as = nmzp_get_str(req, "as");
+    const char *into = nmzp_get_str(req, "output_model"); /* trains a copy of the model, named this */
+    int copied = 0;
     if (!model) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" and \"dataset\" are required");
-    if (train && strchr(model, '@'))
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only; train the model itself", model);
-    if (as && (!train || !nmzp_name_valid(as) || strlen(as) > 24 || strlen(model) + 1 + strlen(as) > 64))
+    if (into && (!train || !store_model_name_valid(into) || strchr(into, '@')))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"output_model\" names the new model a training job trains (a model's "
+                        "name, not a saved version)");
+    if (into && !strcmp(into, model))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"output_model\" is %s itself: leave it out to train %s", model, model);
+    if (into && store_model_exists(project, into))
+        return api_fail(e, NMZP_E_CONFLICT, "model %s exists: name a new model, or train %s itself", into, into);
+    if (train && !into && strchr(model, '@'))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only; train the model itself, or a "
+                        "copy of it (output_model)", model);
+    if (as && (!train || !nmzp_name_valid(as) || strlen(as) > 24 || strlen(into ? into : model) + 1 + strlen(as) > 64))
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"as\" names the version a training job saves (a name of up to 24 "
                         "characters; the model's name, @ and it at most 64)");
+    { /* a plan's stage (the server's plans set it), the sample */
+        const nmzp_val *st = nmzp_get(req, "stage");
+        const char *sm = nmzp_get_str(req, "sample");
+        long long sk = 0, n = 0, sl = 0;
+        double f = 0, sp = 0;
+        if (!nmzp_is_nil(st) &&
+            (!train || !nmzp_get_int(st, "k", &sk) || !nmzp_get_int(st, "n", &n) || sk < 1 || sk > n || n > 100000 ||
+             (nmzp_get(st, "schedule_span") && (!nmzp_get_num(st, "schedule_from", &f) ||
+                                                 !nmzp_get_num(st, "schedule_span", &sp) || f < 0 || !(sp > 0) ||
+                                                 f + sp > 1.000001))))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"stage\" is {\"k\", \"n\"} (stage k of n) and its share of the plan's "
+                            "schedule {\"schedule_from\", \"schedule_span\"} (fractions, within 0..1)");
+        /* (a training job's; an importance job's "sample" is its rows, read with its options) */
+        if (train && !nmzp_is_nil(nmzp_get(req, "sample")) && (!sm || !*sm || strlen(sm) > 4000))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sample\" is the text a training job continues after each epoch "
+                            "(1 to 4000 bytes)");
+        if (train && nmzp_get(req, "sample_length") &&
+            (!sm || !nmzp_get_int(req, "sample_length", &sl) || sl < 1 || sl > JOB_SAMPLE_MAX))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sample_length\" is with \"sample\": 1 to %d characters", JOB_SAMPLE_MAX);
+    }
     { /* "tags", at most 4 names (a name's rules, up to 24 characters) */
         long long ce = -1;
         const nmzp_val *tv = nmzp_get(req, "tags");
         if (nmzp_get(req, "checkpoint_every") &&
             (!train || !nmzp_get_int(req, "checkpoint_every", &ce) || ce < 0 || ce > 100000))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_every\" is for jobs.train: an int, 0..100000 epochs");
+        if (nmzp_get(req, "checkpoint_minutes") &&
+            (!train || !nmzp_get_int(req, "checkpoint_minutes", &ce) || ce < 0 || ce > 100000))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_minutes\" is for jobs.train: an int, 0..100000 minutes");
         size_t t;
         if (!nmzp_is_nil(tv)) {
             if (tv->type != NMZP_ARRAY || tv->n > 4)
@@ -1381,6 +1605,11 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         free(vsets);
             return -1;
         }
+    if (train && store_model_image_output(project, model)) { /* as the job would, before it is queued */
+        double noise = 0;
+        if (!nmzp_get_num(req, "noise", &noise) || !(noise > 0))
+            return free(sets), free(vsets), api_fail(e, NMZP_E_INVALID_ARGUMENT, WORK_NOISE_NEEDED, "trains on");
+    }
     if ((norm_from && store_dataset_files(project, norm_from, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
         (train && work_options(req, &probe, e))) { /* the options are checked now, applied by the worker */
         free(sets);
@@ -1409,9 +1638,18 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
                                 gm, u->name, project);
         }
     }
+    if (into) { /* the copy the job trains, made now: what is queued after it on that model starts from its result */
+        if (api_copy_model(project, model, into, u, save, 0, NULL, e) || store_model_version(project, into, &version)) {
+            free(sets);
+            free(vsets);
+            return -1;
+        }
+        copied = 1;
+    }
     if (!(j = calloc(1, sizeof *j))) {
         free(sets);
         free(vsets);
+        if (copied) undo_copy(project, into, u);
         return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
     snprintf(j->type, sizeof j->type, "%s", type);
@@ -1430,11 +1668,13 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     j->body = (unsigned char *)body.data;
     j->body_n = body.len;
+    job_extras(j, req);
     snprintf(j->project, sizeof j->project, "%s", project);
     snprintf(j->owner, sizeof j->owner, "%s", u->name);
     j->owner_perms = u->perms;
     j->owner_legacy = u->legacy;
-    snprintf(j->model, sizeof j->model, "%s", model);
+    snprintf(j->model, sizeof j->model, "%s", into ? into : model);
+    snprintf(j->from_model, sizeof j->from_model, "%s", into ? model : "");
     snprintf(j->dataset, sizeof j->dataset, "%s", dataset);
     snprintf(j->validation, sizeof j->validation, "%s", validation ? validation : "");
     snprintf(j->device_req, sizeof j->device_req, "%s", device);
@@ -1454,6 +1694,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         if (!b || strcmp(b->project, project)) {
             plat_unlock(&g_mu);
             free_job(j);
+            if (copied) undo_copy(project, into, u);
             return api_fail(e, NMZP_E_NOT_FOUND, "no batch %s in project %s", bid, project);
         }
         snprintf(j->batch_id, sizeof j->batch_id, "%s", bid);
@@ -1463,12 +1704,15 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     {
         long long ce;
         j->ckpt_every = train ? (nmzp_get_int(req, "checkpoint_every", &ce) ? (int)ce : g_srv.cfg.checkpoint_every) : 0;
+        j->ckpt_minutes =
+            train ? (nmzp_get_int(req, "checkpoint_minutes", &ce) ? (int)ce : g_srv.cfg.checkpoint_minutes) : 0;
     }
     {
         int state;
         if (place(j, &state, e)) { /* the queue, or held for it (a batch's job past its limits) */
             plat_unlock(&g_mu);
             free_job(j);
+            if (copied) undo_copy(project, into, u);
             return -1;
         }
         j->state = state;
@@ -1480,6 +1724,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         snprintf(e->job, sizeof e->job, "%s", j->id);
         plat_unlock(&g_mu);
         free_job(j);
+        if (copied) undo_copy(project, into, u);
         return -1;
     }
     j->next = g_jobs;
@@ -1528,7 +1773,7 @@ int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error 
 
 /* a page of jobs, newest first: in project (NULL = every project u sees), with state, batch, owner */
 /* tag is one of the job's tags */
-static int has_tag(const job *j, const char *tag) {
+int has_tag(const job *j, const char *tag) {
     size_t n = strlen(tag);
     const char *p = j->tags;
     while (*p) {
@@ -1720,6 +1965,9 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         j->started = j->finished = 0;
         j->epoch = j->batch = 0;
         j->batches_done = 0;
+        j->resume_epoch = 0; /* a retry runs from the start */
+        j->resume_batch = 0;
+        drop_samples(j);
         j->prog_done = j->prog_total = 0;
         j->setup_s = 0;
         j->has_result = 0;

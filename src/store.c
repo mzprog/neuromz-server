@@ -685,11 +685,46 @@ void store_models_json(const char *project, const char *cursor, long limit, nmzp
     free(names);
 }
 
+int store_model_stage_max(const char *project, const char *model) {
+    mrec *m;
+    size_t n = strlen(model);
+    int best = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) {
+        const char *v = m->name + n + 6, *p;
+        long k;
+        if (strcmp(m->project, project) || strncmp(m->name, model, n) || strncmp(m->name + n, "@stage", 6) || !*v) continue;
+        for (p = v; *p >= '0' && *p <= '9'; p++) {
+        }
+        if (*p || p - v > 6) continue;
+        k = strtol(v, NULL, 10);
+        if (k > best) best = (int)k;
+    }
+    plat_unlock(&g_mu);
+    return best;
+}
+
 int store_model_exists(const char *project, const char *name) {
     int r;
     plat_lock(&g_mu);
     r = find_model(project, name) != NULL;
     plat_unlock(&g_mu);
+    return r;
+}
+
+/* from the description the store keeps (work_describe's "image_output", a diffusion model's not: it draws its own
+ * noise): no file is read */
+int store_model_image_output(const char *project, const char *name) {
+    mrec *m;
+    nmzp_val *v = NULL;
+    char err[64];
+    int r;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m && m->desc_short) v = nmzp_decode(m->desc_short, m->desc_short_n, err, sizeof err);
+    plat_unlock(&g_mu);
+    r = v && !nmzp_is_nil(nmzp_get(v, "image_output")) && !nmzp_get(v, "diffusion");
+    nmzp_val_free(v);
     return r;
 }
 
@@ -906,7 +941,7 @@ int store_put_model_file(const char *project, const char *name, const user *u, c
     return put_model(project, name, u, storage, structure, from, replace, NULL, upload_sha, created, e);
 }
 
-/* the job that made a model under another name (save=client: NAME.jID) */
+/* the job that wrote a model's current version */
 void store_model_set_job(const char *project, const char *name, const char *job) {
     mrec *m;
     plat_lock(&g_mu);
@@ -1738,4 +1773,35 @@ void partial_sweep(long long now) {
     plat_list_dir(dir, ".part", partial_old, &now);
     plat_list_dir(dir, ".import", partial_old, &now);
     plat_list_dir(dir, ".upload", partial_old, &now);
+}
+
+/* ------------------------------------------------------------- images */
+
+/* DATASETS[/.projects/P]/.images/HEX.png (no dataset's file: theirs end in .data) */
+static int image_dir(const char *project, char *out, size_t n) {
+    char dir[CFG_PATH];
+    return set_dir(project, dir, sizeof dir) || plat_join(out, n, dir, ".images");
+}
+
+int store_image_path(const char *project, const char *hex, char *out, size_t n) {
+    char dir[CFG_PATH], file[80];
+    size_t i;
+    for (i = 0; i < 64; i++)
+        if (!hex[i] || !strchr("0123456789abcdef", hex[i])) return -1;
+    if (hex[64]) return -1;
+    snprintf(file, sizeof file, "%s.png", hex);
+    return image_dir(project, dir, sizeof dir) || plat_join(out, n, dir, file);
+}
+
+int store_put_image(const char *project, const char *hex, const void *p, size_t n) {
+    char dir[CFG_PATH], path[CFG_PATH], tmp[CFG_PATH + 8];
+    if (store_image_path(project, hex, path, sizeof path) || image_dir(project, dir, sizeof dir) || plat_mkdirs(dir))
+        return -1;
+    if (plat_exists(path)) return 0; /* the same bytes */
+    snprintf(tmp, sizeof tmp, "%s.part", path);
+    if (plat_write_file(tmp, p, n) || plat_rename_replace(tmp, path)) {
+        plat_remove(tmp);
+        return -1;
+    }
+    return 0;
 }
