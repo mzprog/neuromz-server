@@ -78,6 +78,8 @@ speaks has its own number (protocol 1,
 - The memory pre-check counts data kept on the device.
 - A predict job without `targets` failed on a file with more columns than
   its inputs: they were taken as targets. They are ignored now.
+- The integration test's label buffer is large enough for gcc's
+  `-Wformat-truncation` at `-O1` (the sanitizer build stopped there).
 
 ## 2.1.0 — 2026-12-13
 

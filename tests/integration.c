@@ -2898,7 +2898,7 @@ static long long steps_of(const char *name) {
  * (each starts from the one before: the steps add up) and the model stays stored, with no NAME.jID; the jobs of a
  * model deleted and made again are marked model_gone, and not that model's */
 static void t_train_updates(void) {
-    char id[3][24], label[16], msg[64];
+    char id[3][24], label[24], msg[64];
     long long v0 = 0, v1 = 0, st[3];
     nmzp_val *v;
     nmzp_error e;
