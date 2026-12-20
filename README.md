@@ -15,8 +15,8 @@ server has no HTTP at all. It listens on port 6769 by default (N-R-M-Z on
 a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
-This is neuromz-server 2.1.0, released on 2026-12-13 (2.0.0 was released
-on 2026-12-02; development continues on the `2.1.0-dev` branch).
+This is neuromz-server 2.2.0, released on 2026-12-20 (2.1.0 was released
+on 2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.2.0-dev` branch).
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -51,7 +51,7 @@ library, through which a web application will use this server).
 A longer guide with real commands and outputs — configuration, accounts
 and tokens, the queue and batches, remote training, the caches, GPU
 settings, services and troubleshooting — is
-[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/v2.1.0/docs/SERVER.md) in neuromz-cli.
+[SERVER.md](https://github.com/mzprog/neuromz-cli/blob/v2.2.0/docs/SERVER.md) in neuromz-cli.
 
 ## Quick start
 
@@ -98,7 +98,7 @@ running server against the protocol.
 Build options: `-DNMZ_CUDA=ON` (the CUDA module for GPU jobs, written next to
 the server; the server itself is the same file), `-DNMZ_LIBRARY_REF=…` and
 `-DNMZP_REF=…` (the library and the protocol are pinned to full commit SHAs
-on their `2.1.0-dev` branches in `CMakeLists.txt`; another commit, branch or
+on their `2.2.0-dev` branches in `CMakeLists.txt`; another commit, branch or
 tag to try one), `-DNMZ_LOCAL_PATH=../neuromz` and
 `-DNMZP_LOCAL_PATH=../neuromz-protocol` (local checkouts instead),
 `-DNMZS_WERROR=OFF`, `-DNMZS_SANITIZE=ON` (ASan + UBSan, GCC/Clang).

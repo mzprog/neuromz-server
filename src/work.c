@@ -937,6 +937,18 @@ static int get_int(const nmzp_val *req, const char *key, long lo, long hi, long 
     return 1;
 }
 
+/* a generate request's "count" (texts or images), at most the server's max_generate_count: refused before any work */
+static int get_count(const nmzp_val *req, long hi, long *out, api_error *e, int *bad) {
+    if (!get_int(req, "count", 1, hi, out, e, bad)) return 0;
+    if (*out > g_srv.cfg.max_generate_count) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "count %ld is more than this server allows (max_generate_count %d): use a "
+                                             "smaller --count", *out, g_srv.cfg.max_generate_count);
+        *bad = 1;
+        return 0;
+    }
+    return 1;
+}
+
 /* Numbers for a tensor: a bin (f32) of rows x width values (rows = 0: any
  * whole number of rows), an array of numbers (one row), or an array of
  * arrays (rows). *rows gets the count; the values go to out (allocated). */
@@ -1293,7 +1305,7 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
     if (nmzp_get_str(req, "prime")) g->prime = nmzp_get_str(req, "prime");
     if (get_int(req, "length", 1, 1000000, &n, e, &bad)) g->length = (int)n, *length_set = 1;
     if (get_int(req, "top_k", 0, 1000000, &n, e, &bad)) g->top_k = (int)n;
-    if (get_int(req, "count", 1, 10000, &n, e, &bad)) *count = n;
+    if (get_count(req, 10000, &n, e, &bad)) *count = n;
     if (get_int(req, "context", 1, 100000, &n, e, &bad)) g->context = (int)n;
     if (!nmzp_is_nil(nmzp_get(req, "seed"))) {
         long long s;
@@ -1588,7 +1600,7 @@ static int work_generate_diffusion(nmz_net *net, const nmzp_val *req, nmzp_mw *w
     float *y = NULL;
     nmz_status s;
     get_int(req, "steps", 1, 100000L, &steps, e, &bad);
-    get_int(req, "count", 1, 1024L, &count, e, &bad);
+    get_count(req, 1024L, &count, e, &bad);
     if (bad) return -1;
     if (!nmzp_is_nil(nmzp_get(req, "seed")) && (!nmzp_get_int(req, "seed", &seed) || seed < 0))
         return api_fail(e, NMZP_E_BAD_REQUEST, "seed is a non-negative integer");

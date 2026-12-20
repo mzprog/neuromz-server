@@ -275,10 +275,17 @@ gpu_minutes_per_day = 0
 
 [limits]
 
-# The largest frame a client may send, in MiB: a request's arguments must fit in one
-# frame (files and datasets travel in chunks, bounded by the storage quota).
+# The largest frame a client may send, in MiB: a request larger than that travels as a
+# stream (max_message_mb); files and datasets travel in chunks, bounded by the storage quota.
 # 1..64
 max_frame_mb = 4
+
+# A request or an answer larger than a frame travels as a stream of its map (a long text, a
+# large sample or answer): the largest one, in MiB, each way. One being received is held in
+# memory, and checked against the memory available before its first byte. 0 = every request
+# and answer within a frame (the capability large-messages is not announced).
+# 0..4096
+max_message_mb = 256
 
 # Requests one connection may have in flight at once; one more gets too_many_requests.
 # 1..256
@@ -294,6 +301,11 @@ upload_zstd_window_mb = 128
 # The most epochs a job may run (its own options and the model's stored configuration).
 # 1..100000000
 max_epochs = 10000
+
+# The most texts or images one generate request may ask for (count): they are made while
+# the request waits, on one of the server's threads. A larger count is refused at once.
+# 1..10000
+max_generate_count = 64
 
 [chat]
 

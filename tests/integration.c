@@ -2193,6 +2193,15 @@ static void t_generate_stream(void) {
         CHECK(t && strlen(t) == 4 + got.len && !memcmp(t + 4, got.data, got.len), "the streamed text is the whole one's");
     }
     nmzp_val_free(v);
+    { /* more texts than max_generate_count (64): refused at once, saying the limit */
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-prose");
+        nmzp_mw_kint(&r.w, "count", 65);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT && strstr(e.message, "max_generate_count 64"),
+              "generate of 65 texts: %s", e.message);
+        nmzp_val_free(v);
+    }
     v = NULL;
     nmzp_buf_free(&got);
     /* refused: several texts; a model of items */
@@ -4928,6 +4937,14 @@ static void t_text_rows(void) {
         nmzp_mw_kint(&r.w, "steps", 5000);
         v = NULL;
         CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "steps"), "generate with 5000 steps: %s", e.message);
+        nmzp_val_free(v);
+        begin(&r, "models.generate"); /* more images than max_generate_count (64): refused at once, saying the limit */
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_kint(&r.w, "count", 65);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT &&
+                  strstr(e.message, "max_generate_count 64") && strstr(e.message, "smaller --count"),
+              "generate of 65 images: %s", e.message);
         nmzp_val_free(v);
     }
 }

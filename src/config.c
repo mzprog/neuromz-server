@@ -198,6 +198,9 @@ static const key k_keys[] = {
      "uncompressed uploads only (the capability upload-zstd is not announced)."},
     {"limits", "max_epochs", T_INT, "10000", 1, 100000000, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
+    {"limits", "max_generate_count", T_INT, "64", 1, 10000, NULL, F(max_generate_count),
+     "The most texts or images one generate request may ask for (count): they are made while\n"
+     "the request waits, on one of the server's threads. A larger count is refused at once."},
     {"chat", "sessions_per_user", T_INT, "4", 0, 1000, NULL, F(chat_sessions_per_user),
      "Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its\n"
      "attention cache between turns on its device (one on the GPU keeps the GPU until it ends).\n"

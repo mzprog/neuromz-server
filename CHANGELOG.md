@@ -5,9 +5,66 @@ All notable changes to neuromz-server. The format follows
 speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
-## Unreleased (2.2.0 in development)
+## 2.2.0 — 2026-12-20
 
-### Changed
+### Release notes
+
+**New**
+
+- Diffusion (text-to-image), image-output (denoising) and image-text
+  models; PNG images kept by SHA-256 (`images.missing`, `images.upload`);
+  `resize` fits an image of another size instead of refusing it.
+- Training plans: data larger than `jobs.split_mb` (10) or
+  `jobs.split_rows` (10000) is cut into parts and trained as a chain of
+  stages with one learning-rate schedule.
+- `--accumulate N`, a sample after each epoch, checkpoints every
+  `jobs.checkpoint_minutes` (30) also within an epoch, a running job's
+  phase and a waiting job's `after`.
+- `models.grow`, `models.copy`, `jobs.prune`, `models.test` `batch`, and a
+  block's attention mode (`W:attn=causal|full|prefix`).
+- `[limits] max_generate_count` (64): the most texts or images one
+  `models.generate` may ask for.
+
+**Changed**
+
+- A job interrupted by a stop or a crash goes on from its checkpoint; a
+  training job running when the server stops resumes when it starts
+  again.
+- Training always updates the model it trains, as a new version,
+  whatever `save` says: no more `NAME.jID` copies. `output_model` trains a
+  copy.
+- With validation the best epoch's weights are kept.
+- Class labels are matched by name to the model's classes; an unknown
+  label fails the job with its name.
+- Importance jobs run a group at a time; a cancelled job keeps the groups
+  finished.
+
+**Fixed**
+
+- After a restart, a job that was running takes its model back before
+  the jobs queued behind it.
+- A failed or cancelled GPU job gives its device memory back; the memory
+  pre-check counts data kept on the device.
+- A predict job without `targets` ignores the columns that are not
+  inputs.
+
+**Upgrading**
+
+- The protocol is 1.2: 2.2 programs and servers say "1.2" to each other,
+  "1.1" with 2.1 and "1.0" with 2.0; what 2.2 adds is announced as
+  capabilities.
+- Training a model updates it as a new version, whatever `save` says;
+  `NAME.jID` copies are no longer made, and `output_model` trains a copy.
+- An interrupted job goes on from its checkpoint; `jobs.retry` still runs
+  it from the start.
+- New configuration keys, with their defaults: `[limits]
+  max_generate_count = 64`, and in `[jobs]` `split_mb = 10`,
+  `split_rows = 10000` and `checkpoint_minutes = 30`. A `models.generate`
+  `count` above `max_generate_count` is refused at once.
+
+### Every change
+
+#### Changed
 
 - A job interrupted by a stop or a crash goes on from its checkpoint, not
   from its start (`jobs.retry` still runs it from the start).
@@ -22,8 +79,14 @@ speaks has its own number (protocol 1,
   job keeps the groups finished (capability `importance-groups`).
 - `models.test` gives no confusion matrix for several bce outputs.
 
-### Added
+#### Added
 
+- `[limits] max_generate_count` (default 64): the most texts or images one
+  `models.generate` may ask for. A larger `count` is refused at once
+  (`invalid_argument`: "count 65 is more than this server allows
+  (max_generate_count 64): use a smaller --count"); generation runs while the
+  request waits, on one of the server's threads. Generation as a job is for
+  2.3.
 - Diffusion models (capability `diffusion`): a `text,image` csv, each row
   read with a random step and noise drawn from `noise_seed`; `models.test`
   the mse of the predicted noise; `models.describe` `diffusion`;
@@ -74,7 +137,7 @@ speaks has its own number (protocol 1,
 - `val_output_accuracy` in epoch events and `output_accuracy` in
   `models.test` (capability `output-accuracy`).
 
-### Fixed
+#### Fixed
 
 - After a restart, a job that was running takes its model back before the
   jobs queued behind it: the next stage of a plan could take it first, run
