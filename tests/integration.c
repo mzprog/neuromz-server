@@ -3184,7 +3184,7 @@ static void t_train_resume(void) {
     char csv[3000 * 24], id[24], next[24];
     size_t n = 0;
     int k;
-    long long ep = 0, rb = -1, times = 0, epochs = 0;
+    long long ep = 0, rb = -1, times = 0, epochs = 0, seen = 0;
     nmzp_val *v;
     req r;
     n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
@@ -3218,11 +3218,10 @@ static void t_train_resume(void) {
     nmzp_mw_end_arr(&r.w);
     submit_req(&r, next, sizeof next, "a job queued behind it on the model");
     for (k = 0; k < 1200; k++) { /* its checkpoint at epoch 2 at least */
-        long long ce = 0;
         v = get("jobs.status", "id", id);
-        nmzp_get_int(nmzp_get(v, "checkpoint"), "epoch", &ce);
+        nmzp_get_int(nmzp_get(v, "checkpoint"), "epoch", &seen);
         nmzp_val_free(v);
-        if (ce >= 2) break;
+        if (seen >= 2) break;
         nmzp_sleep_ms(50);
     }
     proc_kill(&g_proc); /* a crash, in the middle of an epoch */
@@ -3237,8 +3236,9 @@ static void t_train_resume(void) {
     nmzp_get_int(nmzp_get(v, "resumed"), "times", &times);
     nmzp_get_int(nmzp_get(v, "result"), "epochs", &epochs);
     CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && ep >= 3 && rb == 0 && times == 1 && epochs == 40,
-          "the job resumed from its checkpoint: %s, at epoch %lld (batch %lld, %lld time), %lld epochs in all",
-          v ? str_or(v, "state", "?") : "gone", ep, rb, times, epochs);
+          "the job resumed from its checkpoint: %s, at epoch %lld (batch %lld, %lld time), %lld epochs in all; its "
+          "checkpoint was at epoch %lld when the server was killed", v ? str_or(v, "state", "?") : "gone", ep, rb, times,
+          epochs, seen);
     nmzp_val_free(v);
     CHECK(steps_of("it-res@long") == 40LL * 3000, "the steps of an uninterrupted run: %lld", steps_of("it-res@long"));
     v = job_end(next);
