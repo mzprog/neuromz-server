@@ -4835,6 +4835,100 @@ static void t_text_rows(void) {
         v = NULL;
         CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image-output"), "noise on a join model: %s", e.message);
         nmzp_val_free(v);
+        /* a diffusion model on the same CSV: text to image, its draws from noise_seed, generate's PNGs */
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        {
+            const char *a[] = {"join(", "text", "8", "8:embed", "+", "image", "3x4x4", "8:patch:k=2", ")", "8:attn=full",
+                               "3:unpatch:k=2", "3:out", "--diffusion", "--seed", "1"};
+            for (i = 0; i < sizeof a / sizeof a[0]; i++) nmzp_mw_str(&r.w, a[i]);
+        }
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "line", ""), "join( text 8 + image 3x4x4 + timestep ) 8 -> "
+                                                                              "block 8 attn=full -> unpatch 3x4x4"),
+              "a diffusion model: %s", v ? str_or(v, "line", "") : e.message);
+        nmzp_val_free(v);
+        v = get("models.describe", "name", "it-dif");
+        {
+            const nmzp_val *df = nmzp_get(v, "diffusion");
+            long long T = 0;
+            CHECK(df && nmzp_get_int(df, "timesteps", &T) && T == 1000 && !strcmp(str_or(df, "predicts", ""), "noise") &&
+                      nmzp_get(v, "image_output") && nmzp_get(v, "image"),
+                  "describe: diffusion, image and image_output");
+        }
+        nmzp_val_free(v);
+        begin(&r, "jobs.train"); /* no noise needed: it draws its own */
+        nmzp_mw_kstr(&r.w, "model", "it-dif");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kint(&r.w, "noise_seed", 2);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 3);
+        nmzp_mw_kfloat(&r.w, "val", 0.2);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "a job on the diffusion model");
+        v = job_end(id);
+        {
+            double l = 0;
+            CHECK(!strcmp(str_or(v, "state", ""), "succeeded") && nmzp_get_num(nmzp_get(v, "result"), "loss", &l) && l > 0,
+                  "the diffusion model trains, loss %g (%s)", l, str_or(nmzp_get(v, "error"), "message", ""));
+        }
+        nmzp_val_free(v);
+        {
+            double l[2] = {0, 0};
+            for (k = 0; k < 3; k++) { /* the same noise_seed: the same mse; noise: refused */
+                begin(&r, "models.test");
+                nmzp_mw_kstr(&r.w, "name", "it-dif");
+                nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+                nmzp_mw_kint(&r.w, "noise_seed", 3);
+                if (k == 2) nmzp_mw_kfloat(&r.w, "noise", 25);
+                v = NULL;
+                if (k < 2)
+                    CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "loss", &l[k]) && l[k] > 0 &&
+                              nmzp_is_nil(nmzp_get(v, "accuracy")),
+                          "models.test on the diffusion model: mse %g (%s)", l[k], e.message);
+                else
+                    CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "draws its own"), "noise on a diffusion model: %s",
+                          e.message);
+                nmzp_val_free(v);
+            }
+            CHECK(l[0] == l[1], "models.test's draws are fixed: %g, %g", l[0], l[1]);
+        }
+        {
+            const nmzp_val *im;
+            unsigned char first[4096];
+            size_t n1 = 0;
+            for (k = 0; k < 2; k++) { /* 2 images, then 1 of the same seed: the first again */
+                begin(&r, "models.generate");
+                nmzp_mw_kstr(&r.w, "name", "it-dif");
+                nmzp_mw_kstr(&r.w, "prime", "blue");
+                nmzp_mw_kint(&r.w, "steps", 5);
+                nmzp_mw_kint(&r.w, "seed", 7);
+                nmzp_mw_kint(&r.w, "count", k ? 1 : 2);
+                v = NULL;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "kind", ""), "images") && (im = nmzp_get(v, "images")) &&
+                          im->type == NMZP_ARRAY && im->n == (size_t)(k ? 1 : 2) && im->items[0]->type == NMZP_BIN &&
+                          !memcmp(im->items[0]->s, "\x89PNG", 4) && im->items[0]->len < sizeof first,
+                      "generate on the diffusion model: %d PNG(s) (%s)", k ? 1 : 2, e.message);
+                if (!k && v && (im = nmzp_get(v, "images")) && im->n && im->items[0]->len < sizeof first) {
+                    n1 = im->items[0]->len;
+                    memcpy(first, im->items[0]->s, n1);
+                } else if (k && v && (im = nmzp_get(v, "images")) && im->n) {
+                    CHECK(im->items[0]->len == n1 && !memcmp(im->items[0]->s, first, n1), "the seed's first image again");
+                }
+                nmzp_val_free(v);
+            }
+        }
+        begin(&r, "models.generate"); /* steps beyond the model's timesteps */
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_kint(&r.w, "steps", 5000);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "steps"), "generate with 5000 steps: %s", e.message);
+        nmzp_val_free(v);
     }
 }
 

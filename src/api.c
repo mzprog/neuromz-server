@@ -330,6 +330,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "jobs-prune");      /* 2.2: jobs.prune */
     nmzp_mw_str(w, "image-text");      /* 2.2: images.missing, images.upload; image,text CSVs; models.generate "image" */
     nmzp_mw_str(w, "image-output");    /* 2.2: image-output models: "noise" and "noise_seed", "psnr", models.generate's PNG */
+    nmzp_mw_str(w, "diffusion");       /* 2.2: diffusion models: text,image CSVs, "noise_seed"; generate's "steps", "guidance", PNGs */
     nmzp_mw_str(w, "importance-groups"); /* 2.2: a group at a time; a running job's "partial"; a cancel's "groups_total" */
     nmzp_mw_str(w, "output-accuracy"); /* 2.2: epoch "val_output_accuracy", models.test "output_accuracy" */
     nmzp_mw_str(w, "class-match");     /* 2.2: class labels matched by name to the model's classes */

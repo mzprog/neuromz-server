@@ -24,6 +24,11 @@ speaks has its own number (protocol 1,
 
 ### Added
 
+- Diffusion models (capability `diffusion`): a `text,image` csv, each row
+  read with a random step and noise drawn from `noise_seed`; `models.test`
+  the mse of the predicted noise; `models.describe` `diffusion`;
+  `models.generate` `prime`, `steps`, `guidance`, `seed` and `count` return
+  the images as PNGs (`kind` `images`). Such a model trains without `noise`.
 - Image-output models (capability `image-output`): `noise` and `noise_seed`
   where their data is read (training, validation, `models.test`), PSNR in
   epoch events and job results, `models.test` `psnr` and `input_psnr`,

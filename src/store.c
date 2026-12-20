@@ -712,7 +712,8 @@ int store_model_exists(const char *project, const char *name) {
     return r;
 }
 
-/* from the description the store keeps (work_describe's "image_output"): no file is read */
+/* from the description the store keeps (work_describe's "image_output", a diffusion model's not: it draws its own
+ * noise): no file is read */
 int store_model_image_output(const char *project, const char *name) {
     mrec *m;
     nmzp_val *v = NULL;
@@ -722,7 +723,7 @@ int store_model_image_output(const char *project, const char *name) {
     m = find_model(project, name);
     if (m && m->desc_short) v = nmzp_decode(m->desc_short, m->desc_short_n, err, sizeof err);
     plat_unlock(&g_mu);
-    r = v && !nmzp_is_nil(nmzp_get(v, "image_output"));
+    r = v && !nmzp_is_nil(nmzp_get(v, "image_output")) && !nmzp_get(v, "diffusion");
     nmzp_val_free(v);
     return r;
 }
