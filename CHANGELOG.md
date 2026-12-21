@@ -5,7 +5,7 @@ All notable changes to neuromz-server. The format follows
 speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
-## 2.2.0 — 2026-12-20
+## 2.2.0 — 2026-12-21
 
 ### Release notes
 
