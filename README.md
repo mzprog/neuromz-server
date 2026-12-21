@@ -15,7 +15,7 @@ server has no HTTP at all. It listens on port 6769 by default (N-R-M-Z on
 a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
-This is neuromz-server 2.2.0, released on 2026-12-20 (2.1.0 was released
+This is neuromz-server 2.2.0, released on 2026-12-21 (2.1.0 was released
 on 2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.2.0-dev` branch).
 
 The NeuroMZ repositories:
