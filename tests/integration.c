@@ -1168,6 +1168,16 @@ static void t_fifo(void) {
     CHECK(saw_wait, "the second job on the model says it waits for %s", a);
     CHECK(other_ran, "another model's job ran meanwhile");
     CHECK(!strcmp(job_state(b, st, sizeof st), "queued"), "the second job is still queued: %s", st);
+    /* "after": the earlier job on the model it waits for (a, which runs until cancelled below; the third job's
+     * is a too while a runs, or b before a has started) */
+    v = get("jobs.status", "id", b);
+    CHECK(v && nmzp_get_str(v, "after") && !strcmp(nmzp_get_str(v, "after"), a), "the second job runs after %s: %s", a,
+          v && nmzp_get_str(v, "after") ? nmzp_get_str(v, "after") : "none");
+    nmzp_val_free(v);
+    v = get("jobs.status", "id", c);
+    CHECK(v && nmzp_get_str(v, "after") && (!strcmp(nmzp_get_str(v, "after"), a) || !strcmp(nmzp_get_str(v, "after"), b)),
+          "the third job runs after an earlier one: %s", v && nmzp_get_str(v, "after") ? nmzp_get_str(v, "after") : "none");
+    nmzp_val_free(v);
     begin(&r, "jobs.cancel");
     nmzp_mw_kstr(&r.w, "id", a);
     CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel the first");
@@ -3115,10 +3125,26 @@ static void t_plans(void) {
     }
     for (k = 0; k < 4; k++) snprintf(id[4 + k], sizeof id[4 + k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
     nmzp_val_free(v);
-    v = get("jobs.status", "id", id[7]); /* its last stage waits for an earlier job on the model: "after" names it */
-    CHECK(v && (strcmp(str_or(v, "state", ""), "queued") ||
-                (nmzp_get_str(v, "after") && strcmp(nmzp_get_str(v, "after"), id[7]) && nmzp_get_str(v, "after")[0] == 'j')),
-          "a waiting stage says the job it runs after: %s (%s)", str_or(v, "after", "none"), str_or(v, "state", "?"));
+    /* its last stage: "after" names the earlier stage it waits for, when there is one. The stages are short, so
+     * when it is read the others may have ended, and it may still be queued without one: its turn has come, and
+     * the worker of the stage before it keeps the model in memory for it (it starts it next). t_fifo checks
+     * "after" on a job that surely waits */
+    v = get("jobs.status", "id", id[7]);
+    {
+        const char *s8 = str_or(v, "state", ""), *af = nmzp_get_str(v, "after");
+        int earlier = 0, ended = 1;
+        char est[24];
+        for (k = 4; k < 7; k++) {
+            earlier |= af && !strcmp(af, id[k]);
+            /* (states only move on: a stage ended now had ended when stage 8 was read) */
+            job_state(id[k], est, sizeof est);
+            ended &= !strcmp(est, "succeeded") || !strcmp(est, "failed") || !strcmp(est, "cancelled");
+        }
+        CHECK(v && (af ? earlier && (!strcmp(s8, "queued") || !strcmp(s8, "held"))
+                       : strcmp(s8, "queued") && strcmp(s8, "held") ? 1 : ended),
+              "a waiting stage says the earlier stage it runs after, or none is ahead of it: after %s (%s; %s)",
+              af ? af : "none", s8, str_or(v, "waiting", "no waiting text"));
+    }
     nmzp_val_free(v);
     for (k = 4; k < 8; k++) nmzp_val_free(job_end(id[k]));
     CHECK(steps_of("it-plan@stage8") == 80 && steps_of("it-plan@stage1") == 10, "stage8 has 80 steps; stage1 is kept");
