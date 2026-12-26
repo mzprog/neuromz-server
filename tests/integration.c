@@ -3499,6 +3499,43 @@ static int same_file(const char *a, const char *b) {
     return same;
 }
 
+/* every job that has not ended, cancelled and waited for: the jobs of earlier tests (the fuzz test's mutated
+ * jobs.train requests among them, which on a GPU can run for tens of seconds: device auto) would otherwise run
+ * beside the crash tests and count in NMZS_TEST_CRASH's and NMZS_TEST_FAIL's points, which are the server's, not a
+ * job's. The number of jobs still not ended after it (0) */
+static int cancel_unended(void) {
+    int pass, left = -1;
+    for (pass = 0; pass < 3 && left; pass++) {
+        req r;
+        nmzp_val *v = NULL;
+        const nmzp_val *items;
+        size_t k;
+        begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 1000);
+        if (call(g_admin, &r, &v, NULL) != 0) {
+            nmzp_val_free(v);
+            return -1;
+        }
+        items = nmzp_get(v, "items");
+        left = 0;
+        for (k = 0; items && k < items->n; k++) {
+            const nmzp_val *it = nmzp_at(items, k);
+            char id[24];
+            nmzp_val *end;
+            if (!not_ended(str_or(it, "state", ""))) continue;
+            snprintf(id, sizeof id, "%.23s", str_or(it, "id", ""));
+            begin(&r, "jobs.cancel");
+            nmzp_mw_kstr(&r.w, "id", id);
+            result(g_admin, &r);
+            end = job_end(id);
+            left += end == NULL;
+            nmzp_val_free(end);
+        }
+        nmzp_val_free(v);
+    }
+    return left;
+}
+
 /* the device the crash tests train on: NMZS_IT_DEVICE (cuda for the GPU round), else cpu */
 static const char *crash_device(void) {
     const char *d = getenv("NMZS_IT_DEVICE");
@@ -3559,6 +3596,10 @@ static void t_crash_resume(void) {
     req r;
     proc_stop(&g_proc);
     CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "the server starts with a checkpoint every 3 mini-batches");
+    CHECK(cancel_unended() == 0, "no job of an earlier test runs beside the crash tests");
+    CHECK(count_state("queued") == 0 && count_state("running") == 0 && count_state("preparing") == 0,
+          "the server has no job queued or running: queued %d, preparing %d, running %d", count_state("queued"),
+          count_state("preparing"), count_state("running"));
     n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
     for (k = 0; k < 200; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-crash", "csv", csv, n, NULL), "ok"), "upload it-crash (200 rows)");

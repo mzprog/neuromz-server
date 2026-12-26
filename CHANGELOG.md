@@ -109,6 +109,13 @@ speaks has its own number (protocol 1,
   first. The first waiting job of each model now claims it first.
 - A paused job stays paused after a restart. The job's file kept the pause,
   but the server did not read it back, so the job started.
+- The integration test's crash tests failed on a machine with a GPU (4
+  checks of the stage that fails in the middle): a job of the fuzz test (a
+  `jobs.train` of 5 000 epochs, device auto, tens of seconds on the GPU)
+  still ran beside them, and its mini-batches counted in `NMZS_TEST_FAIL`'s
+  point, which is the server's, not a job's. The crash tests now first
+  cancel every job that has not ended and check that none is queued or
+  running.
 
 ## 2.2.0 — 2026-12-21
 
