@@ -186,7 +186,7 @@ The sections: `[network]` bind, port, max_connections, idle_timeout_s,
 handshake_timeout_s, heartbeat_s · `[auth]` enabled, mode, accounts_file,
 password_iterations, max_failures, lockout_s, ip_max_failures, tokens_file ·
 `[compute]` backend, cpu_kernels, gpu_driver, cudnn_path, cuda_device,
-cpu_threads, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes,
+cpu_threads, max_vram_mb, gpu_reserve_mb, gpu_uncounted_mb, gpu_idle_release_minutes, max_keep_alive_minutes,
 model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
 datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
 allowed_save, quota_per_user_mb,
@@ -355,7 +355,16 @@ and GPU jobs run side by side; each GPU job gets its own CUDA stream.
 free when the GPU started). A job that runs out of GPU memory while other
 GPU jobs run goes back to the queue and runs again when it has the GPU to
 itself; out of memory alone, it fails with `out_of_memory` and a message
-that suggests a smaller batch. `cuda_device` picks the GPU,
+that suggests a smaller batch. A training job is checked before it trains:
+one that does not fit with other training jobs waiting behind it on its
+model (the rest of a plan) waits paused instead, saying what it needs and
+what is available, and the jobs after it wait (`jobs resume` runs it again,
+`jobs cancel` cancels it and them). The log gives each training job's
+estimate by part (`message=memory`) and, after a GPU job, what it held
+(`message=memory_used`). `gpu_reserve_mb` (64) is the GPU memory kept free;
+`gpu_uncounted_mb` (0) the least to count for what the driver takes beyond
+the library's count (the CUDA context, cuBLAS's and cuDNN's handles): set it
+from the `uncounted_peak_mb` of a measured job. `cuda_device` picks the GPU,
 `cpu_threads` the threads of a CPU job (0: OpenMP's default, `OMP_NUM_THREADS` or every core), `cpu_kernels` the CPU code (`fast`, the default: the library's packed, vectorised kernels; `reference`: its reference loops, bit for bit).
 `gpu_driver` the GPU code of requests that name none (`native`, the default; `cudnn`: NVIDIA's cuDNN 9
 for the convolutions, 2–4× faster on large ones — the library's docs/DESIGN.md has the guide — where

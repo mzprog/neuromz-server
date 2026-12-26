@@ -21,6 +21,7 @@ typedef struct server_config {
     /* [compute] */
     char backend[8], cpu_kernels[12], gpu_driver[8], cudnn_path[CFG_PATH], cuda_module[CFG_PATH];
     int cuda_device, cpu_threads, max_ram_mb, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes;
+    int gpu_reserve_mb, gpu_uncounted_mb; /* (2.3.0) */
     /* [storage] */
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
     int dataset_cache_mb;

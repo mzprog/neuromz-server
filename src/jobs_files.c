@@ -200,6 +200,7 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kstr(&w, "as", j->as);
     nmzp_jw_knum(&w, "order", j->order); /* a waiting job's place */
     nmzp_jw_kbool(&w, "paused", j->paused);
+    if (j->refused[0]) nmzp_jw_kstr(&w, "refused", j->refused); /* (2.3.0: only for such a job) */
     nmzp_jw_kint(&w, "checkpoint_every", j->ckpt_every);
     nmzp_jw_kint(&w, "checkpoint_epoch", j->ckpt_epoch);
     nmzp_jw_kint(&w, "checkpoint_minutes", j->ckpt_minutes);

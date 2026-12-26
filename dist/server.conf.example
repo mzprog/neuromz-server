@@ -133,9 +133,24 @@ cpu_threads = 0
 max_ram_mb = 0
 
 # GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.
-# A job that does not fit waits for the others, then fails cleanly if it still does not.
+# A training job that does not fit waits for the others, then is paused if it still does not
+# (the jobs after it on its model wait; `jobs resume` runs it again).
 # 0..10000000
 max_vram_mb = 0
+
+# GPU memory left free whatever the cap, in MiB, so that the driver does not page GPU memory out
+# to the host: an allocation that would leave less fails, and the check before a job counts it as
+# taken. 0 = the library's default (64, or NMZ_CUDA_RESERVE_MB).
+# 0..1000000
+gpu_reserve_mb = 64
+
+# GPU memory the driver takes beyond what the library counts, at the least, in MiB (the CUDA
+# context's code as it loads, cuBLAS's and cuDNN's handles, the graphs, the allocator's rounding):
+# the check before a training job adds it, less what the GPU has lost so far. Once the GPU has
+# shown more (the most it lost since it started), that counts. The log's message=memory_used
+# lines give the device's uncounted_peak_mb to set it from. 0 = only what the GPU has shown.
+# 0..1000000
+gpu_uncounted_mb = 0
 
 # After this many minutes without a GPU job or request, the server gives back all the GPU
 # memory it holds (cached memory, per-thread CUDA and cuBLAS state), as Ollama's keep_alive

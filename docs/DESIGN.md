@@ -100,7 +100,7 @@ sharing `jobs_internal.h`.
     (MLPs, recurrent nets, Transformers) have no convolution, and cuDNN is a 1 GB dependency.
   - `max_ram_mb`: the host memory the library may hold for all jobs (its own count of tensors and
     work space); training that needs more is `out_of_memory` before its first step.
-  - `cuda_module`, `max_vram_mb`, `gpu_idle_release_minutes`, `max_keep_alive_minutes`,
+  - `cuda_module`, `max_vram_mb`, `gpu_reserve_mb`, `gpu_uncounted_mb`, `gpu_idle_release_minutes`, `max_keep_alive_minutes`,
     `model_cache_mb`, `model_cache_idle_minutes`: see their topics.
 
 ## Authentication and private files
@@ -525,6 +525,19 @@ sharing `jobs_internal.h`.
 - **A shared cap, a second chance alone:** `max_vram_mb` (0 = free at start) covers all jobs. Peaks
   are not predictable (workspaces depend on batch and model), so a GPU job out of memory beside
   others is re-queued to run alone; alone, it fails `out_of_memory` with a hint to shrink the batch.
+- **Checked before it trains, paused not failed** (2.3.0): the job calls `nmz_net_train_check`
+  (the library's own check, which the run repeats) after its model and data are read and
+  before its first step, and logs the parts (`message=memory`). Refused (or out of memory
+  while it trains) with training jobs waiting behind it on its model, it goes back to the
+  queue paused, its reason kept (`refused`, in its file only when set) and shown in `waiting`; it keeps its
+  hold on the model, so `model_ahead` keeps the rest of the plan waiting behind it, and
+  `finish()`'s cancelling of the model's later jobs does not happen. A failure there would
+  cancel a whole overnight plan for one stage. With nothing behind it, it fails as before
+  (a client waiting for it gets the answer). A restart keeps the pause and the reason (the
+  `paused` key was written but not read before 2.3.0, so every pause was lost at a restart),
+  and the first waiting job of each model claims it before the later ones. `gpu_reserve_mb` and `gpu_uncounted_mb` go to the library at start
+  (`nmz_backend_memory_reserve`, `nmz_backend_memory_uncounted`); `message=memory_used`
+  after each GPU job gives `uncounted_peak_mb`, from which `gpu_uncounted_mb` is set.
   `gpu_memory_peak_mb` is the job's own (the per-thread peak, reset at its start), not the
   process-wide peak that repeated earlier jobs' figures.
 - **A GPU job has the card:** before it runs, idle cached nets give their device copies back

@@ -2870,6 +2870,97 @@ static void t_memory_cap(void) {
     nmzp_buf_free(&after);
 }
 
+static const char *str_or(const nmzp_val *v, const char *key, const char *dflt);
+
+/* 2.3.0: a stage of a plan that does not fit in memory is refused before it trains: it waits paused, saying what it
+ * needs and what is available, and the stages after it wait behind it as they are (not cancelled); the server
+ * logs the estimate's parts for it. With the memory back, `jobs resume` runs it, and the plan ends */
+static void t_memory_plan(void) {
+    static const char *const args[] = {"--epochs", "1", "--batch", "50", "--no-shuffle", NULL};
+    char csv[200 * 8 + 16], id[4][24], w[400] = "";
+    size_t n = 0;
+    int k, paused = 0, seen = 0;
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    const nmzp_val *jobs;
+    req r;
+    proc_stop(&g_proc);
+    CHECK(start_server("compute.max_ram_mb", "1") == 0, "the server starts with max_ram_mb 1");
+    n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
+    for (k = 0; k < 200; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-mplan", "csv", csv, n, NULL), "ok"), "upload it-mplan (200 rows)");
+    mc_create("it-mplan", "2", "8192:relu", "1", NULL); /* a mini-batch of 50: 1.6 MiB a layer's activations */
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-mplan");
+    nmzp_mw_kstr(&r.w, "dataset", "it-mplan");
+    nmzp_mw_kstr(&r.w, "device", "cpu");
+    nmzp_mw_kbool(&r.w, "split", 1);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; args[k]; k++) nmzp_mw_str(&r.w, args[k]);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan of 4 stages: %s", e.message);
+    jobs = nmzp_get(v, "jobs");
+    CHECK(jobs && jobs->n == 4, "4 jobs: %d", jobs ? (int)jobs->n : -1);
+    if (!jobs || jobs->n != 4) {
+        nmzp_val_free(v);
+        goto restart;
+    }
+    for (k = 0; k < 4; k++) snprintf(id[k], sizeof id[k], "%.23s", str_or(nmzp_at(jobs, (size_t)k), "id", ""));
+    nmzp_val_free(v);
+    for (k = 0; k < 300 && !paused; k++) { /* stage 1 refused: paused, with its reason */
+        int p = 0;
+        v = get("jobs.status", "id", id[0]);
+        nmzp_get_bool(v, "paused", &p);
+        if (p && !strcmp(str_or(v, "state", ""), "queued") && strstr(str_or(v, "waiting", ""), "it needs")) {
+            paused = 1;
+            snprintf(w, sizeof w, "%s", str_or(v, "waiting", ""));
+        }
+        seen |= !not_ended(str_or(v, "state", "queued"));
+        nmzp_val_free(v);
+        if (!paused && !seen) nmzp_sleep_ms(100);
+    }
+    CHECK(paused && strstr(w, "MiB of memory and ") && strstr(w, "MiB is available") && strstr(w, "jobs resume"),
+          "stage 1, refused for memory, waits paused: %s", paused ? w : "(it did not)");
+    CHECK(log_has(id[0], "message=memory device=cpu fits=no need_mb="), "the log has stage 1's estimate, by part");
+    CHECK(log_has(id[0], "gradients_mb=") && log_has(id[0], "refused for memory: paused"),
+          "the log has the parts and the refusal");
+    for (k = 1; k < 4; k++) { /* the rest of the plan, as it was */
+        v = get("jobs.status", "id", id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "queued") && strstr(str_or(v, "waiting", ""), id[k - 1]),
+              "stage %d waits behind stage %d, not cancelled: %s (%s)", k + 1, k, str_or(v, "state", "?"),
+              str_or(v, "waiting", ""));
+        nmzp_val_free(v);
+    }
+restart: /* the plan as it was after a restart: stage 1 paused with its reason, the rest behind it (the first stage
+          * claims the model first, though its later stages are newer) */
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    if (!paused) return;
+    for (k = 0; k < 4; k++) {
+        int p = 0;
+        v = get("jobs.status", "id", id[k]);
+        nmzp_get_bool(v, "paused", &p);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "queued") && p == (k == 0) &&
+                  (k || strstr(str_or(v, "waiting", ""), "paused: it needs")),
+              "after the restart, stage %d is queued%s: %s (%s)", k + 1, k ? "" : ", paused with its reason",
+              str_or(v, "state", "?"), str_or(v, "waiting", str_err(v)));
+        nmzp_val_free(v);
+    }
+    begin(&r, "jobs.resume");
+    nmzp_mw_kstr(&r.w, "id", id[0]);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "resume stage 1: %s", e.message);
+    nmzp_val_free(v);
+    for (k = 0; k < 4; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "with the memory back, stage %d trains: %s %s", k + 1,
+              str_or(v, "state", "?"), v ? str_err(v) : "");
+        nmzp_val_free(v);
+    }
+    CHECK(log_has(id[0], "message=memory device=cpu fits=yes"), "the log has stage 1's estimate when it fits");
+}
+
 /* a model described without its weights: models.download "parameters": false gives the structure
  * (a structure-only net with the same layers and shapes, far smaller than the file), and
  * models.parameters the values of chosen layers, whole or their first columns: equal to the file's */
@@ -5358,6 +5449,7 @@ int main(int argc, char **argv) {
     t_stop_preparing();
     t_cpu_threads();
     t_memory_cap();
+    t_memory_plan();
     t_log();
     t_fuzz();
     t_structure();

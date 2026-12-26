@@ -37,6 +37,7 @@ typedef struct job {
     char as[32];    /* the version a training job saves as MODEL@as, "" = none */
     double order;   /* waiting jobs start in this order (seq until jobs.move) */
     int paused;     /* a waiting job held back by jobs.pause */
+    char refused[200]; /* why the server paused it: refused for memory (2.3.0; until jobs.resume) */
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
@@ -101,7 +102,7 @@ typedef struct job {
     /* result */
     int has_result;
     nmz_train_result res;
-    char err_code[32], err_msg[700], waiting[200];
+    char err_code[32], err_msg[700], waiting[320];
     double gpu_peak_mb;
     long long disk[JOB_FILES]; /* the sizes of its files: set as they are written, read once when loaded */
     volatile int cancel, interrupt;
@@ -166,6 +167,7 @@ void job_phase(const job *j, nmzp_mw *w);
 void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] of those bits */
 void push_event(job *j, const char *type, const void *data, size_t n);
 void push_state(job *j, const char *type);
+int model_train_after(const job *j); /* (lock held) */
 job *find(const char *id);
 job *model_next(const job *j); /* the next waiting job on j's model (lock held) */
 int jobs_worker(void);         /* this worker's number (1 ...), 0 outside the workers */

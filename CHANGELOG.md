@@ -7,7 +7,33 @@ speaks has its own number (protocol 1,
 
 ## 2.3.0 — unreleased
 
+### Added
+
+- Before a training job trains, the server checks that it fits in the memory
+  of its device and logs the estimate by part (`message=memory`: need,
+  available, free, the reserve, and the weights, gradients, optimizer state,
+  tensors, work space, best epoch's copy, kept results, and the GPU memory
+  taken beyond the library's count). After a GPU job's training, a
+  `message=memory_used` line gives what it held, the device's free memory,
+  and the memory the GPU lost beyond the library's count (now, and at most),
+  to compare with the estimate.
+- `[compute] gpu_reserve_mb` (64): the GPU memory left free, which the check
+  now counts as taken. `[compute] gpu_uncounted_mb` (0): the least GPU memory
+  to count for what the driver takes beyond the library's count, to set from
+  the `uncounted_peak_mb` of a measured run.
+
 ### Changed
+
+- A training job that does not fit, while training jobs wait behind it on
+  its model (the rest of a plan), is not failed any more: it waits paused,
+  saying what it needs and what is available ("paused: it needs 1234.5 MiB
+  of the GPU's memory and 1000.0 MiB is available (`jobs resume ID` runs it
+  again)"), and the jobs after it wait behind it, as they were. Before, it
+  failed and every later stage of its plan was cancelled. `jobs resume` runs
+  it again; `jobs cancel` cancels it and them. The same holds for a job that
+  runs out of memory while it trains. A job with nothing behind it still fails
+  with `out_of_memory`, with the same message. Beside other GPU jobs, a job
+  out of GPU memory still waits for the GPU to be free and runs once more.
 
 - A training job of one epoch, such as each stage of a plan with
   `--epochs 1`, does less work. It makes no second pass over its training
@@ -21,6 +47,15 @@ speaks has its own number (protocol 1,
 - The log's timing line for a training job also gives `evaluating_s` and
   `validating_s`, the time of the passes that measure its epochs, and
   `train_host_mb`, the library's host memory the training took at its peak.
+
+### Fixed
+
+- After a restart, a plan whose first waiting stage had not started (paused,
+  or waiting its turn) failed that stage with "model … is being trained by
+  job …" and cancelled the rest, because its last stage claimed the model
+  first. The first waiting job of each model now claims it first.
+- A paused job stays paused after a restart. The job's file kept the pause,
+  but the server did not read it back, so the job started.
 
 ## 2.2.0 — 2026-12-21
 

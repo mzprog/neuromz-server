@@ -98,7 +98,18 @@ static const key k_keys[] = {
      "system has available. Work that needs more is refused with out_of_memory before it starts."},
     {"compute", "max_vram_mb", T_INT, "0", 0, 10000000, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
-     "A job that does not fit waits for the others, then fails cleanly if it still does not."},
+     "A training job that does not fit waits for the others, then is paused if it still does not\n"
+     "(the jobs after it on its model wait; `jobs resume` runs it again)."},
+    {"compute", "gpu_reserve_mb", T_INT, "64", 0, 1000000, NULL, F(gpu_reserve_mb),
+     "GPU memory left free whatever the cap, in MiB, so that the driver does not page GPU memory out\n"
+     "to the host: an allocation that would leave less fails, and the check before a job counts it as\n"
+     "taken. 0 = the library's default (64, or NMZ_CUDA_RESERVE_MB)."},
+    {"compute", "gpu_uncounted_mb", T_INT, "0", 0, 1000000, NULL, F(gpu_uncounted_mb),
+     "GPU memory the driver takes beyond what the library counts, at the least, in MiB (the CUDA\n"
+     "context's code as it loads, cuBLAS's and cuDNN's handles, the graphs, the allocator's rounding):\n"
+     "the check before a training job adds it, less what the GPU has lost so far. Once the GPU has\n"
+     "shown more (the most it lost since it started), that counts. The log's message=memory_used\n"
+     "lines give the device's uncounted_peak_mb to set it from. 0 = only what the GPU has shown."},
     {"compute", "gpu_idle_release_minutes", T_INT, "5", 0, 100000, NULL, F(gpu_idle_release_minutes),
      "After this many minutes without a GPU job or request, the server gives back all the GPU\n"
      "memory it holds (cached memory, per-thread CUDA and cuBLAS state), as Ollama's keep_alive\n"

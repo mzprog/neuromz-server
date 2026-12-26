@@ -636,6 +636,52 @@ static void stopped_by_server(job *j) {
     push_state(j, "state");
 }
 
+/* "1234.5 MiB" */
+static const char *mb_text(size_t bytes, char *buf) {
+    snprintf(buf, 32, "%.1f MiB", bytes / 1048576.0);
+    return buf;
+}
+
+/* a training job's memory as the check counted it, by part, before it trains (2.3.0): what the GPU round compares
+ * with what the job held */
+static void log_train_memory(const job *j, const nmz_train_memory *m, int on_gpu, nmz_status s) {
+    const double M = 1048576.0;
+    log_line(s == NMZ_OK ? LOG_INFO : LOG_WARN, "job",
+             "id=%s message=memory device=%s fits=%s need_mb=%.1f available_mb=%.1f free_mb=%.1f reserve_mb=%.1f "
+             "weights_mb=%.1f gradients_mb=%.1f optimizer_mb=%.1f tensors_mb=%.1f workspace_mb=%.1f best_mb=%.1f "
+             "lists_mb=%.1f uncounted_mb=%.1f host_mb=%.1f host_available_mb=%.1f epochs=%d measured=%d copy_best=%d",
+             j->id, m->device ? "gpu" : on_gpu ? "gpu-host" : "cpu", s == NMZ_OK ? "yes" : "no", m->need / M,
+             m->available / M, m->free / M, m->reserve / M, m->weights / M, m->gradients / M, m->optimizer / M,
+             m->tensors / M, m->workspace / M, m->best / M, m->lists / M, m->uncounted / M, m->host / M,
+             m->host_available / M, m->epochs, m->measured, m->copy_best);
+}
+
+/* after a GPU job's training: what it held (its thread's peak of the library's count, the per-thread work spaces)
+ * and what the device lost beyond that count (now, and at most since it started), beside the check's parts */
+static void log_gpu_used(const job *j) {
+    const double M = 1048576.0;
+    nmz_device_info d;
+    memset(&d, 0, sizeof d);
+    nmz_backend_info(&d);
+    log_line(LOG_INFO, "job",
+             "id=%s message=memory_used gpu_thread_peak_mb=%.1f gpu_thread_states_mb=%.1f gpu_used_mb=%.1f "
+             "gpu_peak_mb=%.1f free_mb=%.1f uncounted_mb=%.1f uncounted_peak_mb=%.1f reserve_mb=%.1f",
+             j->id, nmz_backend_thread_peak() / M, d.mem_thread_states / M, d.mem_used / M, d.mem_peak / M,
+             d.mem_free / M, d.mem_uncounted / M, d.mem_uncounted_peak / M, d.mem_reserve / M);
+}
+
+/* a training job out of memory: on a GPU other jobs share, it waits for the GPU to be free and runs again once
+ * (*requeue); else, with training jobs waiting behind it on its model (the rest of its plan), paused with its
+ * reason (*refused), so that they wait as they are and are not cancelled with it; unless it is being cancelled or
+ * the server stops. 1: one of them; 0: it fails (alone, nothing waits for it) */
+static int memory_refusal(job *j, int on_gpu, int *requeue, int *refused) {
+    plat_lock(&g_mu);
+    *requeue = on_gpu && g_running_gpu > 1 && !j->retry_alone && !j->cancel && !j->interrupt;
+    *refused = !*requeue && !j->cancel && !j->interrupt && model_train_after(j);
+    plat_unlock(&g_mu);
+    return *requeue || *refused;
+}
+
 void run_job(job *j) {
     api_error e;
     nmz_net *net = NULL, *kept = NULL;
@@ -651,6 +697,9 @@ void run_job(job *j) {
     char path[CFG_PATH], used[8], storage[8], want[8];
     long version, limit = 0, max_epochs;
     int header = -1, hb, on_gpu = 0, requeue = 0, timed = 0;
+    int refused = 0;     /* out of memory alone: paused, with its reason (refused[]), the jobs after it as they are */
+    char refused_why[200] = "";
+    nmz_train_memory tm; /* what the training needs, by part (2.3.0) */
     double gpu_t0 = 0, tm_start = nmzp_clock(), tm_model = 0, tm_data = 0, tm_train = 0, tm_save = 0;
     size_t mem0 = 0, mem_peak = 0; /* the library's host memory before the training, and its peak during it */
     char data_src[16] = "";
@@ -919,6 +968,27 @@ void run_job(job *j) {
     j->health_every = o.max_epochs >= 10 ? o.max_epochs / 10 : 1;
     j->warned = 0;
     plat_unlock(&g_mu);
+    { /* the check the library makes before it allocates anything, made here first: its parts logged, and a job
+       * that does not fit is refused before it trains: it waits for a GPU it shares with other jobs, else it is
+       * paused with its reason, and the jobs after it on its model (the rest of its plan) wait as they are */
+        const nmz_dataset *one = ds;
+        const int whole = n_parts == 1 && !po.shuffle_parts;
+        s = nmz_net_train_check(net, whole ? &one : (const nmz_dataset *const *)parts, whole ? 1 : n_parts, vds, &o,
+                                &tm);
+        log_train_memory(j, &tm, on_gpu, s);
+        if (s == NMZ_ERR_NOMEM) {
+            char a[32], b[32];
+            snprintf(refused_why, sizeof refused_why, "it needs %s of %s and %s is available", mb_text(tm.need, a),
+                     on_gpu ? "the GPU's memory" : "memory", mb_text(tm.available, b));
+            if (memory_refusal(j, on_gpu, &requeue, &refused)) goto done;
+            api_fail(&e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
+            goto failed;
+        }
+        if (s != NMZ_OK) {
+            api_lib_fail(&e, s, "training");
+            goto failed;
+        }
+    }
     mem0 = nmz_memory_used();
     nmz_memory_peak_reset();
     if (n_parts == 1 && !po.shuffle_parts)
@@ -933,11 +1003,15 @@ void run_job(job *j) {
     j->run_owner = NULL;
     j->run_ds = NULL;
     plat_unlock(&g_mu);
-    if (s == NMZ_ERR_NOMEM && on_gpu) {
-        plat_lock(&g_mu);
-        requeue = g_running_gpu > 1 && !j->retry_alone && !j->cancel && !j->interrupt;
-        plat_unlock(&g_mu);
-        if (requeue) goto done; /* wait for the GPU to be free, then once more */
+    if (on_gpu) log_gpu_used(j);
+    if (s == NMZ_ERR_NOMEM) { /* while it trained, though the check said it fits: nothing was saved */
+        char a[32];
+        log_line(LOG_WARN, "job", "id=%s message=%s need_mb=%.1f", j->id,
+                 log_quote("out of memory while training, though the check before it counted what it needs"),
+                 tm.need / 1048576.0);
+        snprintf(refused_why, sizeof refused_why, "it ran out of %s while training (the check before it counted %s)",
+                 on_gpu ? "the GPU's memory" : "memory", mb_text(tm.need, a));
+        if (memory_refusal(j, on_gpu, &requeue, &refused)) goto done; /* wait for the GPU to be free, or paused */
         api_fail(&e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
         goto failed;
     }
@@ -1005,6 +1079,22 @@ done:
         push_state(j, "state");
         log_line(LOG_INFO, "job", "id=%s message=%s", j->id,
                  log_quote("out of GPU memory beside other jobs: it runs again when the GPU is free"));
+        plat_unlock(&g_mu);
+    }
+    if (refused) { /* paused, not failed: the jobs after it on its model wait behind it, as they are */
+        plat_lock(&g_mu);
+        j->state = J_QUEUED;
+        j->paused = 1;
+        j->started = 0;
+        j->epoch = j->batch = 0;
+        j->batches_done = 0;
+        snprintf(j->refused, sizeof j->refused, "%s", refused_why);
+        snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again)", j->refused, j->id);
+        push_state(j, "state");
+        log_line(LOG_WARN, "job", "id=%s message=%s reason=%s", j->id,
+                 log_quote("refused for memory: paused, and the jobs after it on its model wait (`jobs resume` runs "
+                           "it again, `jobs cancel` cancels it and them)"),
+                 log_quote(nmz_last_error()));
         plat_unlock(&g_mu);
     }
     if (on_gpu) {

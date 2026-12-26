@@ -496,6 +496,11 @@ static job *model_next_train(const job *j) {
     return best;
 }
 
+/* a training job waits behind j on its model: the rest of a plan, or jobs queued after it (lock held) */
+int model_train_after(const job *j) {
+    return model_next_train(j) != NULL;
+}
+
 static int writes_model(const job *j, const char *storage) {
     return !strcmp(j->type, "train") && (!strcmp(j->save, "server") || !strcmp(storage, "client"));
 }
@@ -681,7 +686,10 @@ static job *next_job(void) {
         if (j->state != J_QUEUED) continue;
         j->waiting[0] = '\0';
         if (j->paused) {
-            snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
+            if (j->refused[0]) /* paused by the server: refused for memory */
+                snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again)", j->refused, j->id);
+            else
+                snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
             continue;
         }
         {
@@ -849,6 +857,7 @@ static void load_job(const char *file, void *ud) {
     S(config, "config");
     S(err_code, "error");
     S(err_msg, "message");
+    S(refused, "refused");
 #undef S
 #define N(field, key, type)                                                                                            \
     if (nmzp_json_get_num(o, key, &d)) j->field = (type)d
@@ -898,6 +907,9 @@ static void load_job(const char *file, void *ud) {
         b = 0;
         nmzp_json_get_bool(o, "model_gone", &b);
         j->model_gone = b;
+        b = 0;
+        nmzp_json_get_bool(o, "paused", &b); /* (written since jobs.pause, read since 2.3.0: a restart kept no pause) */
+        j->paused = b;
     }
     j->loss = nmzp_json_get_num(o, "loss", &d) ? d : NAN;
     j->acc = nmzp_json_get_num(o, "accuracy", &d) ? d : NAN;
@@ -1096,6 +1108,14 @@ static void restore(void) { /* lock held: the state of each job after a restart 
             api_error e;
             memset(&e, 0, sizeof e);
             hold(j, &e); /* (a failure is said below, where hold is asked again) */
+        }
+    for (j = g_jobs; j; j = j->next) /* then the first waiting job of each model's queue (none running ahead of it),
+                                      * as a plan's first stage still queued (paused, or refused for memory): else a
+                                      * later stage would claim the model first and the first one would fail (2.3.0) */
+        if (WAITING(j) && !model_ahead(j)) {
+            api_error e;
+            memset(&e, 0, sizeof e);
+            hold(j, &e); /* (as above) */
         }
     for (j = g_jobs; j; j = j->next) {
         api_error e;
@@ -1866,6 +1886,7 @@ int jobs_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *
     else if (!pause && !j->paused) r = api_fail(e, NMZP_E_CONFLICT, "the job %s is not paused", id);
     else {
         j->paused = pause;
+        j->refused[0] = '\0';
         if (!pause) j->waiting[0] = '\0';
         else snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
         log_line(LOG_INFO, "job", "id=%s message=%s user=%s", id, log_quote(pause ? "paused" : "resumed"), log_quote(u->name));
@@ -1976,6 +1997,7 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         j->setup_s = 0;
         j->has_result = 0;
         j->retry_alone = 0;
+        j->refused[0] = '\0';
         j->output_model[0] = j->err_code[0] = j->err_msg[0] = j->device[0] = '\0';
         j->vloss = j->vacc = j->acc = NAN;
         if (!store_model_version(j->project, j->model, &version)) j->model_version = version;

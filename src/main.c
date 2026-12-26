@@ -177,8 +177,10 @@ int server_run(int service_mode) {
     snprintf(g_srv.default_device, sizeof g_srv.default_device, "%s",
              !strcmp(g_srv.cfg.backend, "auto") ? (g_srv.cuda_usable ? "cuda" : "cpu") : g_srv.cfg.backend);
     if (g_srv.cfg.max_ram_mb > 0) nmz_memory_limit((size_t)g_srv.cfg.max_ram_mb << 20);
-    if (g_srv.cuda_usable && g_srv.cfg.max_vram_mb > 0 && nmz_backend_select_thread("cuda") == NMZ_OK) {
-        nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
+    nmz_backend_memory_uncounted((size_t)g_srv.cfg.gpu_uncounted_mb << 20); /* (2.3.0) */
+    if (g_srv.cuda_usable && nmz_backend_select_thread("cuda") == NMZ_OK) {
+        if (g_srv.cfg.max_vram_mb > 0) nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
+        nmz_backend_memory_reserve((size_t)g_srv.cfg.gpu_reserve_mb << 20); /* (0: the library's default) */
         nmz_backend_select_thread(NULL);
     }
     work_memory_reclaim_init(); /* before a refusal for memory, what the server keeps idle there goes */
