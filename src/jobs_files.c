@@ -285,6 +285,8 @@ void write_job(job *j) { /* lock held */
         nmzp_jw_kbool(&w, "stopped", j->res.stopped);
         nmzp_jw_kint(&w, "best_epoch", j->res.best_epoch);
         nmzp_jw_kbool(&w, "early_stopped", j->res.early_stopped);
+        if (j->res.measured_in_training) /* 2.3.0: only then, so a job of more epochs is written as before */
+            nmzp_jw_kbool(&w, "measured_in_training", 1);
         nmzp_jw_kint(&w, "norm_fit_rows", j->res.norm_fit_rows);
         nmzp_jw_kint(&w, "train_samples", j->res.n_train);
         nmzp_jw_kint(&w, "val_samples", j->res.n_val);

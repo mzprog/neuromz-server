@@ -144,6 +144,8 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     nmzp_mw_kfloat(&w, "learning_rate", info->learning_rate);
     nmzp_mw_kint(&w, "clipped_batches", info->clipped_batches);
     nmzp_mw_kbool(&w, "improved", info->improved);
+    if (info->measured_in_training) /* (2.3.0) loss and accuracy as the epoch trained: a job of one epoch */
+        nmzp_mw_kbool(&w, "measured_in_training", 1);
     if (info->val_auc && info->n_val_auc > 0) { /* each output's AUC on the validation split (nil: not a bce output) */
         int k;
         nmzp_mw_key(&w, "val_auc");
@@ -200,6 +202,8 @@ static int on_phase(const nmz_phase_info *info, void *ud) {
     int stop;
     plat_lock(&g_mu);
     set_phase(j, info->phase == NMZ_PHASE_VALIDATING ? "validating" : "evaluating");
+    if (info->done == 0) j->ph_t0 = nmzp_clock(); /* a pass begins, and ends at its total (the timing line's) */
+    if (info->done == info->total) *(info->phase == NMZ_PHASE_VALIDATING ? &j->val_s : &j->eval_s) += nmzp_clock() - j->ph_t0;
     j->ph_done = info->done;
     j->ph_total = info->total;
     j->batch_seq++;
@@ -648,6 +652,7 @@ void run_job(job *j) {
     long version, limit = 0, max_epochs;
     int header = -1, hb, on_gpu = 0, requeue = 0, timed = 0;
     double gpu_t0 = 0, tm_start = nmzp_clock(), tm_model = 0, tm_data = 0, tm_train = 0, tm_save = 0;
+    size_t mem0 = 0, mem_peak = 0; /* the library's host memory before the training, and its peak during it */
     char data_src[16] = "";
     nmz_status s;
     user owner;
@@ -902,6 +907,7 @@ void run_job(job *j) {
     o.on_batch = on_batch;
     o.on_phase = on_phase;
     o.user = j;
+    j->eval_s = j->val_s = 0.0;
     o.output_metrics = 1; /* each epoch's AUC of the bce outputs, when there is a validation split */
     plat_lock(&g_mu);
     j->run_net = net; /* for the checkpoints */
@@ -913,11 +919,14 @@ void run_job(job *j) {
     j->health_every = o.max_epochs >= 10 ? o.max_epochs / 10 : 1;
     j->warned = 0;
     plat_unlock(&g_mu);
+    mem0 = nmz_memory_used();
+    nmz_memory_peak_reset();
     if (n_parts == 1 && !po.shuffle_parts)
         s = nmz_net_train_val(net, ds, vds, &o, &res);
     else
         s = nmz_net_train_parts(net, (const nmz_dataset *const *)parts, n_parts, vds, &o, &po, &res);
     tm_train = nmzp_clock();
+    mem_peak = nmz_memory_peak();
     plat_lock(&g_mu);
     j->run_net = NULL;
     j->run_pf = NULL;
@@ -1029,8 +1038,9 @@ done:
     if (on_gpu) work_gpu_note(j->id, 1); /* what the GPU holds after the job: flat from job to job */
     if (timed) /* where a training job's time went: the setup beside the training */
         log_line(LOG_INFO, "job",
-                 "id=%s message=timing model_s=%.4f model=%s data_s=%.4f data=%s train_s=%.4f save_s=%.4f "
-                 "cleanup_s=%.4f", j->id, tm_model - tm_start, from_memory ? "memory" : "file",
-                 tm_data - tm_model, data_src[0] ? data_src : "other", tm_train - tm_data,
-                 tm_save - tm_train, nmzp_clock() - tm_save);
+                 "id=%s message=timing model_s=%.4f model=%s data_s=%.4f data=%s train_s=%.4f evaluating_s=%.4f "
+                 "validating_s=%.4f save_s=%.4f cleanup_s=%.4f train_host_mb=%.1f", j->id, tm_model - tm_start,
+                 from_memory ? "memory" : "file", tm_data - tm_model, data_src[0] ? data_src : "other",
+                 tm_train - tm_data, j->eval_s, j->val_s, tm_save - tm_train, nmzp_clock() - tm_save,
+                 (mem_peak > mem0 ? mem_peak - mem0 : 0) / 1048576.0);
 }

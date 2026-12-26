@@ -335,6 +335,9 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kbool(w, "stopped", j->res.stopped);
         nmzp_mw_kint(w, "best_epoch", j->res.best_epoch);
         nmzp_mw_kbool(w, "early_stopped", j->res.early_stopped); /* patience ended it before max_epochs */
+        /* (2.3.0) loss and accuracy measured as its one epoch trained, not by a pass over the training data after it
+         * (false: the pass, as every job of an older server) */
+        nmzp_mw_kbool(w, "measured_in_training", j->res.measured_in_training);
         nmzp_mw_kint(w, "norm_fit_rows", j->res.norm_fit_rows); /* rows the normalization was fitted on */
         if (j->res.n_train > 0) { /* how many trained and validated, and whether those were taken at random */
             nmzp_mw_kint(w, "train_samples", j->res.n_train);
@@ -925,6 +928,7 @@ static void load_job(const char *file, void *ud) {
         if (nmzp_json_get_bool(r, "stopped", &b)) j->res.stopped = b;
         if (nmzp_json_get_num(r, "best_epoch", &d)) j->res.best_epoch = (int)d;
         if (nmzp_json_get_bool(r, "early_stopped", &b)) j->res.early_stopped = b;
+        if (nmzp_json_get_bool(r, "measured_in_training", &b)) j->res.measured_in_training = b; /* (absent: false) */
         if (nmzp_json_get_num(r, "norm_fit_rows", &d)) j->res.norm_fit_rows = (int)d;
         if (nmzp_json_get_num(r, "train_samples", &d)) j->res.n_train = (int)d;
         if (nmzp_json_get_num(r, "val_samples", &d)) j->res.n_val = (int)d;

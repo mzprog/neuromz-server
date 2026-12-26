@@ -61,6 +61,7 @@ typedef struct job {
     int n_samples;
     int run_batch, run_accumulate; /* the run's mini-batch and the mini-batches an update (the result says them) */
     long long ph_done, ph_total;  /* evaluating, validating: the samples measured of the pass's                */
+    double ph_t0, eval_s, val_s;  /* the measuring pass under way since ph_t0; the passes' seconds (the log's)  */
     nmz_net *run_net;           /* the net a training job trains (while it runs; not kept) */
     const nmz_dataset *run_ds;  /* the rows the health checks run on (while it runs; not kept) */
     struct prefetch *run_pf;    /* the model's next training job's datasets, parsed meanwhile (while it runs) */

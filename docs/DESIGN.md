@@ -440,7 +440,11 @@ sharing `jobs_internal.h`.
   256 rows, so numbers match one call; on a GPU the inputs stay there), reports rows (`unit` `rows`)
   and checks for cancel and stop every 16,384 rows; importance reports passes.
 - **A training result** has `early_stopped`, `target_loss`, `norm_fit_rows`, `train_samples`,
-  `val_samples` (lazy windows too) and `val_random` (item validation rows are random).
+  `val_samples` (lazy windows too) and `val_random` (item validation rows are random), and
+  `measured_in_training` (2.3.0): a job of one epoch measures loss and accuracy as it trains, with
+  no pass over the training data after it and no copy of its weights as the best epoch's (the
+  library's). The job file has the key only when it is true, so every other job is written as
+  before and a file without it (any older one) is a job that made the pass.
 - **Plans** (`jobs_plan.c`, capability `train-plans`): a `jobs.train` with `stages` (one stage per
   dataset) or `split` becomes one batch of training jobs on the model, each from the one before.
   With `split`, a dataset larger than `[jobs] split_mb` (10) or, for a CSV, `split_rows` (10 000;
@@ -573,11 +577,15 @@ sharing `jobs_internal.h`.
   operation, result (`ok` or the error), bytes, time. Jobs: every state change with model, dataset,
   device, save and user. Tokens never appear (they never arrive).
 - **Timing:** one line per training job, `event=job message=timing model_s model=... data_s
-  data=... train_s save_s cleanup_s`, `model` saying where the net came from (`file`, or `memory`:
-  left by the stage before), `data` naming the first table's source (`memory`, `disk` = parsed
-  copy, `parsed`, `nmzd` = uploaded, `prepared` = the dataset made while the stage before trained),
-  so with the program's `NEUROMZ_TIMING=1` a slow call splits
-  end to end without a profiler.
+  data=... train_s evaluating_s validating_s save_s cleanup_s train_host_mb`, `model` saying where
+  the net came from (`file`, or `memory`: left by the stage before), `data` naming the first
+  table's source (`memory`, `disk` = parsed copy, `parsed`, `nmzd` = uploaded, `prepared` = the
+  dataset made while the stage before trained), `train_s` the whole training, and since 2.3.0
+  `evaluating_s` and `validating_s` its passes that measure the epochs (inside `train_s`; a job of
+  one epoch has no evaluating pass) and `train_host_mb` the library's host memory the training took
+  at its peak beyond what it held before (the server's in all: other jobs and requests at the same
+  time count too), so with the program's `NEUROMZ_TIMING=1` a slow call splits end to end without
+  a profiler.
 - **Audit:** logins (ok, failed, locked) and admin actions go to `audit_file` and the log.
 - **Build id** in every version line: `cmake/build_id.cmake` writes a header only when the id
   changes: git short SHA, `-dirty`, UTC build date (`SOURCE_DATE_EPOCH` for reproducible builds);

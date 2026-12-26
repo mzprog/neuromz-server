@@ -422,8 +422,13 @@ content. On a dataset of 3,500 rows × 2,005 columns (60 MB),
 a whole call on a known dataset (`train FILE --epochs 1`, a tiny model)
 went from 1.35 s to 0.08–0.09 s against a server on the same machine, of
 which 0.07 s is the epoch itself: the job spends 5–13 ms on its data. The
-log's `event=job message=timing` line splits every training job's time,
-and the program's `NEUROMZ_TIMING=1` splits the client's side.
+log's `event=job message=timing` line splits every training job's time
+(since 2.3.0 with `evaluating_s` and `validating_s`, the passes that
+measure its epochs, and `train_host_mb`, the training's memory), and the
+program's `NEUROMZ_TIMING=1` splits the client's side. A job of one epoch,
+such as each stage of a long plan, measures its loss and accuracy as it
+trains, so it makes no evaluating pass (`measured_in_training` in its
+result).
 
 Clients may also upload `.nmzd` themselves (`neuromz pack`, format
 `nmzd`, checked whole before it is stored), version 2 too: columns kept

@@ -3037,6 +3037,82 @@ static void plan_req(req *r) {
     nmzp_mw_end_arr(&r->w);
 }
 
+/* 2.3.0: a training job of one epoch measures its loss and accuracy as it trains (measured_in_training, in its
+ * result, its epoch event and its file, kept across a restart; no evaluating pass: the timing line's evaluating_s
+ * is 0), with the same validation as before; a job of two epochs makes the pass after each, and its file is
+ * written as before (no such key) */
+static void t_one_epoch(void) {
+    static const char *const create[] = {"2", "4:tanh", "1", "--loss", "mse", "--seed", "4", NULL};
+    char rows[120 * 8 + 16], id[2][24], a[64], path[1100], name[64];
+    size_t n = 0;
+    int k, b[2] = {-1, -1};
+    double vl[2] = {NAN, NAN}, loss1 = NAN;
+    nmzp_val *v;
+    n += (size_t)snprintf(rows + n, sizeof rows - n, "a,b,y\n");
+    for (k = 0; k < 120; k++) n += (size_t)snprintf(rows + n, sizeof rows - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-one", "csv", rows, n, NULL), "ok"), "upload it-one");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-one-val", "csv", rows, 6 + 4 * 6, NULL), "ok"),
+          "upload it-one-val");
+    for (k = 0; k < 2; k++) {
+        req r;
+        int q;
+        snprintf(name, sizeof name, "it-one%d", k + 1);
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", name);
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        for (q = 0; create[q]; q++) nmzp_mw_str(&r.w, create[q]);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "create %s", name);
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", name);
+        nmzp_mw_kstr(&r.w, "dataset", "it-one");
+        nmzp_mw_kstr(&r.w, "validation", "it-one-val");
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", k + 1);
+        nmzp_mw_kint(&r.w, "batch", 10);
+        nmzp_mw_kint(&r.w, "target_loss", 0);
+        nmzp_mw_kint(&r.w, "patience", 0);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id[k], sizeof id[k], name);
+    }
+    for (k = 0; k < 2; k++) {
+        const nmzp_val *res;
+        v = job_end(id[k]);
+        res = nmzp_get(v, "result");
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "job %s (%d epoch(s)) succeeded", id[k], k + 1);
+        CHECK(res && nmzp_get_bool(res, "measured_in_training", &b[k]) && b[k] == !k,
+              "job %s (%d epoch(s)): measured_in_training %d", id[k], k + 1, b[k]);
+        nmzp_get_num(res, "val_loss", &vl[k]);
+        if (!k) nmzp_get_num(res, "loss", &loss1);
+        nmzp_val_free(v);
+        snprintf(a, sizeof a, "id=%s message=timing", id[k]);
+        CHECK(log_has(a, k ? "validating_s=" : "evaluating_s=0.0000 "), "job %s's timing line%s", id[k],
+              k ? "" : ": no evaluating pass"); /* (two epochs of 120 rows: its passes may take less than 0.1 ms) */
+        snprintf(name, sizeof name, "jobs/%s.json", id[k]);
+        path_in(path, sizeof path, name);
+        {
+            size_t fn = 0;
+            char *t = plat_read_file(path, 1 << 20, &fn);
+            CHECK(t && (strstr(t, "\"measured_in_training\"") != NULL) == !k, "%s %s measured_in_training", name,
+                  k ? "does not say" : "says");
+            free(t);
+        }
+    }
+    CHECK(isfinite(loss1) && isfinite(vl[0]) && isfinite(vl[1]), "the losses: %g, val %g and %g", loss1, vl[0], vl[1]);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    for (k = 0; k < 2; k++) {
+        int m = -1;
+        v = get("jobs.status", "id", id[k]);
+        CHECK(nmzp_get_bool(nmzp_get(v, "result"), "measured_in_training", &m) && m == !k,
+              "after the restart job %s says measured_in_training %d", id[k], m);
+        nmzp_val_free(v);
+    }
+}
+
 /* 2.2.0 (train-plans): a dataset larger than split_rows is cut into parts, trained as a chain of stages (versions
  * stage1..4, each from the one before: the steps add up) with one learning-rate schedule (the warmup once, then the
  * rate falls to the last stage's end); a second plan's stages go on at stage5; --accumulate's result */
@@ -5287,6 +5363,7 @@ int main(int argc, char **argv) {
     t_structure();
     t_train_updates();
     t_plans();
+    t_one_epoch();
     t_train_resume();
     t_model_ops();
     t_token_model();

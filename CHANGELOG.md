@@ -5,6 +5,23 @@ All notable changes to neuromz-server. The format follows
 speaks has its own number (protocol 1,
 [neuromz-protocol](https://github.com/mzprog/neuromz-protocol)).
 
+## 2.3.0 — unreleased
+
+### Changed
+
+- A training job of one epoch, such as each stage of a plan with
+  `--epochs 1`, does less work. It makes no second pass over its training
+  data to measure the loss and accuracy: they are measured as it trains, and
+  its result says so (`measured_in_training`, in the result and the epoch
+  event). With validation files it keeps no copy of the best epoch's weights,
+  because its only epoch is the best one. The saved model, the checkpoint and
+  the validation are the same as before. In the job's file the key is written
+  only for such jobs, so other jobs are stored exactly as before, and older
+  files read as before. Jobs of more epochs are unchanged.
+- The log's timing line for a training job also gives `evaluating_s` and
+  `validating_s`, the time of the passes that measure its epochs, and
+  `train_host_mb`, the library's host memory the training took at its peak.
+
 ## 2.2.0 — 2026-12-21
 
 ### Release notes
