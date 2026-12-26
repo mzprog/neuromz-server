@@ -25,6 +25,7 @@ typedef struct server_config {
     /* [storage] */
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
     int dataset_cache_mb;
+    int sync_writes; /* (2.3.0) a file is on the disk before it replaces the old one */
     char default_save[8];
     int allow_server, allow_client, quota_per_user_mb;
     char dataset_retention[64], model_retention[64], client_model_retention[64];
@@ -32,6 +33,7 @@ typedef struct server_config {
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
     int checkpoint_minutes; /* ... and every N minutes during an epoch; 0 = never */
+    int checkpoint_batches; /* (2.3.0) ... and every N mini-batches; 0 = never */
     int split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
     /* [limits] */

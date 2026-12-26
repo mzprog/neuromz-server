@@ -37,11 +37,16 @@ typedef struct job {
     char as[32];    /* the version a training job saves as MODEL@as, "" = none */
     double order;   /* waiting jobs start in this order (seq until jobs.move) */
     int paused;     /* a waiting job held back by jobs.pause */
-    char refused[200]; /* why the server paused it: refused for memory (2.3.0; until jobs.resume) */
+    char refused[600]; /* why the server paused it: refused for memory, or it failed (2.3.0; until jobs.resume) */
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
     int ckpt_minutes, ckpt_batch; /* ... and every ckpt_minutes during an epoch; the last one's batch of its epoch */
+    int ckpt_batches;   /* (2.3.0) ... and every ckpt_batches mini-batches (0: never) */
+    long long ckpt_at;  /* batches_done at the last checkpoint (or the training's start) */
+    int restarted;      /* (2.3.0) found running at a restart: its model's file may already hold its result */
+    int test_failed;    /* (2.3.0, tests only: NMZS_TEST_FAIL=train_batch:N) the run stopped to fail */
+    int resumes_now;    /* (restore only) queued again by this restart */
     double ckpt_t;                /* when the last checkpoint was written (or the training started)            */
     char phase[12];               /* running: training, evaluating, validating, saving ("" before)             */
     /* a stage of a plan (its request's "stage"): its number in the plan and the plan's stages (0: no plan), and its
@@ -102,7 +107,7 @@ typedef struct job {
     /* result */
     int has_result;
     nmz_train_result res;
-    char err_code[32], err_msg[700], waiting[320];
+    char err_code[32], err_msg[700], waiting[800];
     double gpu_peak_mb;
     long long disk[JOB_FILES]; /* the sizes of its files: set as they are written, read once when loaded */
     volatile int cancel, interrupt;

@@ -334,6 +334,8 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "importance-groups"); /* 2.2: a group at a time; a running job's "partial"; a cancel's "groups_total" */
     nmzp_mw_str(w, "output-accuracy"); /* 2.2: epoch "val_output_accuracy", models.test "output_accuracy" */
     nmzp_mw_str(w, "class-match");     /* 2.2: class labels matched by name to the model's classes */
+    nmzp_mw_str(w, "checkpoint-batches"); /* 2.3: jobs.train "checkpoint_batches"; a checkpoint holds its job's position */
+    nmzp_mw_str(w, "plan-pause-failed");  /* 2.3: a training job that fails with training jobs behind it is paused */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */

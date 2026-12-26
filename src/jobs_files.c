@@ -183,6 +183,15 @@ static void num_j(nmzp_jw *w, const char *k, double v) {
     if (isfinite(v)) nmzp_jw_knum(w, k, v);
 }
 
+/* (2.3.0) a result's value with every digit, so that it reads back as it was (9 digits before) */
+static void num17_j(nmzp_jw *w, const char *k, double v) {
+    char t[40];
+    if (!isfinite(v)) return;
+    snprintf(t, sizeof t, "%.17g", v);
+    nmzp_jw_key(w, k);
+    nmzp_jw_raw(w, t);
+}
+
 void write_job(job *j) { /* lock held */
     nmzp_buf b;
     nmzp_jw w;
@@ -204,6 +213,8 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kint(&w, "checkpoint_every", j->ckpt_every);
     nmzp_jw_kint(&w, "checkpoint_epoch", j->ckpt_epoch);
     nmzp_jw_kint(&w, "checkpoint_minutes", j->ckpt_minutes);
+    if (j->ckpt_batches) nmzp_jw_kint(&w, "checkpoint_batches", j->ckpt_batches); /* (2.3.0: only when set) */
+    if (j->restarted) nmzp_jw_kbool(&w, "restarted", 1);                          /* (2.3.0: only when set) */
     nmzp_jw_kint(&w, "checkpoint_batch", j->ckpt_batch);
     if (j->resumes) { /* resumed from its checkpoint after a restart */
         nmzp_jw_kint(&w, "resumes", j->resumes);
@@ -276,12 +287,12 @@ void write_job(job *j) { /* lock held */
         nmzp_jw_key(&w, "result");
         nmzp_jw_obj(&w);
         nmzp_jw_kint(&w, "epochs", j->res.epochs);
-        num_j(&w, "loss", j->res.loss);
-        num_j(&w, "accuracy", j->res.accuracy);
-        num_j(&w, "val_loss", j->res.val_loss);
-        num_j(&w, "val_accuracy", j->res.val_accuracy);
-        num_j(&w, "psnr", j->res.psnr);
-        num_j(&w, "val_psnr", j->res.val_psnr);
+        num17_j(&w, "loss", j->res.loss);
+        num17_j(&w, "accuracy", j->res.accuracy);
+        num17_j(&w, "val_loss", j->res.val_loss);
+        num17_j(&w, "val_accuracy", j->res.val_accuracy);
+        num17_j(&w, "psnr", j->res.psnr);
+        num17_j(&w, "val_psnr", j->res.val_psnr);
         nmzp_jw_kbool(&w, "converged", j->res.converged);
         nmzp_jw_kbool(&w, "stopped", j->res.stopped);
         nmzp_jw_kint(&w, "best_epoch", j->res.best_epoch);

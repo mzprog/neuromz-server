@@ -21,8 +21,52 @@ speaks has its own number (protocol 1,
   now counts as taken. `[compute] gpu_uncounted_mb` (0): the least GPU memory
   to count for what the driver takes beyond the library's count, to set from
   the `uncounted_peak_mb` of a measured run.
+- A job goes on after a sudden stop (a power cut, the process killed, a
+  restart of the system) from exactly where its last checkpoint left it. The
+  checkpoint file itself holds the job, the epoch and the mini-batch with the
+  weights (and, inside an epoch, the library's position), written in one
+  atomic replace, so there is no moment at which the weights and the position
+  disagree. The resumed run ends with the same model, bit for bit, and the
+  same loss and accuracy as a run that never stopped. A stop after a stage
+  saved its result but before its end was recorded no longer trains the stage
+  again: the model's file names the job and holds its result, and the job
+  ends with it.
+- `[jobs] checkpoint_batches` (0) and the request key `checkpoint_batches`:
+  a checkpoint every N mini-batches, beside `checkpoint_every` (epochs) and
+  `checkpoint_minutes`.
+- `[storage] sync_writes` (true): each file the server writes (models,
+  checkpoints, metadata, jobs) is flushed to the disk before it replaces the
+  old one, and on Linux and macOS the folder's entry after it, so a power cut
+  leaves the old file or the new one, never an empty or torn one. Before,
+  nothing was flushed: after a power cut a renamed file could be empty.
+- At start-up the server removes the temporary files of writes a stop cut
+  short, and when a model's file is not the one its metadata describes (the
+  stop came between the two writes) it describes the file again; a version
+  saved by a job its metadata does not name yet becomes the next version,
+  that job's. The metadata keeps the file's size and time for this
+  (`file_size`, `file_stamp`); metadata without them is read as before.
+- Capabilities `checkpoint-batches` and `plan-pause-failed`.
+- `tests/compat_2_2.sh`: a data folder made by a 2.2.0 server (models with
+  saved versions and checkpoints, a grown model, datasets, plans paused and
+  stopped in the middle, failed and cancelled jobs) read by this one: listed
+  as before, the same predictions, the files unchanged, the plans run to
+  their end. The integration test's `--only crash_resume` stops the server
+  at each point of a checkpoint's and a result's write and checks the run
+  against one that never stopped (`NMZS_IT_DEVICE=cuda` for a GPU).
 
 ### Changed
+
+- A training job that fails while training jobs wait behind it on its model
+  (the rest of a plan) is paused with the failure as its reason ("paused: it
+  failed (internal): … (`jobs resume ID` runs it again, `jobs cancel ID`
+  cancels it and the jobs after it)") instead of failing and cancelling every
+  later stage, so one failure no longer loses the plan. `jobs resume` runs it
+  again, from its last checkpoint when it has one (or ends it with its result,
+  when that was saved before the failure); `jobs cancel` cancels it and the
+  jobs after it. A job with nothing behind it fails as before.
+- A checkpoint by the clock (`checkpoint_minutes`) or by the mini-batches is
+  no longer written after a job's last epoch, where the job's own save
+  follows at once (`checkpoint_every` still writes one there).
 
 - A training job that does not fit, while training jobs wait behind it on
   its model (the rest of a plan), is not failed any more: it waits paused,
@@ -50,6 +94,15 @@ speaks has its own number (protocol 1,
 
 ### Fixed
 
+- A finished job's loss and accuracy read back after a restart were rounded
+  to a float (0.6 came back as 0.600000024). The job's file now keeps every
+  digit of its result, and reads both kinds of file as written.
+- With queued GPU steps, a checkpoint inside an epoch held the weights one
+  mini-batch ahead of the position it recorded (the library's fix).
+- After a restart that followed a clean stop in the middle of a plan's
+  stage, the stage queued after it failed with "model … is being trained by
+  job …" (2.2.0 too): the stopped stage now goes back to the queue first,
+  and the stages after it wait for it. This is the stop before an upgrade.
 - After a restart, a plan whose first waiting stage had not started (paused,
   or waiting its turn) failed that stage with "model … is being trained by
   job …" and cancelled the rest, because its last stage claimed the model

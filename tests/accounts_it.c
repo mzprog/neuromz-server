@@ -973,7 +973,8 @@ static void t_jobs(void) {
         {
             long long att = 0;
             nmzp_get_int(v, "attempt", &att);
-            CHECK(v && (!strcmp(nmzp_get_str(v, "state"), "queued") || !strcmp(nmzp_get_str(v, "state"), "running")) && att == 2,
+            CHECK(v && (!strcmp(nmzp_get_str(v, "state"), "queued") || !strcmp(nmzp_get_str(v, "state"), "preparing") ||
+                        !strcmp(nmzp_get_str(v, "state"), "running")) && att == 2, /* (2.3.0: preparing too, a race) */
                   "the job that ran resumes by itself (model and data unchanged): %s, attempt %lld",
                   v ? nmzp_get_str(v, "state") : "?", att);
         }

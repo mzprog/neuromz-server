@@ -133,6 +133,11 @@ static const key k_keys[] = {
     {"storage", "dataset_cache_mb", T_INT, "1024", 0, 10000000, NULL, F(dataset_cache_mb),
      "Parsed datasets kept in memory (least recently used first out), in MiB; 0 = none (each\n"
      "job reads the parsed copy from cache_dir)."},
+    {"storage", "sync_writes", T_BOOL, "true", 0, 0, NULL, F(sync_writes),
+     "Each file the server writes (models, checkpoints, jobs, metadata) is flushed to the disk\n"
+     "before it replaces the old one, so a power cut or a crash of the system leaves the old file\n"
+     "or the new one, never an empty or a torn one. Off: faster writes, safe against a crash of\n"
+     "the server alone."},
     {"storage", "dataset_roots", T_STR, "", 0, 0, NULL, F(dataset_roots),
      "Directories whose files may be registered as datasets by path (separated by ;); empty = none."},
     {"storage", "default_save", T_ENUM, "server", 0, 0, "server|client", F(default_save),
@@ -177,6 +182,10 @@ static const key k_keys[] = {
      "A training job also saves MODEL@checkpoint every N minutes while it trains, within an epoch\n"
      "too, so that a crash or a stop loses at most N minutes of work, when the request does not say\n"
      "(checkpoint_minutes); 0 = never. The default, 30, costs one model write per half hour."},
+    {"jobs", "checkpoint_batches", T_INT, "0", 0, 1000000000, NULL, F(checkpoint_batches),
+     "... and every N mini-batches, when the request does not say (checkpoint_batches); 0 = never.\n"
+     "A checkpoint holds the job, its epoch and its mini-batch with the weights, in one file: after\n"
+     "a crash the job goes on from it as if it had not stopped."},
     {"jobs", "split_mb", T_INT, "10", 0, 1000000, NULL, F(split_mb),
      "A training request that asks for it (split; `train` does for one large file or a folder) is cut\n"
      "into parts of at most this many MiB, trained one after the other as the stages of a plan: data\n"

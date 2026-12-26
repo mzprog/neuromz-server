@@ -464,7 +464,43 @@ sharing `jobs_internal.h`.
   every `checkpoint_minutes` (the request's, else `[jobs] checkpoint_minutes`, default 30; 0 none),
   also between an epoch's batches, the callback, outside the lock, stores `MODEL@checkpoint` (a
   read-only version); a failed save is logged and training goes on (`checkpoint_epoch`,
-  `checkpoint_batch`, `checkpoint`).
+  `checkpoint_batch`, `checkpoint`). `checkpoint_batches` (2.3.0) adds one every N mini-batches.
+  By the clock or the mini-batches none after the last epoch (the job's own save follows);
+  `checkpoint_every` writes one there too, as protocol 1.2 says.
+- **Checkpoints hold their position** (2.3.0). Inside an epoch the batch callback asks the
+  library (`nmz_train_checkpoint_request`), which calls `on_checkpoint` at the update's end with
+  the queue drained. The callback sets the net's program data (`nmz_net_set_app_data`) to
+  `{"job","epoch","batch","batches"}` and stores the file, so the weights, the library's own
+  position (the `resume` section) and the job's are one file, replaced in one rename. At an
+  epoch's end the batch is the epoch's last (the next epoch from its start). The job's file keeps
+  `checkpoint_epoch`/`checkpoint_batch` too, for a checkpoint of 2.2 (no program data). After a
+  restart (`restore`, `resume_point`) a working job with a checkpoint resumes at epoch 1 and
+  `resume_batch` -1 unless its file names it with a position; `run_job` then reads the
+  checkpoint's program data (`checkpoint_position`): this job's, it goes on there; another job's,
+  it runs from the start; none (2.2), the job file's position when the checkpoint's metadata
+  names this job, else from the start.
+- **A stage's result in its file** (2.3.0). The job's final save sets the program data to
+  `{"job","done":true,...}` with its result (17 digits). A train job found working at a restart is
+  `restarted` (persisted); its run first reads the model's file (`found_result`): when the file
+  names this job as done, the job ends succeeded with that result (and its `as` version is made
+  if it is missing), without training again. `resume_unsafe` lets a model changed by the job
+  itself (its metadata names the job) resume.
+- **Writes on the disk** (2.3.0, `[storage] sync_writes`): `plat_write_file` fsyncs (Windows
+  `_commit`) before its rename and syncs the folder after it (POSIX); the store syncs a model's
+  temporary file before its rename and the folder after. The metadata keeps the model file's size
+  and time in µs (`file_size`, `file_stamp`); at start-up a file that differs is described again
+  (`repair_meta`): a new structure, or program data naming another job, makes the next version,
+  that job's; else (a copy of the folder) the same version. Temporary files of cut writes
+  (`NAME.PID.K.tmp`, the store's `.NAME.HEX.tmp`) go at start-up.
+- **A failed stage pauses** (2.3.0, `pause_failed` in `fail_job`): a train job that fails, not
+  being cancelled, with a later train job on its model, goes back to queued and paused with
+  `refused` = "it failed (CODE): MESSAGE", its resume point from its checkpoint, `restarted` set
+  (a result saved before the failure ends it). `jobs.resume` runs it; `jobs.cancel` cancels it and
+  the later ones (`finish`).
+- **Test points** (tests only): `NMZS_TEST_CRASH=POINT:N` ends the process (`_exit`) the Nth time
+  at POINT (`ckpt_begin`, `ckpt_partial` (the temporary file cut to half first), `ckpt_tmp`,
+  `ckpt_renamed`, `ckpt_meta`, `ckpt_end`, `final_partial`, `final_tmp`, `final_renamed`,
+  `final_end`, `model_*`); `NMZS_TEST_FAIL=train_batch:N` fails a training run at its Nth batch.
 - **Metrics:** jobs train with `output_metrics` on: bce outputs' AUC on epoch events (one extra
   validation pass, only with bce heads and a validation split).
 - **Collapse checks:** the program's checks and thresholds (dead relu units, constant outputs, a

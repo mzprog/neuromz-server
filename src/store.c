@@ -379,6 +379,13 @@ static void write_model_meta(const mrec *m) {
     if (m->upload_sha[0]) nmzp_jw_kstr(&w, "upload_sha256", m->upload_sha);
     if (m->job[0]) nmzp_jw_kstr(&w, "job", m->job);
     if (m->wseq) nmzp_jw_kint(&w, "write_seq", m->wseq);
+    { /* (2.3.0) the file as it is now: at start-up, a file that differs was replaced after this was written */
+        char nmz[CFG_PATH];
+        if (!model_path(m, nmz, sizeof nmz)) {
+            nmzp_jw_kint(&w, "file_size", plat_file_size(nmz));
+            nmzp_jw_kint(&w, "file_stamp", plat_file_stamp(nmz));
+        }
+    }
     if (m->desc) hex_member(&w, "desc_mp", m->desc, m->desc_n); /* the members of the model object, encoded */
     if (m->desc_short) hex_member(&w, "desc_short_mp", m->desc_short, m->desc_short_n);
     nmzp_jw_end_obj(&w);
@@ -405,6 +412,44 @@ static void free_model(mrec *m) {
 typedef struct scan {
     char project[65], storage[8], dir[CFG_PATH];
 } scan;
+
+/* (2.3.0) the model's file differs from the one its metadata describes: the server stopped between the two writes
+ * (or the files were copied). Described afresh; a job's file names the job (its program data): a version made by
+ * a job the metadata does not name yet is that job's, one more. A copy (the same structure, the same job) keeps
+ * its version */
+static void repair_meta(mrec *m, const char *nmz) {
+    nmz_net *net = NULL;
+    api_error e;
+    const char *app;
+    char job[24] = "";
+    unsigned char *old = m->desc;
+    size_t old_n = m->desc_n;
+    int changed;
+    if (work_load_structure(nmz, &net, &e)) return; /* (skipped below when it cannot be described) */
+    app = nmz_net_app_data(net);
+    if (app) {
+        nmzp_json *a = nmzp_json_parse(app, strlen(app), 8, NULL, 0);
+        if (a && nmzp_json_get_str(a, "job")) snprintf(job, sizeof job, "%.23s", nmzp_json_get_str(a, "job"));
+        nmzp_json_free(a);
+    }
+    m->desc = members_of(net, 1, &m->desc_n);
+    free(m->desc_short);
+    m->desc_short = members_of(net, 0, &m->desc_short_n);
+    nmz_net_free(net);
+    changed = !old || !m->desc || old_n != m->desc_n || memcmp(old, m->desc, old_n) || (job[0] && strcmp(job, m->job));
+    free(old);
+    if (changed) {
+        m->version++;
+        if (job[0]) snprintf(m->job, sizeof m->job, "%s", job);
+        m->updated = plat_file_mtime(nmz) > 0 ? plat_file_mtime(nmz) : nmzp_now();
+    }
+    write_model_meta(m);
+    log_line(changed ? LOG_WARN : LOG_INFO, "store", "project=%s model=%s version=%ld job=%s message=%s", m->project, m->name, m->version,
+             m->job[0] ? m->job : "-",
+             log_quote(changed ? "its file was replaced and its metadata not yet written when the server stopped: "
+                                 "described afresh, as the next version"
+                               : "its file differs from its metadata (copied?): described afresh, the same version"));
+}
 
 static void load_model_meta(const char *file, void *ud) {
     const scan *sc = (const scan *)ud;
@@ -441,9 +486,15 @@ static void load_model_meta(const char *file, void *ud) {
     m->last_used = nmzp_json_get_num(j, "last_used", &d) ? (long long)d : m->updated;
     m->desc = unhex(nmzp_json_get_str(j, "desc_mp"), &m->desc_n);
     m->desc_short = unhex(nmzp_json_get_str(j, "desc_short_mp"), &m->desc_short_n);
+    {
+        double fs = -1, fst = 0;
+        model_path(m, nmz, sizeof nmz);
+        m->size = plat_file_size(nmz);
+        if (m->size >= 0 && nmzp_json_get_num(j, "file_size", &fs) && nmzp_json_get_num(j, "file_stamp", &fst) &&
+            ((long long)fs != m->size || (long long)fst != plat_file_stamp(nmz)))
+            repair_meta(m, nmz);
+    }
     nmzp_json_free(j);
-    model_path(m, nmz, sizeof nmz);
-    m->size = plat_file_size(nmz);
     if (m->size >= 0 && (!m->desc || !m->desc_short)) { /* an older store: described afresh, once */
         if (!describe_file(nmz, m)) {
             write_model_meta(m);
@@ -559,11 +610,15 @@ static void load_project(const char *project, void *ud) {
     snprintf(sc.project, sizeof sc.project, "%s", project);
     snprintf(sc.storage, sizeof sc.storage, "server");
     if (!proj_dir(g_srv.cfg.models_dir, project, sc.dir, sizeof sc.dir) && plat_is_dir(sc.dir)) {
+        int n = plat_remove_stale_tmp(sc.dir); /* (2.3.0) a model or metadata write a crash cut short */
+        if (n) log_line(LOG_INFO, "store", "project=%s message=%s files=%d", project,
+                        log_quote("removed the temporary files of writes cut short"), n);
         plat_list_dir(sc.dir, ".meta.json", load_model_meta, &sc);
         plat_list_dir(sc.dir, ".nmz", adopt_model, &sc);
     }
     snprintf(sc.storage, sizeof sc.storage, "client");
     if (!proj_dir(g_client_dir, project, sc.dir, sizeof sc.dir) && plat_is_dir(sc.dir)) {
+        plat_remove_stale_tmp(sc.dir);
         plat_list_dir(sc.dir, ".meta.json", load_model_meta, &sc);
         plat_list_dir(sc.dir, ".nmz", wipe_stray_client, &sc);
     }
@@ -817,7 +872,7 @@ int store_model_name_valid(const char *s) {
 static int put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net,
                      const char *from, int replace, const char *busy_job, const char *upload_sha, int *created,
                      api_error *e) {
-    char tmp[CFG_PATH], final[CFG_PATH], tname[160], dir[CFG_PATH];
+    char tmp[CFG_PATH], final[CFG_PATH], tname[160], dir[CFG_PATH], crash_renamed[32] = "";
     unsigned char *desc = NULL, *desc_short = NULL;
     size_t desc_n = 0, desc_short_n = 0;
     unsigned char rnd[6];
@@ -844,6 +899,20 @@ static int put_model(const char *project, const char *name, const user *u, const
              : (s = nmz_net_save(net, tmp)) != NMZ_OK) {
         plat_remove(tmp);
         return api_lib_fail(e, s, "storing the model");
+    }
+    { /* (2.3.0) on the disk before it replaces the old version: a power cut leaves one or the other whole */
+        const size_t nl = strlen(name);
+        const char *point = nl > 11 && !strcmp(name + nl - 11, "@checkpoint") ? "ckpt" : busy_job ? "final" : "model";
+        char cp[32];
+        snprintf(cp, sizeof cp, "%s_partial", point);
+        plat_test_crash(cp, tmp);
+        if (plat_sync_file(tmp)) {
+            plat_remove(tmp);
+            return api_fail(e, NMZP_E_INTERNAL, "cannot write the model file to the disk");
+        }
+        snprintf(cp, sizeof cp, "%s_tmp", point);
+        plat_test_crash(cp, NULL);
+        snprintf(crash_renamed, sizeof crash_renamed, "%s_renamed", point);
     }
     size = plat_file_size(tmp);
     desc = members_of(net, 1, &desc_n);
@@ -896,6 +965,8 @@ static int put_model(const char *project, const char *name, const user *u, const
             r = api_fail(e, NMZP_E_INTERNAL, "cannot store the model file");
             if (is_new) free(m);
         } else {
+            (void)plat_sync_parent(final);
+            plat_test_crash(crash_renamed, NULL); /* (tests: the file in place, its metadata not yet) */
             if (moves) remove_model_files(&old_place);
             snprintf(m->storage, sizeof m->storage, "%s", storage);
             m->updated = m->last_used = nmzp_now();

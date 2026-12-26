@@ -24,6 +24,7 @@
 #include <wchar.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -464,6 +465,32 @@ long long plat_file_mtime(const char *path) {
 #endif
 }
 
+/* (2.3.0) a file's last write in microseconds since 1970 (0 = absent): it tells a model file replaced after its
+ * metadata was written (a crash between the two writes). Microseconds: exact in a JSON number (a double) */
+long long plat_file_stamp(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = wpath(path);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    BOOL ok;
+    ULARGE_INTEGER t;
+    memset(&a, 0, sizeof a);
+    ok = wp ? GetFileAttributesExW(wp, GetFileExInfoStandard, &a) : FALSE;
+    free(wp);
+    if (!ok) return 0;
+    t.LowPart = a.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = a.ftLastWriteTime.dwHighDateTime;
+    return (long long)(t.QuadPart / 10ULL) - 11644473600000000LL; /* 100 ns since 1601 */
+#else
+    struct stat st;
+    if (stat(path, &st)) return 0;
+#if defined(__APPLE__)
+    return (long long)st.st_mtimespec.tv_sec * 1000000LL + st.st_mtimespec.tv_nsec / 1000;
+#else
+    return (long long)st.st_mtim.tv_sec * 1000000LL + st.st_mtim.tv_nsec / 1000;
+#endif
+#endif
+}
+
 int plat_exists(const char *path) {
 #if defined(_WIN32)
     wchar_t *wp = wpath(path);
@@ -685,6 +712,172 @@ char *plat_read_file(const char *path, size_t max, size_t *n) {
     return buf;
 }
 
+/* ---------------------------------------------------- on the disk (2.3.0) */
+
+static int g_sync = 1; /* [storage] sync_writes */
+
+void plat_set_sync(int on) { g_sync = on != 0; }
+
+/* the file's bytes on the disk, not only in the system's cache (with sync_writes): 0 = ok */
+int plat_sync_file(const char *path) {
+    if (!g_sync) return 0;
+#if defined(_WIN32)
+    {
+        wchar_t *w = wpath(path);
+        HANDLE h = w ? CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
+                     : INVALID_HANDLE_VALUE;
+        BOOL ok;
+        free(w);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        ok = FlushFileBuffers(h);
+        CloseHandle(h);
+        return ok ? 0 : -1;
+    }
+#else
+    {
+        int fd = open(path, O_RDONLY), r;
+        if (fd < 0) return -1;
+        r = fsync(fd);
+        close(fd);
+        return r ? -1 : 0;
+    }
+#endif
+}
+
+/* the directory holding path: its entries (a rename into it) on the disk. Windows' NTFS journals them, and
+ * MoveFileEx writes through: nothing to do there */
+int plat_sync_parent(const char *path) {
+    if (!g_sync) return 0;
+#if defined(_WIN32)
+    (void)path;
+    return 0;
+#else
+    {
+        char dir[PATH_MAX];
+        const char *slash = strrchr(path, '/');
+        size_t n = slash ? (size_t)(slash - path) : 0;
+        int fd, r;
+        if (n >= sizeof dir) return -1;
+        if (n) memcpy(dir, path, n);
+        else dir[n++] = '.';
+        dir[n] = '\0';
+        if ((fd = open(dir, O_RDONLY)) < 0) return -1;
+        r = fsync(fd);
+        close(fd);
+        return r ? -1 : 0;
+    }
+#endif
+}
+
+/* tests only (NMZS_TEST_CRASH=POINT:N): the server ends at once, as at a power cut or when the system kills it,
+ * the Nth time it comes to POINT; a POINT ending in "_partial" first cuts `file` to half its bytes (a write torn
+ * in the middle). Never set in use */
+typedef struct test_point {
+    int read_env, want_n, seen;
+    char want[64];
+} test_point;
+
+static int test_point_hit(test_point *t, const char *env, const char *point) { /* the Nth time at POINT */
+    if (!t->read_env) {
+        const char *e = getenv(env), *colon = e ? strrchr(e, ':') : NULL;
+        t->read_env = 1;
+        if (e && colon && (size_t)(colon - e) < sizeof t->want) {
+            memcpy(t->want, e, (size_t)(colon - e));
+            t->want[colon - e] = '\0';
+            t->want_n = atoi(colon + 1);
+        }
+    }
+    return t->want[0] && !strcmp(point, t->want) && ++t->seen == t->want_n;
+}
+
+/* tests only (NMZS_TEST_FAIL=POINT:N): 1 the Nth time at POINT, where the caller then fails as on an error */
+int plat_test_fail(const char *point) {
+    static test_point t;
+    return test_point_hit(&t, "NMZS_TEST_FAIL", point);
+}
+
+static volatile int *g_stop_flag;
+
+void plat_test_crash(const char *point, const char *file) {
+    static test_point t, ts;
+    if (test_point_hit(&ts, "NMZS_TEST_STOP", point) && g_stop_flag) { /* a clean stop asked there, as SIGTERM */
+        *g_stop_flag = 1;
+        /* the caller waits here while the server's main loop sees it and interrupts the running jobs, so that the
+         * stop comes at this point, not some batches later (a short test job could end first) */
+#if defined(_WIN32)
+        Sleep(3000);
+#else
+        {
+            struct timespec ts3 = {3, 0};
+            nanosleep(&ts3, NULL);
+        }
+#endif
+        return;
+    }
+    if (!test_point_hit(&t, "NMZS_TEST_CRASH", point)) return;
+    if (file) {
+        size_t n = strlen(point);
+        if (n > 8 && !strcmp(point + n - 8, "_partial")) {
+            long long size = plat_file_size(file);
+#if defined(_WIN32)
+            wchar_t *w = wpath(file);
+            int fd = w ? _wopen(w, _O_RDWR | _O_BINARY) : -1;
+            free(w);
+            if (fd >= 0) {
+                _chsize_s(fd, size / 2);
+                _close(fd);
+            }
+#else
+            if (truncate(file, (off_t)(size / 2))) { /* (as far as it goes) */
+            }
+#endif
+        }
+    }
+    fflush(NULL);
+    _exit(137);
+}
+
+/* the temporary files a write left when the process ended in its middle (2.3.0), in dir: plat_write_file's
+ * (NAME.PID.K.tmp) and the model store's (.NAME.HEX.tmp). At start-up, before anything writes: the count removed */
+typedef struct stale {
+    const char *dir;
+    int n;
+} stale;
+
+static int digits_between(const char *s, const char *end) { /* s .. end: one or more digits */
+    if (s >= end) return 0;
+    for (; s < end; s++)
+        if (*s < '0' || *s > '9') return 0;
+    return 1;
+}
+
+static void stale_one(const char *name, void *ud) {
+    stale *st = (stale *)ud;
+    size_t n = strlen(name);
+    const char *end = name + n - 4, *b, *a; /* ".tmp" */
+    int ours = 0;
+    char path[1100];
+    if (n < 6) return;
+    if (name[0] == '.') ours = 1; /* the store's */
+    else { /* NAME.PID.K.tmp */
+        for (b = end - 1; b > name && *b != '.'; b--) {
+        }
+        for (a = b - 1; a > name && *a != '.'; a--) {
+        }
+        ours = a > name && digits_between(b + 1, end) && digits_between(a + 1, b);
+    }
+    if (ours && !plat_join(path, sizeof path, st->dir, name) && !plat_remove(path)) st->n++;
+}
+
+int plat_remove_stale_tmp(const char *dir) {
+    stale st;
+    st.dir = dir;
+    st.n = 0;
+    plat_list_dir(dir, ".tmp", stale_one, &st);
+    return st.n;
+}
+
 int plat_write_file(const char *path, const void *p, size_t n) {
     char tmp[1100];
     FILE *f;
@@ -711,7 +904,21 @@ int plat_write_file(const char *path, const void *p, size_t n) {
         plat_remove(tmp);
         return -1;
     }
-    if (fflush(f) || fclose(f)) {
+    if (fflush(f)) {
+        fclose(f);
+        plat_remove(tmp);
+        return -1;
+    }
+#if defined(_WIN32)
+    if (g_sync && _commit(_fileno(f))) { /* on the disk before it replaces the old file (sync_writes) */
+#else
+    if (g_sync && fsync(fileno(f))) {
+#endif
+        fclose(f);
+        plat_remove(tmp);
+        return -1;
+    }
+    if (fclose(f)) {
         plat_remove(tmp);
         return -1;
     }
@@ -719,6 +926,7 @@ int plat_write_file(const char *path, const void *p, size_t n) {
         plat_remove(tmp);
         return -1;
     }
+    (void)plat_sync_parent(path); /* the rename on the disk too (sync_writes) */
     return 0;
 }
 
@@ -946,8 +1154,6 @@ int plat_is_root(void) {
     return geteuid() == 0;
 #endif
 }
-
-static volatile int *g_stop_flag;
 
 #if defined(_WIN32)
 static BOOL WINAPI on_console(DWORD type) {

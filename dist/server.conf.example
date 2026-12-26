@@ -194,6 +194,12 @@ cache_dir = ""
 # 0..10000000
 dataset_cache_mb = 1024
 
+# Each file the server writes (models, checkpoints, jobs, metadata) is flushed to the disk
+# before it replaces the old one, so a power cut or a crash of the system leaves the old file
+# or the new one, never an empty or a torn one. Off: faster writes, safe against a crash of
+# the server alone.
+sync_writes = true
+
 # Directories whose files may be registered as datasets by path (separated by ;); empty = none.
 dataset_roots = ""
 
@@ -263,6 +269,12 @@ checkpoint_every = 0
 # (checkpoint_minutes); 0 = never. The default, 30, costs one model write per half hour.
 # 0..100000
 checkpoint_minutes = 30
+
+# ... and every N mini-batches, when the request does not say (checkpoint_batches); 0 = never.
+# A checkpoint holds the job, its epoch and its mini-batch with the weights, in one file: after
+# a crash the job goes on from it as if it had not stopped.
+# 0..1000000000
+checkpoint_batches = 0
 
 # A training request that asks for it (split; `train` does for one large file or a folder) is cut
 # into parts of at most this many MiB, trained one after the other as the stages of a plan: data

@@ -3441,6 +3441,331 @@ static void t_train_resume(void) {
     nmzp_val_free(v);
 }
 
+/* 2.3.0: a plan of 4 stages (one epoch of 10 mini-batches each, a checkpoint every 3), the server killed at each
+ * point of a checkpoint's write and of a stage's final save in stage 2, then started again: the stage goes on from
+ * the checkpoint the file holds (or ends with the result it saved), the rest of the plan runs, and the model at
+ * the end is the uninterrupted run's, bit for bit, with every stage's loss and accuracy */
+typedef struct crash_case {
+    const char *point; /* NMZS_TEST_CRASH */
+    const char *log;   /* what stage 2 says after the restart */
+} crash_case;
+
+static const crash_case k_crash[] = {
+    {"ckpt_begin:5", "epoch 1 after mini-batch 3 of 10"},   /* stage 2's second checkpoint, before it is written */
+    {"ckpt_partial:5", "epoch 1 after mini-batch 3 of 10"}, /* its file torn in the middle, not in place */
+    {"ckpt_tmp:5", "epoch 1 after mini-batch 3 of 10"},     /* written whole, not in place */
+    {"ckpt_renamed:5", "epoch 1 after mini-batch 6 of 10"}, /* in place, its metadata not yet written */
+    {"ckpt_meta:5", "epoch 1 after mini-batch 6 of 10"},    /* the job's file not yet written */
+    {"ckpt_end:5", "epoch 1 after mini-batch 6 of 10"},     /* all written */
+    {"ckpt_tmp:4", "is not this job's: it runs from the start"}, /* the first: the checkpoint is stage 1's */
+    {"ckpt_renamed:4", "epoch 1 after mini-batch 3 of 10"},       /* ... over stage 1's, its metadata stage 1's */
+    {"final_partial:2", "epoch 1 after mini-batch 9 of 10"},      /* the stage's result, torn */
+    {"final_tmp:2", "epoch 1 after mini-batch 9 of 10"},
+    {"final_renamed:2", "holds its result"}, /* the result in place, its metadata not yet written */
+    {"final_end:2", "holds its result"},     /* the metadata too, not the job's end */
+};
+
+/* the model's file as the run left it, without its program data (the job's id differs from run to run) */
+static int normalized_model(const char *name, const char *out) {
+    nmzp_buf file;
+    nmzp_val *head = NULL;
+    char p[1100];
+    FILE *f;
+    nmz_net *net = NULL;
+    int ok = 0;
+    nmzp_buf_init(&file);
+    if (download_to(name, 1, &file, &head) == 0) {
+        path_in(p, sizeof p, "it-norm.nmz");
+        if ((f = fopen(p, "wb")) != NULL) {
+            fwrite(file.data, 1, file.len, f);
+            fclose(f);
+        }
+        ok = nmz_net_load(&net, p) == NMZ_OK && nmz_net_app_data(net) && nmz_net_set_app_data(net, NULL) == NMZ_OK &&
+             nmz_net_save(net, out) == NMZ_OK;
+        nmz_net_free(net);
+        remove(p);
+    }
+    nmzp_val_free(head);
+    nmzp_buf_free(&file);
+    return ok;
+}
+
+static int same_file(const char *a, const char *b) {
+    size_t na = 0, nb = 0;
+    char *ta = plat_read_file(a, (size_t)64 << 20, &na), *tb = plat_read_file(b, (size_t)64 << 20, &nb);
+    int same = ta && tb && na == nb && !memcmp(ta, tb, na);
+    free(ta);
+    free(tb);
+    return same;
+}
+
+/* the device the crash tests train on: NMZS_IT_DEVICE (cuda for the GPU round), else cpu */
+static const char *crash_device(void) {
+    const char *d = getenv("NMZS_IT_DEVICE");
+    return d && *d ? d : "cpu";
+}
+
+/* submits the plan on model, its 4 jobs' ids into id */
+static int crash_plan(const char *model, char id[4][24]) {
+    static const char *const args[] = {"--epochs", "1", "--batch", "5", NULL};
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    const nmzp_val *jobs;
+    req r;
+    int k, ok;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", "it-crash");
+    nmzp_mw_kstr(&r.w, "device", crash_device());
+    nmzp_mw_kbool(&r.w, "split", 1);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; args[k]; k++) nmzp_mw_str(&r.w, args[k]);
+    nmzp_mw_end_arr(&r.w);
+    if (call(g_admin, &r, &v, &e)) return 0;
+    jobs = nmzp_get(v, "jobs");
+    ok = jobs && jobs->n == 4;
+    for (k = 0; ok && k < 4; k++) snprintf(id[k], 24, "%.23s", str_or(nmzp_at(jobs, (size_t)k), "id", ""));
+    nmzp_val_free(v);
+    return ok;
+}
+
+typedef struct stage_result {
+    char state[16];
+    double loss, acc;
+    long long epochs;
+} stage_result;
+
+static void crash_results(char id[4][24], stage_result *out) {
+    int k;
+    for (k = 0; k < 4; k++) {
+        nmzp_val *v = job_end(id[k]);
+        const nmzp_val *res = nmzp_get(v, "result");
+        snprintf(out[k].state, sizeof out[k].state, "%s", v ? str_or(v, "state", "?") : "gone");
+        out[k].loss = out[k].acc = NAN;
+        out[k].epochs = -1;
+        nmzp_get_num(res, "loss", &out[k].loss);
+        nmzp_get_num(res, "accuracy", &out[k].acc);
+        nmzp_get_int(res, "epochs", &out[k].epochs);
+        nmzp_val_free(v);
+    }
+}
+
+static void t_crash_resume(void) {
+    char csv[200 * 8 + 16], ref_path[1100], got_path[1100], id[4][24], name[64];
+    stage_result ref[4], got[4];
+    size_t n = 0, c;
+    int k, ok;
+    req r;
+    proc_stop(&g_proc);
+    CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "the server starts with a checkpoint every 3 mini-batches");
+    n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
+    for (k = 0; k < 200; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-crash", "csv", csv, n, NULL), "ok"), "upload it-crash (200 rows)");
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-crash-base");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_str(&r.w, "16:relu");
+    nmzp_mw_str(&r.w, "16:dropout:rate=0.2");
+    nmzp_mw_str(&r.w, "1:sigmoid");
+    nmzp_mw_str(&r.w, "--seed");
+    nmzp_mw_str(&r.w, "5");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "create it-crash-base");
+    /* the run without a stop */
+    begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", "it-crash-base");
+    nmzp_mw_kstr(&r.w, "new_name", "it-crash-ref");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "copy it-crash-ref");
+    ok = crash_plan("it-crash-ref", id);
+    CHECK(ok, "the plan of 4 stages, without a stop");
+    if (!ok) return;
+    crash_results(id, ref);
+    for (k = 0; k < 4; k++)
+        CHECK(!strcmp(ref[k].state, "succeeded") && ref[k].epochs == 1, "uninterrupted stage %d: %s", k + 1, ref[k].state);
+    path_in(ref_path, sizeof ref_path, "it-crash-ref.nmz");
+    CHECK(normalized_model("it-crash-ref", ref_path), "the uninterrupted run's model");
+    path_in(got_path, sizeof got_path, "it-crash-got.nmz");
+    for (c = 0; c < sizeof k_crash / sizeof k_crash[0]; c++) {
+        const crash_case *cc = &k_crash[c];
+        int code = 0, gone, same = 0, k2;
+        snprintf(name, sizeof name, "it-crash-%u", (unsigned)c);
+        begin(&r, "models.copy");
+        nmzp_mw_kstr(&r.w, "name", "it-crash-base");
+        nmzp_mw_kstr(&r.w, "new_name", name);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "copy %s", name);
+        proc_stop(&g_proc);
+        plat_setenv("NMZS_TEST_CRASH", cc->point);
+        CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "%s: the server starts", cc->point);
+        plat_setenv("NMZS_TEST_CRASH", "");
+        ok = crash_plan(name, id);
+        CHECK(ok, "%s: the plan", cc->point);
+        gone = proc_wait(&g_proc, 120000, &code) == 0;
+        CHECK(gone, "%s: the server ended at that point", cc->point);
+        if (!gone) proc_kill(&g_proc);
+        CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "%s: the server starts again", cc->point);
+        if (!ok) continue;
+        crash_results(id, got);
+        for (k2 = 0; k2 < 4; k2++)
+            CHECK(!strcmp(got[k2].state, "succeeded") && got[k2].epochs == 1 && got[k2].loss == ref[k2].loss &&
+                      got[k2].acc == ref[k2].acc,
+                  "%s: stage %d %s, loss %.17g (uninterrupted %.17g), accuracy %.17g (%.17g)", cc->point, k2 + 1,
+                  got[k2].state, got[k2].loss, ref[k2].loss, got[k2].acc, ref[k2].acc);
+        CHECK(log_has(id[1], cc->log), "%s: stage 2 after the restart: \"%s\"", cc->point, cc->log);
+        same = normalized_model(name, got_path) && same_file(ref_path, got_path);
+        CHECK(same, "%s: the model at the plan's end is the uninterrupted run's, bit for bit", cc->point);
+        remove(got_path);
+    }
+    /* a stage that fails in the middle (stage 2's 7th mini-batch, after its checkpoint at 6), with the rest of the
+     * plan behind it: paused with the failure's reason, the rest waiting; jobs.resume runs it again from its
+     * checkpoint, and the plan ends as the uninterrupted run did */
+    {
+        const char *rid[2] = {"it-crash-fail", "it-crash-cancel"};
+        int run;
+        for (run = 0; run < 2; run++) {
+            int paused = 0, p = 0;
+            char w[900] = "";
+            nmzp_val *v = NULL;
+            nmzp_error e;
+            begin(&r, "models.copy");
+            nmzp_mw_kstr(&r.w, "name", "it-crash-base");
+            nmzp_mw_kstr(&r.w, "new_name", rid[run]);
+            CHECK(!strcmp(result(g_admin, &r), "ok"), "copy %s", rid[run]);
+            proc_stop(&g_proc);
+            plat_setenv("NMZS_TEST_FAIL", "train_batch:17");
+            CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "the server starts, to fail stage 2");
+            plat_setenv("NMZS_TEST_FAIL", "");
+            ok = crash_plan(rid[run], id);
+            CHECK(ok, "the plan that fails in stage 2");
+            if (!ok) continue;
+            v = job_end(id[0]);
+            nmzp_val_free(v);
+            for (k = 0; k < 600 && !paused; k++) {
+                v = get("jobs.status", "id", id[1]);
+                p = 0;
+                nmzp_get_bool(v, "paused", &p);
+                if (p && !strcmp(str_or(v, "state", ""), "queued") && strstr(str_or(v, "waiting", ""), "it failed")) {
+                    paused = 1;
+                    snprintf(w, sizeof w, "%s", str_or(v, "waiting", ""));
+                }
+                nmzp_val_free(v);
+                if (!paused) nmzp_sleep_ms(100);
+            }
+            CHECK(paused && strstr(w, "NMZS_TEST_FAIL") && strstr(w, "jobs resume") && strstr(w, "jobs cancel"),
+                  "stage 2 failed: paused, with the failure's reason: %s", paused ? w : "(it did not)");
+            CHECK(log_has(id[1], "it failed: paused"), "the log says stage 2 failed and is paused");
+            for (k = 2; k < 4; k++) {
+                v = get("jobs.status", "id", id[k]);
+                CHECK(v && !strcmp(str_or(v, "state", ""), "queued") && strstr(str_or(v, "waiting", ""), id[k - 1]),
+                      "stage %d waits behind stage %d, not cancelled: %s (%s)", k + 1, k, str_or(v, "state", "?"),
+                      str_or(v, "waiting", ""));
+                nmzp_val_free(v);
+            }
+            if (!paused) continue;
+            begin(&r, run ? "jobs.cancel" : "jobs.resume");
+            nmzp_mw_kstr(&r.w, "id", id[1]);
+            v = NULL;
+            CHECK(call(g_admin, &r, &v, &e) == 0, "%s stage 2: %s", run ? "cancel" : "resume", e.message);
+            nmzp_val_free(v);
+            crash_results(id, got);
+            for (k = 0; k < 4; k++) {
+                const int want_ok = !run || k == 0;
+                CHECK(!strcmp(got[k].state, want_ok ? "succeeded" : "cancelled") &&
+                          (!want_ok || (got[k].loss == ref[k].loss && got[k].acc == ref[k].acc)),
+                      "%s stage 2: stage %d %s (loss %.17g, uninterrupted %.17g)", run ? "cancelled" : "resumed", k + 1,
+                      got[k].state, got[k].loss, ref[k].loss);
+            }
+            if (!run) {
+                CHECK(log_has(id[1], "goes on from its checkpoint: epoch 1 after mini-batch 6 of 10"),
+                      "resumed, stage 2 goes on from its checkpoint");
+                CHECK(normalized_model(rid[run], got_path) && same_file(ref_path, got_path),
+                      "the model at the plan's end is the uninterrupted run's, bit for bit");
+                remove(got_path);
+            }
+        }
+        { /* a job with nothing behind it fails as before */
+            char lone[24];
+            nmzp_val *v;
+            proc_stop(&g_proc);
+            plat_setenv("NMZS_TEST_FAIL", "train_batch:2");
+            CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "the server starts, to fail a lone job");
+            plat_setenv("NMZS_TEST_FAIL", "");
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", "it-crash-base");
+            nmzp_mw_kstr(&r.w, "dataset", "it-crash");
+            nmzp_mw_kstr(&r.w, "device", "cpu");
+            nmzp_mw_key(&r.w, "args");
+            nmzp_mw_arr(&r.w);
+            nmzp_mw_str(&r.w, "--epochs");
+            nmzp_mw_str(&r.w, "1");
+            nmzp_mw_end_arr(&r.w);
+            submit_req(&r, lone, sizeof lone, "a lone job");
+            v = job_end(lone);
+            CHECK(v && !strcmp(str_or(v, "state", ""), "failed") && strstr(str_err(v), "NMZS_TEST_FAIL"),
+                  "a lone job that fails: failed, as before: %s (%s)", v ? str_or(v, "state", "?") : "gone",
+                  v ? str_err(v) : "");
+            nmzp_val_free(v);
+        }
+    }
+    { /* a clean stop (as before an upgrade) while stage 2 trains, after its second checkpoint, with stages 3 and 4
+       * behind it: they wait for it after the restart (they failed: "model ... is being trained by job ...", in
+       * 2.2.0 too), it goes on from its checkpoint, and the plan ends as the uninterrupted run did */
+        int code = 0;
+        begin(&r, "models.copy");
+        nmzp_mw_kstr(&r.w, "name", "it-crash-base");
+        nmzp_mw_kstr(&r.w, "new_name", "it-crash-stop");
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "copy it-crash-stop");
+        proc_stop(&g_proc);
+        plat_setenv("NMZS_TEST_STOP", "ckpt_end:5");
+        CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "the server starts, to stop in stage 2");
+        plat_setenv("NMZS_TEST_STOP", "");
+        ok = crash_plan("it-crash-stop", id);
+        CHECK(ok, "the plan to stop");
+        CHECK(proc_wait(&g_proc, 120000, &code) == 0, "the server stopped cleanly in stage 2");
+        CHECK(start_server("jobs.checkpoint_batches", "3") == 0, "the server starts after the clean stop");
+        if (ok) {
+            crash_results(id, got);
+            for (k = 0; k < 4; k++)
+                CHECK(!strcmp(got[k].state, "succeeded") && got[k].loss == ref[k].loss && got[k].acc == ref[k].acc,
+                      "a clean stop: stage %d %s, loss %.17g (uninterrupted %.17g)", k + 1, got[k].state, got[k].loss,
+                      ref[k].loss);
+            CHECK(log_has(id[1], "epoch 1 after mini-batch 6 of 10"), "a clean stop: stage 2 goes on from its checkpoint");
+            CHECK(normalized_model("it-crash-stop", got_path) && same_file(ref_path, got_path),
+                  "a clean stop: the model at the plan's end is the uninterrupted run's, bit for bit");
+            remove(got_path);
+        }
+    }
+    { /* a model's file written again with the same bytes (the folder copied, say: a new time): after a restart
+       * the model is described again, as the same version */
+        char mp[1100], ver_name[80];
+        long long v0 = 0, v1 = 0;
+        size_t fn = 0;
+        char *bytes;
+        nmzp_val *v = get("models.describe", "name", "it-crash-ref");
+        nmzp_get_int(v, "version", &v0);
+        nmzp_val_free(v);
+        snprintf(ver_name, sizeof ver_name, "models/it-crash-ref.nmz");
+        path_in(mp, sizeof mp, ver_name);
+        proc_stop(&g_proc);
+        nmzp_sleep_ms(20); /* (a later time) */
+        bytes = plat_read_file(mp, (size_t)64 << 20, &fn);
+        CHECK(bytes && plat_write_file(mp, bytes, fn) == 0, "the model's file written again, the same bytes");
+        free(bytes);
+        CHECK(start_server(NULL, NULL) == 0, "the server starts after the copy");
+        v = get("models.describe", "name", "it-crash-ref");
+        nmzp_get_int(v, "version", &v1);
+        nmzp_val_free(v);
+        CHECK(v0 >= 1 && v1 == v0, "a copied model keeps its version: %lld, then %lld", v0, v1);
+        CHECK(log_has("it-crash-ref", "described afresh, the same version"), "the log says it was described again");
+    }
+    remove(ref_path);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+}
+
 static void t_structure(void) {
     nmzp_buf full, st, vals;
     nmzp_val *head = NULL;
@@ -5307,12 +5632,14 @@ static void t_gpu_stages(void) {
 
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
+    const char *only = NULL;
     char tokens[1100];
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--server") && i + 1 < argc) snprintf(g_server, sizeof g_server, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--conformance") && i + 1 < argc) snprintf(g_conf, sizeof g_conf, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) snprintf(g_dir, sizeof g_dir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--gpu")) gpu = 1;
+        else if (!strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i]; /* (2.3.0) one test, to look at */
     }
     if (!g_server[0] || !g_dir[0]) {
         fprintf(stderr, "usage: server_it --server PATH [--conformance PATH] --dir DIR [--gpu]\n");
@@ -5380,6 +5707,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("server on port %d\n", g_port);
+    if (only) { /* (2.3.0) one test that needs nothing before it */
+        if (!strcmp(only, "crash_resume")) t_crash_resume();
+        else fprintf(stderr, "--only: crash_resume (no other)\n"), g_fails++;
+        proc_stop(&g_proc);
+        printf("%d checks, %d failed\n", g_checks, g_fails);
+        return g_fails ? 1 : 0;
+    }
     if (gpu) {
         rc = t_gpu();
         if (rc != 77) {
@@ -5457,6 +5791,7 @@ int main(int argc, char **argv) {
     t_plans();
     t_one_epoch();
     t_train_resume();
+    t_crash_resume();
     t_model_ops();
     t_token_model();
     t_text_rows();

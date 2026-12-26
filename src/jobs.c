@@ -558,7 +558,36 @@ void finish(job *j, int state) { /* lock held */
     }
 }
 
+static void resume_point(job *j);
+
+/* (2.3.0) a training job that failed with later training jobs waiting behind it on its model (the rest of its
+ * plan): paused with the failure as its reason, so that they wait as they are and one failure does not lose the
+ * plan. `jobs resume` runs it again, from its last checkpoint when it has one (or ends it with its result, when
+ * that was saved before it failed); `jobs cancel` cancels it and them. A job being cancelled, or with nothing
+ * behind it, fails as before. 1: paused (lock held) */
+static int pause_failed(job *j, const api_error *e) {
+    if (strcmp(j->type[0] ? j->type : "train", "train") || j->cancel || !model_train_after(j)) return 0;
+    j->state = J_QUEUED;
+    j->paused = 1;
+    j->started = 0;
+    j->restarted = 1; /* its model's file may hold its result already: the run again then ends with it */
+    j->has_result = 0;
+    j->err_code[0] = j->err_msg[0] = '\0';
+    snprintf(j->refused, sizeof j->refused, "it failed (%s): %.540s", api_error_name(e), e->message);
+    snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` cancels it "
+             "and the jobs after it)", j->refused, j->id, j->id);
+    resume_point(j); /* from its checkpoint, when it has one */
+    log_line(LOG_WARN, "job", "id=%s message=%s code=%s reason=%s resume_epoch=%d", j->id,
+             log_quote("it failed: paused, and the jobs after it on its model wait (`jobs resume` runs it again, "
+                       "`jobs cancel` cancels it and them)"),
+             api_error_name(e), log_quote(e->message), j->resume_epoch);
+    push_state(j, "state");
+    plat_cond_broadcast(&g_work);
+    return 1;
+}
+
 void fail_job(job *j, const api_error *e) { /* lock held */
+    if (pause_failed(j, e)) return;
     snprintf(j->err_code, sizeof j->err_code, "%s", api_error_name(e));
     snprintf(j->err_msg, sizeof j->err_msg, "%s", e->message);
     finish(j, J_FAILED);
@@ -686,8 +715,9 @@ static job *next_job(void) {
         if (j->state != J_QUEUED) continue;
         j->waiting[0] = '\0';
         if (j->paused) {
-            if (j->refused[0]) /* paused by the server: refused for memory */
-                snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again)", j->refused, j->id);
+            if (j->refused[0]) /* paused by the server: refused for memory, or it failed (2.3.0) */
+                snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` "
+                         "cancels it and the jobs after it)", j->refused, j->id, j->id);
             else
                 snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
             continue;
@@ -866,6 +896,7 @@ static void load_job(const char *file, void *ud) {
     N(ckpt_every, "checkpoint_every", int);
     N(ckpt_epoch, "checkpoint_epoch", int);
     N(ckpt_minutes, "checkpoint_minutes", int);
+    N(ckpt_batches, "checkpoint_batches", int); /* (2.3.0; absent: 0) */
     N(ckpt_batch, "checkpoint_batch", int);
     N(resumes, "resumes", int);
     N(resume_epoch, "resume_epoch", int);
@@ -910,6 +941,9 @@ static void load_job(const char *file, void *ud) {
         b = 0;
         nmzp_json_get_bool(o, "paused", &b); /* (written since jobs.pause, read since 2.3.0: a restart kept no pause) */
         j->paused = b;
+        b = 0;
+        nmzp_json_get_bool(o, "restarted", &b); /* (2.3.0; absent: false) */
+        j->restarted = b;
     }
     j->loss = nmzp_json_get_num(o, "loss", &d) ? d : NAN;
     j->acc = nmzp_json_get_num(o, "accuracy", &d) ? d : NAN;
@@ -930,10 +964,11 @@ static void load_job(const char *file, void *ud) {
         int b;
         j->has_result = 1;
         if (nmzp_json_get_num(r, "epochs", &d)) j->res.epochs = (int)d;
-        j->res.loss = nmzp_json_get_num(r, "loss", &d) ? (float)d : NAN;
-        j->res.accuracy = nmzp_json_get_num(r, "accuracy", &d) ? (float)d : NAN;
-        j->res.val_loss = nmzp_json_get_num(r, "val_loss", &d) ? (float)d : NAN;
-        j->res.val_accuracy = nmzp_json_get_num(r, "val_accuracy", &d) ? (float)d : NAN;
+        /* (as written: 17 digits since 2.3.0, 9 before; no longer rounded to a float here) */
+        j->res.loss = nmzp_json_get_num(r, "loss", &d) ? d : NAN;
+        j->res.accuracy = nmzp_json_get_num(r, "accuracy", &d) ? d : NAN;
+        j->res.val_loss = nmzp_json_get_num(r, "val_loss", &d) ? d : NAN;
+        j->res.val_accuracy = nmzp_json_get_num(r, "val_accuracy", &d) ? d : NAN;
         j->res.psnr = nmzp_json_get_num(r, "psnr", &d) ? d : NAN;
         j->res.val_psnr = nmzp_json_get_num(r, "val_psnr", &d) ? d : NAN;
         if (nmzp_json_get_bool(r, "converged", &b)) j->res.converged = b;
@@ -1061,7 +1096,12 @@ static const char *resume_unsafe(const job *j) {
     if (!g_srv.cfg.resume_interrupted) return "[jobs] resume_interrupted is off";
     if (j->cancel) return "it was being cancelled";
     if (store_model_version(j->project, j->model, &version)) return "its model is gone";
-    if (j->model_version && version != j->model_version) return "its model changed since it started";
+    if (j->model_version && version != j->model_version) { /* changed by this job itself: its result, saved before a
+                                                              * crash (2.3.0); the run finds it in the file */
+        char who[24] = "";
+        if (!WORKING(j) || strcmp(j->type, "train") || store_model_job(j->project, j->model, who) || strcmp(who, j->id))
+            return "its model changed since it started";
+    }
     if ((j->n_sets ? sets_sha(j->project, j->sets, j->n_sets, sha) : store_dataset_sha(j->project, j->dataset, sha)) ||
         (j->dataset_sha[0] && strcmp(sha, j->dataset_sha)))
         return j->n_sets > 1 ? "one of its datasets changed or is gone" : "its dataset changed or is gone";
@@ -1078,8 +1118,7 @@ static const char *resume_unsafe(const job *j) {
 static void resume_point(job *j) {
     char ver[100], who[24] = "";
     snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
-    if (strcmp(j->type, "train") || j->ckpt_epoch < 1 || strlen(ver) > 64 || store_model_job(j->project, ver, who) ||
-        strcmp(who, j->id)) {
+    if (strcmp(j->type, "train") || strlen(ver) > 64 || store_model_job(j->project, ver, who)) { /* none */
         j->resume_epoch = 0;
         j->resume_batch = 0;
         j->epoch = j->batch = 0;
@@ -1087,7 +1126,17 @@ static void resume_point(job *j) {
         drop_samples(j);
         return;
     }
-    if (j->batches > 0 && j->ckpt_batch >= j->batches && j->ckpt_epoch < j->epochs) {
+    if (j->ckpt_epoch < 1 || strcmp(who, j->id)) { /* (2.3.0) a checkpoint its job file does not name (written just
+                                                    * before a crash, its metadata or the job file not yet): the file
+                                                    * says whose it is and where (run_job); a file of before 2.3.0
+                                                    * says neither, and the job runs from the start */
+        j->resume_epoch = 1;
+        j->resume_batch = -1;
+        j->epoch = j->batch = 0;
+        j->batches_done = 0;
+        drop_samples(j);
+        return;
+    } else if (j->batches > 0 && j->ckpt_batch >= j->batches && j->ckpt_epoch < j->epochs) {
         j->resume_epoch = j->ckpt_epoch + 1;
         j->resume_batch = 0;
     } else { /* within its epoch (the last epoch, whole: measured, then saved) */
@@ -1122,9 +1171,11 @@ static void restore(void) { /* lock held: the state of each job after a restart 
         memset(&e, 0, sizeof e);
         if (WORKING(j) || (j->state == J_INTERRUPTED && j->pending_resume)) { /* a crash, or a stop */
             const char *why = resume_unsafe(j);
+            if (WORKING(j) && !strcmp(j->type, "train")) j->restarted = 1; /* a crash: its result may be saved (2.3.0) */
             j->pending_resume = 0;
             if (!why && !hold(j, &e)) {
                 j->state = J_QUEUED;
+                j->resumes_now = 1; /* (not counted again as waiting below) */
                 j->attempt++;
                 j->started = 0;
                 resume_point(j);
@@ -1141,11 +1192,20 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                 push_state(j, "state");
                 interrupted++;
             }
-        } else if (WAITING(j)) { /* queued, or held for room in the queue: each stays as it was */
+        }
+    }
+    /* then the waiting jobs (2.3.0: after every resumed one is queued again, so that a job queued behind a stage
+     * stopped by a clean stop, newer in the list and seen first, finds it ahead of it and waits, instead of
+     * failing with "model ... is being trained by job ...") */
+    for (j = g_jobs; j; j = j->next) {
+        api_error e;
+        memset(&e, 0, sizeof e);
+        if (WAITING(j) && !j->resumes_now) { /* queued, or held: each stays as it was */
             if (hold(j, &e)) fail_job(j, &e);
             else if (j->state == J_HELD) held++;
             else queued++;
         }
+        j->resumes_now = 0;
     }
     if (held) { /* room the restart left (a raised queue_size, jobs that will not run again) goes to the held jobs
                  * now, oldest first, before any worker or request looks */
@@ -1168,6 +1228,10 @@ int jobs_start(char *err, size_t errn) {
         return -1;
     }
     plat_lock(&g_mu);
+    {
+        int n = plat_remove_stale_tmp(g_srv.cfg.jobs_dir); /* (2.3.0) writes a crash cut short */
+        if (n) log_line(LOG_INFO, "start", "message=%s files=%d", log_quote("removed the temporary files of writes cut short"), n);
+    }
     plat_list_dir(g_srv.cfg.jobs_dir, ".batch.json", load_batch, NULL);
     plat_list_dir(g_srv.cfg.jobs_dir, ".json", load_job, NULL);
     sort_lists();
@@ -1558,6 +1622,10 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         if (nmzp_get(req, "checkpoint_minutes") &&
             (!train || !nmzp_get_int(req, "checkpoint_minutes", &ce) || ce < 0 || ce > 100000))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_minutes\" is for jobs.train: an int, 0..100000 minutes");
+        if (nmzp_get(req, "checkpoint_batches") &&
+            (!train || !nmzp_get_int(req, "checkpoint_batches", &ce) || ce < 0 || ce > 1000000000))
+            return api_fail(e, NMZP_E_BAD_REQUEST,
+                            "\"checkpoint_batches\" is for jobs.train: an int, 0..1000000000 mini-batches");
         size_t t;
         if (!nmzp_is_nil(tv)) {
             if (tv->type != NMZP_ARRAY || tv->n > 4)
@@ -1730,6 +1798,8 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         j->ckpt_every = train ? (nmzp_get_int(req, "checkpoint_every", &ce) ? (int)ce : g_srv.cfg.checkpoint_every) : 0;
         j->ckpt_minutes =
             train ? (nmzp_get_int(req, "checkpoint_minutes", &ce) ? (int)ce : g_srv.cfg.checkpoint_minutes) : 0;
+        j->ckpt_batches =
+            train ? (nmzp_get_int(req, "checkpoint_batches", &ce) ? (int)ce : g_srv.cfg.checkpoint_batches) : 0;
     }
     {
         int state;
@@ -1998,6 +2068,7 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         j->has_result = 0;
         j->retry_alone = 0;
         j->refused[0] = '\0';
+        j->restarted = 0; /* (2.3.0) from the start, whatever its model's file holds */
         j->output_model[0] = j->err_code[0] = j->err_msg[0] = j->device[0] = '\0';
         j->vloss = j->vacc = j->acc = NAN;
         if (!store_model_version(j->project, j->model, &version)) j->model_version = version;

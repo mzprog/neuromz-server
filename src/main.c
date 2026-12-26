@@ -143,6 +143,7 @@ int server_run(int service_mode) {
         fprintf(stderr, "error: %s\n", err);
         return 2;
     }
+    plat_set_sync(g_srv.cfg.sync_writes); /* (2.3.0) before anything is written */
     if (service_mode && !g_srv.cfg.log_file[0]) { /* a service has no console: log next to the state */
         char st[CFG_PATH];
         config_state_dir(st, sizeof st);

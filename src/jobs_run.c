@@ -45,32 +45,42 @@ static int health_now(job *j, int epoch) {
 }
 
 /* MODEL@checkpoint, a read-only version others read while this job trains on: the net as it is now, at batch
- * at_batch of epoch `epoch` (all of its batches: its end). Outside the lock; a failed save is logged and training
- * goes on */
-static void checkpoint(job *j, int epoch, int at_batch) {
-    char ver[100];
+ * at_batch of epoch `epoch` (n_batches: its end). The file holds where it is, with the weights (2.3.0): the job,
+ * the epoch and the mini-batch as its program data ({"job", "epoch", "batch", "batches"}), and inside an epoch
+ * the library's own resume state, so a crash at any point of the write leaves the old checkpoint or the new one,
+ * each with its own position. Outside the lock; a failed save is logged and training goes on */
+static void checkpoint(job *j, nmz_net *net, int epoch, long at_batch, int n_batches) {
+    char ver[100], app[200];
     int created = 0;
     api_error ce;
-    if (!j->run_net || !j->run_owner) return;
+    if (!net || !j->run_owner) return;
     memset(&ce, 0, sizeof ce);
     snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
+    plat_test_crash("ckpt_begin", NULL);
+    snprintf(app, sizeof app, "{\"job\":\"%s\",\"epoch\":%d,\"batch\":%ld,\"batches\":%d}", j->id, epoch, at_batch,
+             n_batches);
+    nmz_net_set_app_data(net, app);
     if (strlen(ver) <= 64 &&
-        !store_put_model(j->project, ver, j->run_owner, "server", j->run_net, 1, NULL, NULL, &created, &ce)) {
+        !store_put_model(j->project, ver, j->run_owner, "server", net, 1, NULL, NULL, &created, &ce)) {
         store_model_set_job(j->project, ver, j->id);
+        plat_test_crash("ckpt_meta", NULL);
         plat_lock(&g_mu);
         j->ckpt_epoch = epoch;
-        j->ckpt_batch = at_batch;
+        j->ckpt_batch = (int)at_batch;
         j->ckpt_t = nmzp_clock();
+        j->ckpt_at = j->batches_done;
         push_state(j, "state");
         plat_unlock(&g_mu);
+        plat_test_crash("ckpt_end", NULL);
     } else {
         log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(ce.message[0] ? ce.message : "the checkpoint was not saved"));
     }
 }
 
-/* checkpoint_minutes since the last checkpoint (or the start of the training) */
+/* checkpoint_minutes, or checkpoint_batches mini-batches, since the last checkpoint (or the start of the training) */
 static int checkpoint_due(const job *j) {
-    return j->ckpt_minutes > 0 && nmzp_clock() - j->ckpt_t >= j->ckpt_minutes * 60.0;
+    return (j->ckpt_minutes > 0 && nmzp_clock() - j->ckpt_t >= j->ckpt_minutes * 60.0) ||
+           (j->ckpt_batches > 0 && j->batches_done - j->ckpt_at >= j->ckpt_batches);
 }
 
 /* --sample: the model's continuation of the prime now (between epochs: the training's graphs are recorded again at the
@@ -169,8 +179,10 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     stop = j->cancel || j->interrupt || g_stopping;
     plat_unlock(&g_mu);
     nmzp_buf_free(&b);
-    if (!stop && ((j->ckpt_every > 0 && info->epoch % j->ckpt_every == 0) || checkpoint_due(j)))
-        checkpoint(j, info->epoch, j->batches);
+    /* every ckpt_every epochs, the last one too (as protocol 1.2 says: the checkpoint stays after the job); by the
+     * clock or the mini-batches not after the last epoch (2.3.0), where the job's own save comes next */
+    if (!stop && ((j->ckpt_every > 0 && info->epoch % j->ckpt_every == 0) || (info->epoch < j->epochs && checkpoint_due(j))))
+        checkpoint(j, j->run_net, info->epoch, j->batches, j->batches);
     if (!stop && !j->stage_n && j->run_net) make_sample(j, j->run_net, info->epoch); /* plain training: each epoch's */
     return stop;
 }
@@ -187,12 +199,26 @@ static int on_batch(const nmz_batch_info *info, void *ud) {
     j->batch_seq++;
     set_phase(j, "training");
     stop = j->cancel || j->interrupt || g_stopping;
+    if (!stop && plat_test_fail("train_batch")) stop = j->test_failed = 1; /* (tests: a failure in the middle) */
     plat_unlock(&g_mu);
     if (j->batch_seq % 8 == 0) plat_cond_broadcast(&g_events); /* live batch events: a few per second at most */
-    if (!stop && checkpoint_due(j) && info->batch < info->n_batches) /* (an epoch's last: at its end, measured) */
-        checkpoint(j, info->epoch, info->batch);
+    /* (2.3.0) asked of the library, which takes it at the update's end with nothing queued (on_checkpoint): the
+     * weights then hold exactly the batches it says. An epoch's last: at its end, measured */
+    if (!stop && checkpoint_due(j) && info->batch < info->n_batches && j->run_net)
+        nmz_train_checkpoint_request(j->run_net);
     if (!stop && j->run_pf && prefetch_due(j->run_pf, nmzp_clock())) /* the next stage, submitted since */
         prefetch_next(j, j->run_pf);
+    return stop;
+}
+
+/* the checkpoint asked for, now (2.3.0) */
+static int on_checkpoint(const nmz_checkpoint_info *ci, nmz_net *net, void *ud) {
+    job *j = (job *)ud;
+    int stop;
+    checkpoint(j, net, ci->epoch, ci->batch, ci->n_batches);
+    plat_lock(&g_mu);
+    stop = j->cancel || j->interrupt || g_stopping;
+    plat_unlock(&g_mu);
     return stop;
 }
 
@@ -636,6 +662,144 @@ static void stopped_by_server(job *j) {
     push_state(j, "state");
 }
 
+/* ,"key":value with every digit of a double (null when not finite) */
+static size_t app_num(char *b, size_t n, size_t at, const char *k, double v) {
+    if (at >= n) return at;
+    return at + (size_t)(isfinite(v) ? snprintf(b + at, n - at, ",\"%s\":%.17g", k, v) : snprintf(b + at, n - at, ",\"%s\":null", k));
+}
+
+/* the job and its result, kept with the trained weights in the model's file (2.3.0): after a crash between that
+ * write and the job's end, the restart finds them there (found_result) */
+static void result_app_data(const job *j, nmz_net *net, const nmz_train_result *r) {
+    char app[1400];
+    size_t at = (size_t)snprintf(app, sizeof app, "{\"job\":\"%s\",\"done\":true,\"epochs\":%d,\"best_epoch\":%d", j->id,
+                                 r->epochs, r->best_epoch);
+    at = app_num(app, sizeof app, at, "loss", r->loss);
+    at = app_num(app, sizeof app, at, "accuracy", r->accuracy);
+    at = app_num(app, sizeof app, at, "val_loss", r->val_loss);
+    at = app_num(app, sizeof app, at, "val_accuracy", r->val_accuracy);
+    at = app_num(app, sizeof app, at, "psnr", r->psnr);
+    at = app_num(app, sizeof app, at, "val_psnr", r->val_psnr);
+    if (at < sizeof app)
+        at += (size_t)snprintf(app + at, sizeof app - at,
+                               ",\"converged\":%d,\"stopped\":%d,\"early_stopped\":%d,\"measured_in_training\":%d,"
+                               "\"norm_fit_rows\":%d,\"train_samples\":%d,\"val_samples\":%d,\"val_random\":%d}",
+                               r->converged, r->stopped, r->early_stopped, r->measured_in_training, r->norm_fit_rows,
+                               r->n_train, r->n_val, r->val_random);
+    if (at < sizeof app) nmz_net_set_app_data(net, app);
+}
+
+static double app_get(const nmzp_json *a, const char *k) {
+    double d;
+    return nmzp_json_get_num(a, k, &d) ? d : NAN;
+}
+
+static int app_int(const nmzp_json *a, const char *k) {
+    double d;
+    return nmzp_json_get_num(a, k, &d) ? (int)d : 0;
+}
+
+/* found running at a restart (2.3.0): its model's file (path) already holds its result, written before the stop.
+ * It ends as it did, without training again: its result from the file, its saved version made if the stop came
+ * before it. 1: ended so (lock not held) */
+static int found_result(job *j, const char *path, const user *owner) {
+    nmz_net *net = NULL;
+    nmzp_json *a = NULL;
+    const char *app;
+    api_error le;
+    int done = 0, ok = 0;
+    memset(&le, 0, sizeof le);
+    if (work_load_structure(path, &net, &le)) return 0;
+    app = nmz_net_app_data(net);
+    if (app) a = nmzp_json_parse(app, strlen(app), 8, NULL, 0);
+    if (a && nmzp_json_get_str(a, "job") && !strcmp(nmzp_json_get_str(a, "job"), j->id) &&
+        nmzp_json_get_bool(a, "done", &done) && done) {
+        nmz_train_result r;
+        memset(&r, 0, sizeof r);
+        r.epochs = app_int(a, "epochs");
+        r.best_epoch = app_int(a, "best_epoch");
+        r.loss = app_get(a, "loss");
+        r.accuracy = app_get(a, "accuracy");
+        r.val_loss = app_get(a, "val_loss");
+        r.val_accuracy = app_get(a, "val_accuracy");
+        r.psnr = app_get(a, "psnr");
+        r.val_psnr = app_get(a, "val_psnr");
+        r.converged = app_int(a, "converged");
+        r.stopped = app_int(a, "stopped");
+        r.early_stopped = app_int(a, "early_stopped");
+        r.measured_in_training = app_int(a, "measured_in_training");
+        r.norm_fit_rows = app_int(a, "norm_fit_rows");
+        r.n_train = app_int(a, "train_samples");
+        r.n_val = app_int(a, "val_samples");
+        r.val_random = app_int(a, "val_random");
+        ok = 1;
+        if (j->as[0]) { /* its saved version MODEL@as, unless it was written before the stop */
+            char ver[100], who[24] = "";
+            snprintf(ver, sizeof ver, "%s@%s", j->model, j->as);
+            if (store_model_job(j->project, ver, who) || strcmp(who, j->id)) {
+                nmz_net *full = NULL;
+                int vc = 0;
+                ok = !work_load(path, &full, &le) &&
+                     !store_put_model(j->project, ver, owner, "server", full, 1, NULL, NULL, &vc, &le);
+                if (ok) store_model_set_job(j->project, ver, j->id);
+                nmz_net_free(full);
+            }
+        }
+        if (ok) {
+            plat_lock(&g_mu);
+            j->restarted = 0;
+            j->res = r;
+            j->has_result = 1;
+            j->epoch = r.epochs;
+            snprintf(j->output_model, sizeof j->output_model, "%s", j->model);
+            log_line(LOG_INFO, "job", "id=%s message=%s", j->id,
+                     log_quote("its model's file holds its result, saved before the server stopped: it ends with it, "
+                               "without training again"));
+            finish(j, J_SUCCEEDED);
+            plat_unlock(&g_mu);
+        }
+    }
+    nmzp_json_free(a);
+    nmz_net_free(net);
+    return ok;
+}
+
+/* resumed (resume_epoch > 0): the checkpoint read, net, and where it goes on (2.3.0): the position its file holds,
+ * when this job wrote it (its program data); a checkpoint from before 2.3.0 holds none, and the job's file gives it
+ * (resume_batch >= 0: the checkpoint was this job's). 1: not this job's checkpoint, the job starts again (lock not
+ * held) */
+static int checkpoint_position(job *j, const nmz_net *net) {
+    const char *app = nmz_net_app_data(net);
+    nmzp_json *a = app ? nmzp_json_parse(app, strlen(app), 8, NULL, 0) : NULL;
+    int other = 0;
+    if (!app) {
+        other = j->resume_batch < 0;
+    } else if (!a || !nmzp_json_get_str(a, "job") || strcmp(nmzp_json_get_str(a, "job"), j->id) ||
+               app_int(a, "epoch") < 1) {
+        other = 1;
+    } else {
+        int epoch = app_int(a, "epoch"), batches = app_int(a, "batches");
+        long at = (long)app_get(a, "batch");
+        char msg[200];
+        plat_lock(&g_mu);
+        if (j->resume_batch < 0) j->resumes++; /* (counted here: resume_point left it to the file) */
+        if (at >= batches && epoch < j->epochs) { /* an epoch's end: the next one */
+            j->resume_epoch = epoch + 1;
+            j->resume_batch = 0;
+        } else {
+            j->resume_epoch = epoch;
+            j->resume_batch = at;
+        }
+        j->ckpt_epoch = epoch; /* (as the checkpoint is, if the job's file was not written after it) */
+        j->ckpt_batch = (int)at;
+        plat_unlock(&g_mu);
+        snprintf(msg, sizeof msg, "goes on from its checkpoint: epoch %d after mini-batch %ld of %d", epoch, at, batches);
+        log_line(LOG_INFO, "job", "id=%s message=%s epoch=%d batch=%ld", j->id, log_quote(msg), epoch, at);
+    }
+    nmzp_json_free(a);
+    return other;
+}
+
 /* "1234.5 MiB" */
 static const char *mb_text(size_t bytes, char *buf) {
     snprintf(buf, 32, "%.1f MiB", bytes / 1048576.0);
@@ -757,6 +921,7 @@ void run_job(job *j) {
         nmz_backend_thread_peak_reset(); /* the job's GPU memory peak counts from here */
     }
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
+    if (j->restarted && !strcmp(j->type, "train") && found_result(j, path, &owner)) goto done; /* (2.3.0) */
     if (j->resume_epoch > 0) { /* resumed after a restart: the net of its checkpoint, the run goes on from there */
         char ver[100], cstorage[8];
         long cv;
@@ -785,6 +950,20 @@ void run_job(job *j) {
     }
     nmz_net_free(kept); /* not this version's: the file was replaced since */
     kept = NULL;
+    if (j->resume_epoch > 0 && !from_memory && checkpoint_position(j, net)) { /* not its checkpoint: from the start */
+        log_line(LOG_INFO, "job", "id=%s message=%s", j->id,
+                 log_quote("the model's checkpoint is not this job's: it runs from the start"));
+        nmz_net_free(net);
+        net = NULL;
+        plat_lock(&g_mu);
+        j->resume_epoch = 0;
+        j->resume_batch = 0;
+        j->epoch = j->batch = 0;
+        j->batches_done = 0;
+        plat_unlock(&g_mu);
+        if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
+            goto failed;
+    }
     tm_model = nmzp_clock();
     if (j->cancel) { /* a cancel during the setup ends it here, not after the data are read */
         api_fail(&e, NMZP_E_CANCELLED, "cancelled");
@@ -955,6 +1134,7 @@ void run_job(job *j) {
     o.on_epoch = on_epoch;
     o.on_batch = on_batch;
     o.on_phase = on_phase;
+    o.on_checkpoint = on_checkpoint;
     o.user = j;
     j->eval_s = j->val_s = 0.0;
     o.output_metrics = 1; /* each epoch's AUC of the bce outputs, when there is a validation split */
@@ -963,6 +1143,8 @@ void run_job(job *j) {
     j->run_pf = &pf;
     j->run_owner = &owner;
     j->ckpt_t = nmzp_clock(); /* checkpoint_minutes count from here */
+    j->ckpt_at = j->batches_done; /* ... and checkpoint_batches */
+    j->restarted = 0; /* it trains: its model's file is not its result (found again at the next restart) */
     j->run_ds = parts ? parts[0] : ds; /* the health checks' rows, as the program takes them */
     j->health_rows = o.batch_size > 0 && o.batch_size < 256 ? o.batch_size : 256;
     j->health_every = o.max_epochs >= 10 ? o.max_epochs / 10 : 1;
@@ -1019,6 +1201,11 @@ void run_job(job *j) {
         api_lib_fail(&e, s, "training");
         goto failed;
     }
+    if (j->test_failed) { /* (tests only) as a library error in the middle of the training */
+        j->test_failed = 0;
+        api_fail(&e, NMZP_E_INTERNAL, "a failure the test asked for (NMZS_TEST_FAIL)");
+        goto failed;
+    }
     if (j->interrupt && !j->cancel) { /* the server stops: nothing is written, so it can resume after the restart */
         plat_lock(&g_mu);
         stopped_by_server(j);
@@ -1036,6 +1223,8 @@ void run_job(job *j) {
         plat_lock(&g_mu);
         set_phase(j, "saving");
         plat_unlock(&g_mu);
+        result_app_data(j, net, &res); /* (2.3.0) the job and its result with the weights: a crash after this write
+                                         * finds them there, and the job ends as it did, without training again */
         if (store_put_model(j->project, j->model, &owner, !strcmp(j->save, "server") ? "server" : storage, net, 2, j->id,
                             NULL, &created, &e))
             goto failed;
@@ -1049,6 +1238,7 @@ void run_job(job *j) {
             store_model_set_job(j->project, ver, j->id);
         }
     }
+    plat_test_crash("final_end", NULL); /* (tests: saved, the job's end not yet written) */
     tm_save = nmzp_clock();
     timed = 1;
     if (saved_model) keep_for_next(j, &net);
@@ -1089,7 +1279,8 @@ done:
         j->epoch = j->batch = 0;
         j->batches_done = 0;
         snprintf(j->refused, sizeof j->refused, "%s", refused_why);
-        snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again)", j->refused, j->id);
+        snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` cancels it "
+                 "and the jobs after it)", j->refused, j->id, j->id);
         push_state(j, "state");
         log_line(LOG_WARN, "job", "id=%s message=%s reason=%s", j->id,
                  log_quote("refused for memory: paused, and the jobs after it on its model wait (`jobs resume` runs "
