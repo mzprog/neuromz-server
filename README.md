@@ -16,7 +16,7 @@ a phone keypad). Written in C11 like the library, with no other
 dependencies.
 
 This is neuromz-server 2.2.0, released on 2026-12-21 (2.1.0 was released
-on 2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.2.0-dev` branch).
+on 2026-12-13, 2.0.0 on 2026-12-02; development continues on the `2.3.0-dev` branch).
 
 The NeuroMZ repositories:
 [`neuromz`](https://github.com/mzprog/neuromz) (the library) ·
@@ -98,7 +98,7 @@ running server against the protocol.
 Build options: `-DNMZ_CUDA=ON` (the CUDA module for GPU jobs, written next to
 the server; the server itself is the same file), `-DNMZ_LIBRARY_REF=…` and
 `-DNMZP_REF=…` (the library and the protocol are pinned to full commit SHAs
-on their `2.2.0-dev` branches in `CMakeLists.txt`; another commit, branch or
+on their `2.3.0-dev` branches in `CMakeLists.txt`; another commit, branch or
 tag to try one), `-DNMZ_LOCAL_PATH=../neuromz` and
 `-DNMZP_LOCAL_PATH=../neuromz-protocol` (local checkouts instead),
 `-DNMZS_WERROR=OFF`, `-DNMZS_SANITIZE=ON` (ASan + UBSan, GCC/Clang).
