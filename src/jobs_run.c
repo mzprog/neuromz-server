@@ -1171,14 +1171,14 @@ void run_job(job *j) {
             goto failed;
         }
     }
-    mem0 = nmz_memory_used();
-    nmz_memory_peak_reset();
+    mem0 = nmz_memory_thread_used(); /* this job's own, not the other jobs' that train at the same time */
+    nmz_memory_thread_peak_reset();
     if (n_parts == 1 && !po.shuffle_parts)
         s = nmz_net_train_val(net, ds, vds, &o, &res);
     else
         s = nmz_net_train_parts(net, (const nmz_dataset *const *)parts, n_parts, vds, &o, &po, &res);
     tm_train = nmzp_clock();
-    mem_peak = nmz_memory_peak();
+    mem_peak = nmz_memory_thread_peak();
     plat_lock(&g_mu);
     j->run_net = NULL;
     j->run_pf = NULL;

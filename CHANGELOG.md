@@ -94,6 +94,9 @@ speaks has its own number (protocol 1,
 
 ### Fixed
 
+- With several jobs training at once, each one's `train_host_mb` log line
+  gave the highest host memory of all of them together (one counter for the
+  process). Each job now counts its own.
 - A finished job's loss and accuracy read back after a restart were rounded
   to a float (0.6 came back as 0.600000024). The job's file now keeps every
   digit of its result, and reads both kinds of file as written.

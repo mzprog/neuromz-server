@@ -968,6 +968,74 @@ static void submit(const char *model, const char *dataset, long long epochs, int
     nmzp_val_free(v);
 }
 
+/* the number after KEY= in the line with a (NAN: none yet, after 5 s) */
+static double log_number(const char *a, const char *key) {
+    char want[64];
+    int k;
+    snprintf(want, sizeof want, " %s=", key);
+    for (k = 0; k < 100; k++) {
+        size_t n;
+        char *text = plat_read_file(g_log, (size_t)64 << 20, &n), *p = text;
+        double v = NAN;
+        while (p && (p = strstr(p, a)) != NULL) {
+            char *eol = strchr(p, '\n'), *at;
+            if (eol) *eol = '\0';
+            if ((at = strstr(p, want)) != NULL) v = atof(at + strlen(want));
+            p = eol ? eol + 1 : NULL;
+        }
+        free(text);
+        if (!isnan(v)) return v;
+        nmzp_sleep_ms(50);
+    }
+    return NAN;
+}
+
+/* Two trainings at once: each job's train_host_mb is its own training's memory, not the other's (round 4b, item 6) */
+static void t_job_host_peaks(void) {
+    char small[24], big[24], st[24], a[64];
+    char *csv;
+    size_t w = 0;
+    int i, k;
+    double small_mb, big_mb;
+    csv = malloc(400 * 202 * 8);
+    for (i = 0; i < 400; i++) {
+        for (k = 0; k < 200; k++) w += (size_t)snprintf(csv + w, 400 * 202 * 8 - w, "%.3f,", (double)((i * 13 + k) % 89) / 89.0);
+        w += (size_t)snprintf(csv + w, 400 * 202 * 8 - w, "%d\n", i & 1);
+    }
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-hp", "csv", csv, w, NULL), "ok"), "upload it-hp");
+    free(csv);
+    make_xor("it-hp-small", NULL);
+    {
+        req r;
+        nmzp_error ce;
+        nmzp_mw *mw = begin(&r, "models.create");
+        nmzp_mw_kstr(mw, "name", "it-hp-big");
+        nmzp_mw_key(mw, "args");
+        nmzp_mw_arr(mw);
+        nmzp_mw_str(mw, "200");
+        nmzp_mw_str(mw, "2048");
+        nmzp_mw_str(mw, "2048");
+        nmzp_mw_str(mw, "1");
+        nmzp_mw_end_arr(mw);
+        nmzp_mw_kbool(mw, "overwrite", 1);
+        CHECK(call(g_admin, &r, NULL, &ce) == 0, "models.create it-hp-big: %s", ce.message);
+    }
+    submit("it-hp-small", "it-mid", 300, 1, "cpu", small, sizeof small); /* (seconds, at batch 1) */
+    for (k = 0; k < 600 && strcmp(job_state(small, st, sizeof st), "running") && not_ended(st); k++) nmzp_sleep_ms(20);
+    submit("it-hp-big", "it-hp", 2, 0, "cpu", big, sizeof big); /* (its memory comes while the small one trains) */
+    for (k = 0; k < 1200 && not_ended(job_state(big, st, sizeof st)); k++) nmzp_sleep_ms(50);
+    CHECK(!strcmp(st, "succeeded"), "the big job: %s", st);
+    for (k = 0; k < 1200 && not_ended(job_state(small, st, sizeof st)); k++) nmzp_sleep_ms(50);
+    CHECK(!strcmp(st, "succeeded"), "the small job: %s", st);
+    snprintf(a, sizeof a, "id=%s message=timing", small);
+    small_mb = log_number(a, "train_host_mb");
+    snprintf(a, sizeof a, "id=%s message=timing", big);
+    big_mb = log_number(a, "train_host_mb");
+    printf("  train_host_mb: the small job %.1f, the big one %.1f\n", small_mb, big_mb);
+    CHECK(big_mb > 30, "the big job's training memory: %.1f MiB", big_mb);
+    CHECK(small_mb < 5, "the small job's own, not the big one's: %.1f MiB", small_mb);
+}
+
 static void t_concurrent_jobs(void) {
     char ids[4][24], st[24], *mid;
     int i, max_running = 0, done = 0, k;
@@ -5812,6 +5880,7 @@ int main(int argc, char **argv) {
     t_gaps();
     t_fifo();
     t_dataset_cache();
+    t_job_host_peaks();
     t_nmzd_f64();
     t_zstd_upload();
     t_generate_stream();

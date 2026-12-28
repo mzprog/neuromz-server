@@ -632,8 +632,8 @@ sharing `jobs_internal.h`.
   dataset made while the stage before trained), `train_s` the whole training, and since 2.3.0
   `evaluating_s` and `validating_s` its passes that measure the epochs (inside `train_s`; a job of
   one epoch has no evaluating pass) and `train_host_mb` the library's host memory the training took
-  at its peak beyond what it held before (the server's in all: other jobs and requests at the same
-  time count too), so with the program's `NEUROMZ_TIMING=1` a slow call splits end to end without
+  at its peak beyond what it held before (the job's own, since 2.3.0: what other jobs and requests
+  take at the same time does not count), so with the program's `NEUROMZ_TIMING=1` a slow call splits end to end without
   a profiler.
 - **Audit:** logins (ok, failed, locked) and admin actions go to `audit_file` and the log.
 - **Build id** in every version line: `cmake/build_id.cmake` writes a header only when the id
