@@ -420,7 +420,7 @@ sharing `jobs_internal.h`.
   if queue room plus hold room (less other batches' reservations) is smaller, it is `queue_full`,
   naming how many fit; otherwise hold room is reserved for 10 minutes (time to submit) and its jobs
   within that number skip the per-user and server-wide checks (`expected`).
-- **A held job is a waiting job:** `jobs.cancel` ends it (with its model's later training jobs);
+- **A held job is a waiting job:** `jobs.cancel` ends it (with its owner's later training jobs on its model);
   `batches.cancel` ends the batch's queued and held jobs in one step under the lock and wakes the
   workers; deleting is `conflict`; `jobs.retry` places the same way; it keeps its place in the model
   queue and may be handed the claim. A server without holding reads `held` as `failed`: cancel held

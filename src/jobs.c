@@ -496,6 +496,18 @@ static job *model_next_train(const job *j) {
     return best;
 }
 
+/* the next waiting training job on j's model that counts on j: its owner's (the rest of a plan, a curriculum); another
+ * user's job waits for j and then runs on the model as it is, as a cancel of theirs is not j's owner's to give */
+static job *model_next_train_own(const job *j) {
+    job *k, *best = NULL;
+    for (k = g_jobs; k; k = k->next)
+        if (k != j && after(k, j) && WAITING(k) && !strcmp(k->project, j->project) && !strcmp(k->model, j->model) &&
+            !strcmp(k->owner, j->owner) && !strcmp(k->type[0] ? k->type : "train", "train") &&
+            (!best || k->order < best->order))
+            best = k;
+    return best;
+}
+
 /* a training job waits behind j on its model: the rest of a plan, or jobs queued after it (lock held) */
 int model_train_after(const job *j) {
     return model_next_train(j) != NULL;
@@ -543,11 +555,11 @@ void finish(job *j, int state) { /* lock held */
     j->elapsed = j->t0 > 0 ? nmzp_clock() - j->t0 : 0;
     release(j);
     push_state(j, "end");
-    /* the model's later training jobs counted on this one (a curriculum, then its shuffled run): they go too, saying
-     * why. Only training builds on training: a predict, test or importance job queued behind reads the model
-     * as it is and runs */
+    /* the model's later training jobs of the same owner counted on this one (a curriculum, then its shuffled run):
+     * they go too, saying why. Only training builds on training: a predict, test or importance job queued behind
+     * reads the model as it is and runs, and so does another user's training job */
     while ((state == J_FAILED || state == J_CANCELLED) && !strcmp(j->type[0] ? j->type : "train", "train") &&
-           (n = model_next_train(j)) != NULL) {
+           (n = model_next_train_own(j)) != NULL) {
         snprintf(n->err_code, sizeof n->err_code, "cancelled");
         snprintf(n->err_msg, sizeof n->err_msg, "job %s, ahead of it on model %s, %s%s%.500s", j->id, j->model,
                  state == J_FAILED ? "failed" : "was cancelled", state == J_FAILED ? ": " : "",

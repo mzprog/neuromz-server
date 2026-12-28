@@ -497,8 +497,9 @@ B`; a project's trainers delete their own, its owners every one), or for
 (the time so far is in `jobs show`), then `running`; a GPU budget counts
 from there. Predict jobs report rows done, importance jobs passes.
 Jobs on one model run in the order they were submitted: a later one waits
-(`jobs show`: "waiting for j124"), and when an earlier one fails or is
-cancelled the later ones on that model are cancelled, saying which job.
+(`jobs show`: "waiting for j124"), and when an earlier training job fails or is
+cancelled the same owner's later training jobs on that model are cancelled, saying which job (other
+users' jobs, and predict, test and importance jobs, run on the model as it is).
 
 **Uploads resume.** The bytes of an upload the client marks resumable (the
 program does, against a server with `upload-resume`) are written to

@@ -1022,6 +1022,24 @@ static void t_jobs(void) {
         begin(&r, "jobs.cancel");
         nmzp_mw_kstr(&r.w, "id", id);
         call_as(&g_alice, &r, NULL);
+        { /* a cancel reaches only what the one who cancels may cancel (round 4a, item 15): bob, a trainer of
+           * alice's project, cancels his job; his own job after it on the model goes with it, alice's (which he may
+           * not cancel) stays and runs on the model as it is */
+            char lb[24], b2[24], aj[24];
+            CHECK(!strcmp(train(&g_bob, "alice", "am", "d", 50000000, NULL, lb, sizeof lb), "ok"), "bob's long job (%s)", lb);
+            CHECK(wait_state(&g_bob, lb, "running", 30), "it runs");
+            CHECK(!strcmp(train_save(&g_bob, "alice", "am", "d", 1, NULL, b2, sizeof b2, "client"), "ok"), "bob's next job");
+            CHECK(!strcmp(train_save(&g_alice, NULL, "am", "d", 1, NULL, aj, sizeof aj, "client"), "ok"), "alice's job after them");
+            begin(&r, "jobs.cancel");
+            nmzp_mw_kstr(&r.w, "id", aj);
+            CHECK(!strcmp(call_as(&g_bob, &r, NULL), "forbidden"), "bob may not cancel alice's job");
+            begin(&r, "jobs.cancel");
+            nmzp_mw_kstr(&r.w, "id", lb);
+            CHECK(!strcmp(call_as(&g_bob, &r, NULL), "ok"), "bob cancels his long job");
+            CHECK(wait_state(&g_bob, lb, "cancelled", 30) && wait_state(&g_bob, b2, "cancelled", 30),
+                  "it and his job after it are cancelled");
+            CHECK(wait_state(&g_alice, aj, "succeeded", 60), "alice's job is not: it runs to the end");
+        }
         begin(&r, "jobs.status");
         nmzp_mw_kstr(&r.w, "id", "j999999");
         {

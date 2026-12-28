@@ -1688,8 +1688,8 @@ static int op_grow_model(request *rq, nmzp_mw *w, api_error *e) {
     int r = -1;
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) || save_arg(rq, save, e))
         return -1;
-    if (!nmzp_get_int(rq->args, "add", &add) || add < 1 || add > 1000)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"add\" is an int 1 .. 1000");
+    if (!nmzp_get_int(rq->args, "add", &add) || add < 1 || add > INT_MAX) /* (the library checks their memory) */
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"add\" is an int, 1 or more");
     if (!nmzp_is_nil(nmzp_get(rq->args, "new_name")) && name_arg(rq, "new_name", "model", &to, e)) return -1;
     out = to ? to : name;
     if (writable_model(out, e)) return -1;

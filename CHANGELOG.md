@@ -116,6 +116,13 @@ speaks has its own number (protocol 1,
   point, which is the server's, not a job's. The crash tests now first
   cancel every job that has not ended and check that none is queued or
   running.
+- Cancelling a training job (or its failing) cancelled every later training
+  job on its model, also another user's that the one cancelling may not
+  cancel. Only the same owner's later training jobs on the model go with it
+  now (the rest of a plan, a curriculum); other users' jobs run on the model
+  as it is.
+- `models.grow` takes any `add` of 1 or more (it stopped at 1000): the
+  memory the new blocks take is the only bound.
 
 ## 2.2.0 — 2026-12-21
 
