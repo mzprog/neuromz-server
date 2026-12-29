@@ -23,7 +23,11 @@
  * the current batch. A job that runs out of GPU memory while other GPU jobs
  * run goes back to the queue and runs again when it has the GPU to itself;
  * out of memory alone, it fails cleanly. */
+#include <limits.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -235,7 +239,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_kint(w, "total", steps_total(j) > j->batches_done ? steps_total(j) : j->state == J_SUCCEEDED ? j->batches_done : steps_total(j));
         nmzp_mw_kstr(w, "unit", "batches");
     }
-    if (j->waiting[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
+    if (JT(j->waiting)[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
     if (WAITING(j)) { /* the earlier job on its model it waits for, by id (`status`: "after jN") */
         const job *a = model_ahead(j);
         if (a) nmzp_mw_kstr(w, "after", a->id);
@@ -294,7 +298,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     if (j->state == J_PREPARING) nmzp_mw_kfloat(w, "setup_s", nmzp_clock() - j->t0); /* so far */
     else if (j->setup_s > 0) nmzp_mw_kfloat(w, "setup_s", j->setup_s);
     else nmzp_mw_knil(w, "setup_s");
-    nmzp_mw_kstr(w, "config", j->config[0] ? j->config : NULL);
+    nmzp_mw_kstr(w, "config", JT(j->config)[0] ? j->config : NULL);
     nmzp_mw_key(w, "progress");
     if (j->started) {
         nmzp_mw_map(w);
@@ -358,7 +362,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "code", nmzp_error_code(j->err_code) ? nmzp_error_code(j->err_code) : NMZP_E_INTERNAL);
         nmzp_mw_kstr(w, "name", j->err_code);
-        nmzp_mw_kstr(w, "message", j->err_msg);
+        nmzp_mw_kstr(w, "message", JT(j->err_msg));
         nmzp_mw_end_map(w);
     } else {
         nmzp_mw_nil(w);
@@ -400,7 +404,7 @@ void push_state(job *j, const char *type) { /* lock held */
     log_line(j->state == J_FAILED ? LOG_WARN : LOG_INFO, "job",
              "id=%s state=%s project=%s model=%s dataset=%s device=%s save=%s user=%s attempt=%ld%s%s", j->id,
              k_state[j->state], j->project, j->model, j->dataset, j->device[0] ? j->device : j->device_req, j->save,
-             log_quote(j->owner), j->attempt, j->err_code[0] ? " error=" : "", j->err_code[0] ? log_quote(j->err_msg) : "");
+             log_quote(j->owner), j->attempt, j->err_code[0] ? " error=" : "", j->err_code[0] ? log_quote(JT(j->err_msg)) : "");
 }
 
 job *find(const char *id) {
@@ -432,6 +436,32 @@ char *job_strdup(const char *s) {
     return d;
 }
 
+void job_text(char **text, const char *fmt, ...) {
+    char small[256], *t = NULL;
+    va_list ap;
+    int n;
+    if (!fmt || !*fmt) {
+        free(*text);
+        *text = NULL;
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(small, sizeof small, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (*text && (size_t)n < sizeof small && !strcmp(*text, small)) return; /* the same (a scheduling pass again) */
+    if ((t = malloc((size_t)n + 1)) == NULL) return; /* out of memory: the text it had */
+    if ((size_t)n < sizeof small) {
+        memcpy(t, small, (size_t)n + 1);
+    } else {
+        va_start(ap, fmt);
+        vsnprintf(t, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+    }
+    free(*text);
+    *text = t;
+}
+
 /* the samples go (a job freed, or run again from its start) */
 void drop_samples(job *j) {
     int k;
@@ -459,6 +489,10 @@ void free_job(job *j) {
     free(j->vsets);
     free(j->result_mp);
     free(j->groups_mp);
+    free(j->refused);
+    free(j->config);
+    free(j->err_msg);
+    free(j->waiting);
     free(j);
 }
 
@@ -530,6 +564,7 @@ static void release(job *j) { /* lock held */
             n->claimed = 1;
         else
             store_model_unclaim(j->project, j->model, j->id);
+        api_error_clear(&e);
     }
     j->claimed = 0;
     if (j->uses_sets) {
@@ -561,11 +596,11 @@ void finish(job *j, int state) { /* lock held */
     while ((state == J_FAILED || state == J_CANCELLED) && !strcmp(j->type[0] ? j->type : "train", "train") &&
            (n = model_next_train_own(j)) != NULL) {
         snprintf(n->err_code, sizeof n->err_code, "cancelled");
-        snprintf(n->err_msg, sizeof n->err_msg, "job %s, ahead of it on model %s, %s%s%.500s", j->id, j->model,
+        job_text(&n->err_msg, "job %s, ahead of it on model %s, %s%s%s", j->id, j->model,
                  state == J_FAILED ? "failed" : "was cancelled", state == J_FAILED ? ": " : "",
-                 state == J_FAILED ? j->err_msg : "");
+                 state == J_FAILED ? JT(j->err_msg) : "");
         n->cancel = 1;
-        log_line(LOG_INFO, "job", "id=%s message=%s", n->id, log_quote(n->err_msg));
+        log_line(LOG_INFO, "job", "id=%s message=%s", n->id, log_quote(JT(n->err_msg)));
         finish(n, J_CANCELLED); /* and the jobs after it, in turn */
     }
 }
@@ -584,15 +619,16 @@ static int pause_failed(job *j, const api_error *e) {
     j->started = 0;
     j->restarted = 1; /* its model's file may hold its result already: the run again then ends with it */
     j->has_result = 0;
-    j->err_code[0] = j->err_msg[0] = '\0';
-    snprintf(j->refused, sizeof j->refused, "it failed (%s): %.540s", api_error_name(e), e->message);
-    snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` cancels it "
-             "and the jobs after it)", j->refused, j->id, j->id);
+    j->err_code[0] = '\0';
+    job_text(&j->err_msg, NULL);
+    job_text(&j->refused, "it failed (%s): %s", api_error_name(e), api_error_text(e));
+    job_text(&j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` cancels it "
+             "and the jobs after it)", JT(j->refused), j->id, j->id);
     resume_point(j); /* from its checkpoint, when it has one */
     log_line(LOG_WARN, "job", "id=%s message=%s code=%s reason=%s resume_epoch=%d", j->id,
              log_quote("it failed: paused, and the jobs after it on its model wait (`jobs resume` runs it again, "
                        "`jobs cancel` cancels it and them)"),
-             api_error_name(e), log_quote(e->message), j->resume_epoch);
+             api_error_name(e), log_quote(api_error_text(e)), j->resume_epoch);
     push_state(j, "state");
     plat_cond_broadcast(&g_work);
     return 1;
@@ -601,7 +637,7 @@ static int pause_failed(job *j, const api_error *e) {
 void fail_job(job *j, const api_error *e) { /* lock held */
     if (pause_failed(j, e)) return;
     snprintf(j->err_code, sizeof j->err_code, "%s", api_error_name(e));
-    snprintf(j->err_msg, sizeof j->err_msg, "%s", e->message);
+    job_text(&j->err_msg, "%s", api_error_text(e));
     finish(j, J_FAILED);
 }
 
@@ -665,15 +701,10 @@ static int queue_room(const char *project, const char *owner, int held_too, api_
 
 /* a held job's reason, from the limit queue_room named */
 static void held_text(job *j, const api_error *e) {
-    /* the limit's text, cut to what fits in waiting[] around the fixed words (66 characters); bounded with
-     * %.*s so that GCC's -Wformat-truncation can see it fits */
-    enum { ROOM = (int)sizeof j->waiting - 67 };
-    char m[ROOM + 1];
-    char *cut;
-    snprintf(m, sizeof m, "%.*s", ROOM, e->message);
-    if ((cut = strstr(m, "; try again later")) != NULL) *cut = '\0';
-    snprintf(j->waiting, sizeof j->waiting, "for room in the queue (%.*s); held jobs join it in the order they came", ROOM,
-             m);
+    /* the limit's text, whole (2.3.0: it was cut to fit a fixed array), without its "try again later" */
+    const char *m = api_error_text(e), *cut = strstr(m, "; try again later");
+    job_text(&j->waiting, "for room in the queue (%.*s); held jobs join it in the order they came",
+             (int)(cut ? (size_t)(cut - m) : strlen(m)), m);
 }
 
 /* a batch's jobs held beyond the queue's limits join the queue, oldest first, while the limits leave
@@ -699,11 +730,12 @@ void promote(void) {
         memset(&e, 0, sizeof e);
         if (queue_room(first->project, first->owner, 0, &e)) {
             held_text(first, &e); /* the reason as it is now */
+            api_error_clear(&e);
             if (nb < 32) blocked[nb++] = first;
             continue;
         }
         first->state = J_QUEUED;
-        first->waiting[0] = '\0';
+        job_text(&first->waiting, NULL);
         push_state(first, "state");
     }
 }
@@ -725,41 +757,40 @@ static job *next_job(void) {
     for (j = g_jobs; j; j = j->next) { /* newest first: on a tie the later (older) one wins */
         long *t;
         if (j->state != J_QUEUED) continue;
-        j->waiting[0] = '\0';
         if (j->paused) {
-            if (j->refused[0]) /* paused by the server: refused for memory, or it failed (2.3.0) */
-                snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` "
+            if (JT(j->refused)[0]) /* paused by the server: refused for memory, or it failed (2.3.0) */
+                job_text(&j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` "
                          "cancels it and the jobs after it)", j->refused, j->id, j->id);
             else
-                snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
+                job_text(&j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
             continue;
         }
         {
             job *a = model_ahead(j);
             if (a) { /* FIFO per model; other models' jobs are scheduled around it */
-                snprintf(j->waiting, sizeof j->waiting, "for %s (an earlier job on model %s%s)", a->id, j->model,
+                job_text(&j->waiting, "for %s (an earlier job on model %s%s)", a->id, j->model,
                          a->paused ? ", paused" : "");
                 continue;
             }
         }
         if (j->reserved_by && j->reserved_by != t_worker) { /* for an instant: that worker starts it next */
-            snprintf(j->waiting, sizeof j->waiting, "for its model, kept in memory by the worker of the job before it");
+            job_text(&j->waiting, "for its model, kept in memory by the worker of the job before it");
             continue;
         }
         if (j->retry_alone && g_running_gpu > 0) {
-            snprintf(j->waiting, sizeof j->waiting, "for the GPU to be free (it ran out of memory beside other jobs)");
+            job_text(&j->waiting, "for the GPU to be free (it ran out of memory beside other jobs)");
             continue;
         }
         if (running_of('u', j->owner) >= limit_of(&cache, &nc, 'u', j->owner)) {
-            snprintf(j->waiting, sizeof j->waiting, "for one of %s's running jobs (max_concurrent_jobs)", j->owner);
+            job_text(&j->waiting, "for one of %s's running jobs (max_concurrent_jobs)", j->owner);
             continue;
         }
         if (running_of('p', j->project) >= limit_of(&cache, &nc, 'p', j->project)) {
-            snprintf(j->waiting, sizeof j->waiting, "for one of project %s's running jobs (max_concurrent_jobs)", j->project);
+            job_text(&j->waiting, "for one of project %s's running jobs (max_concurrent_jobs)", j->project);
             continue;
         }
         if (!strcmp(j->device_req, "cuda") && gpu_exhausted(j)) {
-            snprintf(j->waiting, sizeof j->waiting, "for tomorrow (UTC): today's GPU minutes are used up (gpu_minutes_per_day)");
+            job_text(&j->waiting, "for tomorrow (UTC): today's GPU minutes are used up (gpu_minutes_per_day)");
             continue;
         }
         t = rr_tick(j->owner);
@@ -798,13 +829,15 @@ void worker(void *arg) {
         memset(&he, 0, sizeof he);
         if (!j->claimed && hold(j, &he)) { /* its turn on the model, and the model is not to be had */
             fail_job(j, &he);
+            api_error_clear(&he);
             continue;
         }
+        api_error_clear(&he);
         j->state = J_PREPARING; /* the model and the data are read; run_job says when it computes */
         j->started = nmzp_now();
         j->t0 = nmzp_clock();
         j->setup_s = 0;
-        j->waiting[0] = '\0';
+        job_text(&j->waiting, NULL);
         push_state(j, "state");
         promote(); /* its place in the queue goes to the oldest held job */
         plat_unlock(&g_mu);
@@ -817,14 +850,15 @@ void worker(void *arg) {
 
 /* ------------------------------------------------------------ start-up */
 
+/* (2.3.0) read a line at a time, however large the file (it was read whole, up to 256 MiB) */
 static void load_events(job *j) {
-    char path[CFG_PATH], *text, *p;
-    size_t n;
-    if (job_file(j->id, ".events", path, sizeof path) || !(text = plat_read_file(path, 256u << 20, &n))) return;
-    for (p = text; *p;) {
-        char *nl = strchr(p, '\n'), type[8], hexbuf[16];
+    char path[CFG_PATH], *p = NULL;
+    size_t cap = 0;
+    FILE *f;
+    if (job_file(j->id, ".events", path, sizeof path) || !(f = plat_fopen(path, "rb"))) return;
+    while (plat_read_line(f, &p, &cap) >= 0) {
+        char type[8], hexbuf[16];
         long id;
-        if (nl) *nl = '\0';
         if (sscanf(p, "%ld %7s %15s", &id, type, hexbuf) >= 2) {
             const char *h = strchr(strchr(p, ' ') + 1, ' ');
             size_t dn = 0; /* set with data (MSVC C4701 cannot see that) */
@@ -849,10 +883,9 @@ static void load_events(job *j) {
                 free(data);
             }
         }
-        if (!nl) break;
-        p = nl + 1;
     }
-    free(text);
+    free(p);
+    fclose(f);
 }
 
 static int state_of(const char *s) {
@@ -871,7 +904,7 @@ static void load_job(const char *file, void *ud) {
     const nmzp_json *r;
     (void)ud;
     if (strstr(file, ".batch.json") || plat_join(path, sizeof path, g_srv.cfg.jobs_dir, file)) return;
-    if (!(text = plat_read_file(path, 64u << 20, &n))) return;
+    if (!(text = plat_read_file(path, SIZE_MAX, &n))) return; /* (2.3.0: whole; it was at most 64 MiB) */
     o = nmzp_json_parse(text, n, 16, NULL, 0);
     free(text);
     if (!o || !nmzp_json_get_str(o, "id") || !(j = calloc(1, sizeof *j))) {
@@ -896,11 +929,13 @@ static void load_job(const char *file, void *ud) {
     S(device, "device");
     S(save, "save");
     S(output_model, "output_model");
-    S(config, "config");
     S(err_code, "error");
-    S(err_msg, "message");
-    S(refused, "refused");
 #undef S
+#define T(field, key) job_text(&j->field, "%s", nmzp_json_get_str(o, key) ? nmzp_json_get_str(o, key) : "")
+    T(config, "config");
+    T(err_msg, "message");
+    T(refused, "refused");
+#undef T
 #define N(field, key, type)                                                                                            \
     if (nmzp_json_get_num(o, key, &d)) j->field = (type)d
     N(seq, "seq", long);
@@ -1020,7 +1055,7 @@ static void load_batch(const char *file, void *ud) {
     batch *b;
     double d;
     (void)ud;
-    if (plat_join(path, sizeof path, g_srv.cfg.jobs_dir, file) || !(text = plat_read_file(path, 1u << 20, &n))) return;
+    if (plat_join(path, sizeof path, g_srv.cfg.jobs_dir, file) || !(text = plat_read_file(path, SIZE_MAX, &n))) return; /* (2.3.0: whole; it was at most 1 MiB) */
     o = nmzp_json_parse(text, n, 8, NULL, 0);
     free(text);
     if (!o || !nmzp_json_get_str(o, "id") || !(b = calloc(1, sizeof *b))) {
@@ -1030,7 +1065,8 @@ static void load_batch(const char *file, void *ud) {
     snprintf(b->id, sizeof b->id, "%s", nmzp_json_get_str(o, "id"));
     snprintf(b->project, sizeof b->project, "%s", nmzp_json_get_str(o, "project") ? nmzp_json_get_str(o, "project") : DEFAULT_PROJECT);
     snprintf(b->owner, sizeof b->owner, "%s", nmzp_json_get_str(o, "owner") ? nmzp_json_get_str(o, "owner") : "");
-    snprintf(b->label, sizeof b->label, "%s", nmzp_json_get_str(o, "label") ? nmzp_json_get_str(o, "label") : "");
+    if (nmzp_json_get_str(o, "label") && *nmzp_json_get_str(o, "label"))
+        b->label = str_printf("%s", nmzp_json_get_str(o, "label")); /* (out of memory: none) */
     if (nmzp_json_get_num(o, "seq", &d)) b->seq = (long)d;
     if (nmzp_json_get_num(o, "created", &d)) b->created = (long long)d;
     if (nmzp_json_get_num(o, "expected", &d)) b->expected = (long)d;
@@ -1082,7 +1118,7 @@ static int hold(job *j, api_error *e) {
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, e)) return -1;
     if (writes_model(j, storage) && !j->claimed) { /* only training writes the model */
         if (!store_model_claim(j->project, j->model, j->id, e)) j->claimed = 1;
-        else if (model_ahead(j)) memset(e, 0, sizeof *e); /* an earlier job holds it: it comes to j in turn */
+        else if (model_ahead(j)) api_error_clear(e); /* an earlier job holds it: it comes to j in turn */
         else return -1;
     }
     if (!j->uses_sets) {
@@ -1169,6 +1205,7 @@ static void restore(void) { /* lock held: the state of each job after a restart 
             api_error e;
             memset(&e, 0, sizeof e);
             hold(j, &e); /* (a failure is said below, where hold is asked again) */
+            api_error_clear(&e);
         }
     for (j = g_jobs; j; j = j->next) /* then the first waiting job of each model's queue (none running ahead of it),
                                       * as a plan's first stage still queued (paused, or refused for memory): else a
@@ -1177,6 +1214,7 @@ static void restore(void) { /* lock held: the state of each job after a restart 
             api_error e;
             memset(&e, 0, sizeof e);
             hold(j, &e); /* (as above) */
+            api_error_clear(&e);
         }
     for (j = g_jobs; j; j = j->next) {
         api_error e;
@@ -1191,7 +1229,8 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                 j->attempt++;
                 j->started = 0;
                 resume_point(j);
-                j->err_code[0] = j->err_msg[0] = '\0';
+                j->err_code[0] = '\0';
+                job_text(&j->err_msg, NULL);
                 push_state(j, "state");
                 resumed++;
             } else {
@@ -1199,12 +1238,13 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                 j->state = J_INTERRUPTED;
                 if (!j->finished) j->finished = nmzp_now();
                 snprintf(j->err_code, sizeof j->err_code, "shutting_down");
-                snprintf(j->err_msg, sizeof j->err_msg, "job %s was running when the server stopped, and %.500s: jobs.retry runs it again",
-                         j->id, why ? why : e.message);
+                job_text(&j->err_msg, "job %s was running when the server stopped, and %s: jobs.retry runs it again",
+                         j->id, why ? why : api_error_text(&e));
                 push_state(j, "state");
                 interrupted++;
             }
         }
+        api_error_clear(&e);
     }
     /* then the waiting jobs (2.3.0: after every resumed one is queued again, so that a job queued behind a stage
      * stopped by a clean stop, newer in the list and seen first, finds it ahead of it and waits, instead of
@@ -1217,6 +1257,7 @@ static void restore(void) { /* lock held: the state of each job after a restart 
             else if (j->state == J_HELD) held++;
             else queued++;
         }
+        api_error_clear(&e);
         j->resumes_now = 0;
     }
     if (held) { /* room the restart left (a raised queue_size, jobs that will not run again) goes to the held jobs
@@ -1249,7 +1290,7 @@ int jobs_start(char *err, size_t errn) {
     sort_lists();
     if (!plat_join(path, sizeof path, g_srv.cfg.jobs_dir, "gpu_usage.json")) {
         size_t n;
-        char *text = plat_read_file(path, 4u << 20, &n);
+        char *text = plat_read_file(path, SIZE_MAX, &n); /* (2.3.0: whole; it was at most 4 MiB) */
         nmzp_json *o = text ? nmzp_json_parse(text, n, 8, NULL, 0) : NULL;
         const nmzp_json *a;
         double d;
@@ -1284,6 +1325,7 @@ int jobs_start(char *err, size_t errn) {
 
 void jobs_stop(void) {
     int i;
+    long long w;
     job *j;
     plat_lock(&g_mu);
     g_stopping = 1;
@@ -1296,7 +1338,8 @@ void jobs_stop(void) {
     free(g_workers);
     g_workers = NULL;
     plat_lock(&g_mu);
-    for (i = 0; i < 100; i++) { /* subscriptions see the end and leave (10 s at most) before the jobs go */
+    for (w = 0; w < 10LL * g_srv.cfg.stop_wait_s; w++) { /* subscriptions see the end and leave ([jobs] stop_wait_s
+                                                            * at most) before the jobs go */
         int watched = 0;
         for (j = g_jobs; j; j = j->next) watched += j->watchers;
         if (!watched) break;
@@ -1312,6 +1355,7 @@ void jobs_stop(void) {
     while (g_batches) {
         batch *b = g_batches;
         g_batches = b->next;
+        free(b->label);
         free(b);
     }
     free(g_rr);
@@ -1419,6 +1463,7 @@ void jobs_forget_project(const char *project) {
         }
         if (!job_file(b->id, ".batch.json", p, sizeof p)) plat_remove(p);
         *pb = b->next;
+        free(b->label);
         free(b);
     }
     plat_unlock(&g_mu);
@@ -1550,7 +1595,7 @@ static int place(job *j, int *state, api_error *e) {
                             g_srv.cfg.max_held_per_user);
     }
     held_text(j, e);
-    memset(e, 0, sizeof *e);
+    api_error_clear(e);
     *state = J_HELD;
     return 0;
 }
@@ -1560,6 +1605,7 @@ static void undo_copy(const char *project, const char *into, const user *u) {
     api_error ue;
     memset(&ue, 0, sizeof ue);
     (void)store_delete_model(project, into, u, 1, NULL, &ue);
+    api_error_clear(&ue);
 }
 
 int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e) {
@@ -1611,7 +1657,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         long long sk = 0, n = 0, sl = 0;
         double f = 0, sp = 0;
         if (!nmzp_is_nil(st) &&
-            (!train || !nmzp_get_int(st, "k", &sk) || !nmzp_get_int(st, "n", &n) || sk < 1 || sk > n || n > 100000 ||
+            (!train || !nmzp_get_int(st, "k", &sk) || !nmzp_get_int(st, "n", &n) || sk < 1 || sk > n || n > INT_MAX ||
              (nmzp_get(st, "schedule_span") && (!nmzp_get_num(st, "schedule_from", &f) ||
                                                  !nmzp_get_num(st, "schedule_span", &sp) || f < 0 || !(sp > 0) ||
                                                  f + sp > 1.000001))))
@@ -1968,9 +2014,9 @@ int jobs_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *
     else if (!pause && !j->paused) r = api_fail(e, NMZP_E_CONFLICT, "the job %s is not paused", id);
     else {
         j->paused = pause;
-        j->refused[0] = '\0';
-        if (!pause) j->waiting[0] = '\0';
-        else snprintf(j->waiting, sizeof j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
+        job_text(&j->refused, NULL);
+        if (!pause) job_text(&j->waiting, NULL);
+        else job_text(&j->waiting, "paused (`jobs resume %s` lets it start)", j->id);
         log_line(LOG_INFO, "job", "id=%s message=%s user=%s", id, log_quote(pause ? "paused" : "resumed"), log_quote(u->name));
         push_state(j, "state");
         job_object(j, w);
@@ -2079,9 +2125,10 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         j->setup_s = 0;
         j->has_result = 0;
         j->retry_alone = 0;
-        j->refused[0] = '\0';
+        job_text(&j->refused, NULL);
         j->restarted = 0; /* (2.3.0) from the start, whatever its model's file holds */
-        j->output_model[0] = j->err_code[0] = j->err_msg[0] = j->device[0] = '\0';
+        j->output_model[0] = j->err_code[0] = j->device[0] = '\0';
+        job_text(&j->err_msg, NULL);
         j->vloss = j->vacc = j->acc = NAN;
         if (!store_model_version(j->project, j->model, &version)) j->model_version = version;
         store_dataset_sha(j->project, j->dataset, j->dataset_sha);
@@ -2174,6 +2221,7 @@ void jobs_sweep(long long now) {
                 char p[CFG_PATH];
                 if (!job_file(b->id, ".batch.json", p, sizeof p)) plat_remove(p);
                 *pb = b->next;
+                free(b->label);
                 free(b);
                 continue;
             }

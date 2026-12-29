@@ -31,7 +31,7 @@ static int g_checks, g_fails;
     } while (0)
 
 static void test_config(void) {
-    server_config c;
+    server_config c = {0};
     char err[600];
     config_flag flags[2];
     FILE *f;
@@ -39,7 +39,7 @@ static void test_config(void) {
     size_t n;
     /* defaults */
     CHECK(config_load(&c, NULL, NULL, 0, err, sizeof err) == 0 || err[0]); /* the system file may exist */
-    memset(&c, 0, sizeof c);
+    config_free(&c);
     CHECK(config_parse_text(&c, "[network]\nport = 9001 # a comment\nbind=\"0.0.0.0\"\n\n; another\n[jobs]\nmax_concurrent=4\n",
                             "t.conf", err, sizeof err) == 0);
     CHECK(c.port == 9001 && !strcmp(c.bind, "0.0.0.0") && c.max_concurrent == 4);
@@ -112,7 +112,9 @@ static void test_config(void) {
                             sizeof err) == 0 &&
           strstr(config_warnings(), "mem.conf:2: [limits] max_layer_size is gone (a model and a dataset are measured") &&
           strstr(config_warnings(), "mem.conf:3: [limits] max_dataset_memory_mb is gone"));
-    CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 65\n", "t.conf", err, sizeof err) != 0); /* 1..64 */
+    /* (2.3.0) a frame's length is 32 bits: 4095 MiB at most (it was 64) */
+    CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 4096\n", "t.conf", err, sizeof err) != 0 && strstr(err, "1..4095"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 65\n", "t.conf", err, sizeof err) == 0 && c.max_frame_mb == 65);
     CHECK(config_parse_text(&c, "[limits]\nmax_frame_mb = 2\nmax_inflight_per_connection = 3\n[network]\nidle_timeout_s = 60\n",
                             "t.conf", err, sizeof err) == 0 &&
           c.max_frame_mb == 2 && c.max_inflight == 3 && c.idle_timeout_s == 60);
@@ -127,6 +129,7 @@ static void test_config(void) {
     plat_remove(path);
     plat_remove("test_unit.out");
     plat_remove("test_unit.example");
+    config_free(&c);
 }
 
 /* a client's HELLO proof for token over the nonces (PROTOCOL.md §6.1) */
@@ -197,6 +200,7 @@ static void test_paths(void) {
     nmzp_mw w;
     /* a store in a scratch directory, with one allowed root */
     snprintf(base, sizeof base, "test_unit_store");
+    config_free(&g_srv.cfg);
     memset(&g_srv, 0, sizeof g_srv);
     CHECK(config_load(&g_srv.cfg, "no-such-file", NULL, 0, err, sizeof err) != 0); /* explicit file missing */
     {
@@ -214,7 +218,11 @@ static void test_paths(void) {
     plat_join(file, sizeof file, sub, "a.csv");
     plat_write_file(file, "1,2,3\n", 6);
     plat_write_file("test_unit_outside.csv", "1,2,3\n", 6);
-    plat_realpath(root, g_srv.cfg.dataset_roots, sizeof g_srv.cfg.dataset_roots);
+    {
+        char rr[CFG_PATH];
+        plat_realpath(root, rr, sizeof rr);
+        CHECK(config_set(&g_srv.cfg, "storage.dataset_roots", rr, err, sizeof err) == 0);
+    }
     plat_join(g_srv.cfg.accounts_file, sizeof g_srv.cfg.accounts_file, base, "accounts.json");
     plat_join(g_srv.cfg.jobs_dir, sizeof g_srv.cfg.jobs_dir, base, "jobs");
     g_srv.cfg.audit_file[0] = '\0';
@@ -252,6 +260,7 @@ static void test_paths(void) {
     }
     CHECK(store_delete_dataset(DEFAULT_PROJECT, "data1", &u, &e) == 0);
     CHECK(store_delete_dataset(DEFAULT_PROJECT, "ok", &u, &e) == 0 && plat_exists(file)); /* a registered file stays */
+    api_error_clear(&e);
     nmzp_buf_free(&b);
     store_shutdown();
     accounts_shutdown();
@@ -385,6 +394,7 @@ static int set_setting(const user *u, const char *level, const char *target, con
     nmzp_mw_init(&w, &out);
     memset(&e, 0, sizeof e);
     r = op_settings_set(&rq, &w, &e) ? e.code : 0;
+    api_error_clear(&e);
     nmzp_val_free(rq.args);
     nmzp_buf_free(&a);
     nmzp_buf_free(&out);
@@ -453,6 +463,7 @@ static void test_settings_queue(void) {
         nmzp_hex(rnd, sizeof rnd, hex);
         snprintf(base, sizeof base, "test_unit_settings-%s", hex); /* a store of this run's own */
     }
+    config_free(&g_srv.cfg);
     memset(&g_srv, 0, sizeof g_srv);
     {
         config_flag f[1];
@@ -475,7 +486,7 @@ static void test_settings_queue(void) {
     g_srv.cfg.audit_file[0] = '\0';
     plat_remove(g_srv.cfg.accounts_file);
     g_srv.cfg.quota_per_user_mb = 50;
-    snprintf(g_srv.cfg.dataset_retention, sizeof g_srv.cfg.dataset_retention, "ttl:48");
+    CHECK(config_set(&g_srv.cfg, "storage.dataset_retention", "ttl:48", err, sizeof err) == 0);
     g_srv.cfg.max_concurrent = 1;
     g_srv.cfg.max_epochs = 100000000;
     log_open("", LOG_ERROR);
@@ -635,6 +646,7 @@ static void test_settings_queue(void) {
     nmzp_buf_clear(&b);
     nmzp_mw_init(&w, &b);
     CHECK(jobs_cancel(id, &u, &w, &e) != 0 && e.code == NMZP_E_CONFLICT && !strcmp(e.job, id)); /* the error names the job */
+    api_error_clear(&e);
     jobs_stop();
     nmzp_buf_free(&b);
     store_shutdown();
@@ -667,6 +679,17 @@ static void test_chat_sessions(void) {
           strstr(e.message, "sessions_per_user = 2")); /* the third of one user */
     nmz_net_free(net);                                  /* still the caller's */
     CHECK(chat_open("c2", "bob", chat_net(), "cpu", -1, id3, sizeof id3, &e) == 0); /* another user */
+    { /* (2.3.0) names of 64 characters, alike in their first 63, are two users (the name was cut at 63) */
+        char u1[65], u2[65], x[40];
+        memset(u1, 'u', 64);
+        u1[64] = '\0';
+        memcpy(u2, u1, sizeof u2);
+        u2[63] = 'v';
+        CHECK(chat_open("c3", u1, chat_net(), "cpu", -1, x, sizeof x, &e) == 0);
+        CHECK(chat_open("c3", u1, chat_net(), "cpu", -1, x, sizeof x, &e) == 0);
+        CHECK(chat_open("c3", u2, chat_net(), "cpu", -1, x, sizeof x, &e) == 0); /* not the first's third */
+        chat_conn_closed("c3");
+    }
     CHECK(!chat_take(id1, "c2", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND); /* not from another connection */
     s = chat_take(id1, "c1", &n2, &gen, &e);
     CHECK(s && n2 && gen && !strcmp(chat_device(s), "cpu") && chat_driver(s) == -1);
@@ -683,10 +706,214 @@ static void test_chat_sessions(void) {
     if (s) chat_give_back(s);
     chat_sweep(nmzp_clock() + 16 * 60.0); /* unused for 16 minutes: ended */
     CHECK(!chat_take(id2, "c1", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
+    api_error_clear(&e);
+}
+
+
+/* 2.3.0: no fixed limits. The keys that were fixed numbers, the upper bounds that went, and text that was cut at a
+ * buffer's size: each past its old limit, whole */
+static void test_limits(void) {
+    server_config c = {0};
+    char err[300], *big, *t;
+    size_t i, n;
+    FILE *f;
+    /* the new keys: their defaults (the old fixed values), read from a file */
+    CHECK(config_load(&c, "test_unit_limits_absent.conf", NULL, 0, err, sizeof err) != 0);
+    {
+        FILE *ef = fopen("t_limits.conf", "w");
+        if (ef) {
+            fputs("[jobs]\nmax_concurrent = 1\n", ef);
+            fclose(ef);
+        }
+    }
+    CHECK(config_load(&c, "t_limits.conf", NULL, 0, err, sizeof err) == 0);
+    CHECK(c.listen_backlog == 128 && c.shutdown_wait_s == 15 && c.idle_check_s == 10 && c.sweep_s == 60 &&
+          c.partial_upload_hours == 24 && c.stop_wait_s == 10 && c.max_lockout_s == 86400 && c.failure_records == 1024);
+    CHECK(config_parse_text(&c, "[network]\nlisten_backlog = 4\nshutdown_wait_s = 0\n[auth]\nmax_lockout_s = 7\n"
+                                "failure_records = 3\n[compute]\nidle_check_s = 2\n[storage]\nsweep_s = 5\n"
+                                "partial_upload_hours = 1\n[jobs]\nstop_wait_s = 0\n",
+                            "t.conf", err, sizeof err) == 0);
+    CHECK(c.listen_backlog == 4 && c.shutdown_wait_s == 0 && c.max_lockout_s == 7 && c.failure_records == 3 &&
+          c.idle_check_s == 2 && c.sweep_s == 5 && c.partial_upload_hours == 1 && c.stop_wait_s == 0);
+    CHECK(config_parse_text(&c, "[storage]\nsweep_s = 0\n", "t.conf", err, sizeof err) != 0 &&
+          strstr(err, "[storage] sweep_s: must be an integer of at least 1"));
+    /* upper bounds that went: an int's range (past it: refused, not wrapped) */
+    CHECK(config_parse_text(&c, "[network]\nmax_connections = 200000\n[compute]\ncuda_device = 64\ncpu_threads = 4096\n"
+                                "[jobs]\nmax_concurrent = 300\ncheckpoint_minutes = 1000000\n[limits]\nmax_epochs = 2000000000\n",
+                            "t.conf", err, sizeof err) == 0);
+    CHECK(c.max_connections == 200000 && c.cuda_device == 64 && c.cpu_threads == 4096 && c.max_concurrent == 300 &&
+          c.checkpoint_minutes == 1000000 && c.max_epochs == 2000000000);
+    CHECK(config_parse_text(&c, "[limits]\nmax_epochs = 2147483648\n", "t.conf", err, sizeof err) != 0);
+    CHECK(config_parse_text(&c, "[limits]\nmax_epochs = 99999999999999999999\n", "t.conf", err, sizeof err) != 0);
+    CHECK(config_parse_text(&c, "[limits]\nupload_zstd_window_mb = 2049\n", "t.conf", err, sizeof err) != 0); /* zstd */
+    CHECK(config_parse_text(&c, "[auth]\npassword_iterations = 10000001\n", "t.conf", err, sizeof err) != 0); /* spec */
+    /* a line of 20 000 bytes (it was refused past 4095): dataset_roots whole; the error of a longer one whole */
+    n = 20000;
+    big = malloc(n + 64);
+    if (big) {
+        memcpy(big, "[storage]\ndataset_roots = ", 26);
+        for (i = 26; i < n; i++) big[i] = (char)('a' + i % 26);
+        big[n] = '\0';
+        CHECK(config_parse_text(&c, big, "t.conf", err, sizeof err) == 0 && strlen(CFG_TEXT(c.dataset_roots)) == n - 26 &&
+              !memcmp(c.dataset_roots, big + 26, n - 26));
+        memcpy(big, "[storage]\nmodels_dir =    ", 26); /* a path longer than the system's: refused, never cut */
+        CHECK(config_parse_text(&c, big, "t.conf", err, sizeof err) != 0 && strstr(config_error(), "too long"));
+        memcpy(big, "[network]\nport = 1\nbind= x", 26); /* bind: any length */
+        CHECK(config_parse_text(&c, big, "t.conf", err, sizeof err) == 0 && strlen(CFG_TEXT(c.bind)) == n - 25);
+        memcpy(big, "[jobs]\nmax_concurrent = 1x", 26); /* the message names the value whole */
+        CHECK(config_parse_text(&c, big, "t.conf", err, sizeof err) != 0 && strlen(config_error()) > n - 26 &&
+              strstr(config_error(), big + 24));
+        free(big);
+    }
+    /* the warnings past 4 KiB: every line kept (later ones were dropped) */
+    {
+        nmzp_buf b;
+        int k;
+        nmzp_buf_init(&b);
+        nmzp_buf_add(&b, "[network]\n", 10);
+        for (k = 0; k < 200; k++) nmzp_buf_add(&b, "cors_origins = *\n", 17);
+        nmzp_buf_add(&b, "", 1);
+        CHECK(config_parse_text(&c, (const char *)b.data, "many.conf", err, sizeof err) == 0 &&
+              strstr(config_warnings(), "many.conf:201: [network] cors_origins is gone"));
+        nmzp_buf_free(&b);
+    }
+    /* the example prints a key with no upper bound as "N or more" */
+    f = plat_fopen("t_limits.example", "wb");
+    if (f) {
+        config_example(f);
+        fclose(f);
+    }
+    t = plat_read_file("t_limits.example", SIZE_MAX, &n);
+    CHECK(t && strstr(t, "# 1 or more\nlisten_backlog = 128") && strstr(t, "# 1..4095\nmax_frame_mb = 4") &&
+          strstr(t, "# 1 or more\nfailure_records = 1024"));
+    free(t);
+    plat_remove("t_limits.example");
+    plat_remove("t_limits.conf");
+    config_free(&c);
+    CHECK(config_mib(4095) == (size_t)4095 << 20 && config_mib(0) == 0);
+    /* a line of 100 000 bytes, read whole (plat_read_line) */
+    f = plat_fopen("t_limits.lines", "wb");
+    if (f) {
+        for (i = 0; i < 100000; i++) fputc('x', f);
+        fputs("\r\nshort\n", f);
+        fclose(f);
+    }
+    if ((f = plat_fopen("t_limits.lines", "rb")) != NULL) {
+        char *line = NULL;
+        size_t cap = 0;
+        CHECK(plat_read_line(f, &line, &cap) == 100000 && strlen(line) == 100000);
+        CHECK(plat_read_line(f, &line, &cap) == 5 && !strcmp(line, "short"));
+        CHECK(plat_read_line(f, &line, &cap) == -1);
+        free(line);
+        fclose(f);
+    }
+    plat_remove("t_limits.lines");
+    /* an error's message of 5000 bytes: whole (api_error.message was 700 bytes) */
+    {
+        api_error e = {0};
+        char *name = malloc(5001);
+        if (name) {
+            memset(name, 'n', 5000);
+            name[5000] = '\0';
+            CHECK(api_fail(&e, NMZP_E_INVALID_NAME, "'%s' is not a valid name", name) == -1 &&
+                  strlen(api_error_text(&e)) == 5000 + 22 && strstr(api_error_text(&e), name));
+            api_fail(&e, NMZP_E_NOT_FOUND, "a second: %s", api_error_text(&e)); /* its own text as an argument */
+            CHECK(e.code == NMZP_E_NOT_FOUND && strlen(api_error_text(&e)) == 5000 + 22 + 10);
+            /* the log's quoting, whole (its ring was 8 x 512 bytes) */
+            CHECK(strlen(log_quote(name)) >= 5000);
+            free(name);
+        }
+        api_error_clear(&e);
+        CHECK(!e.message && !api_error_text(&e)[0]);
+    }
+    /* datasets.derive: 5000 columns (at most 4096 before) with names alike in their first 300 bytes */
+    {
+        nmzp_buf base, cols, out, wb;
+        nmzp_mw w;
+        api_error e = {0};
+        long long rows = 0;
+        int k;
+        nmzp_buf_init(&base);
+        nmzp_buf_init(&cols);
+        nmzp_buf_init(&out);
+        nmzp_buf_init(&wb);
+        for (k = 0; k < 5000; k++) {
+            char h[16];
+            snprintf(h, sizeof h, "%sc%d", k ? "," : "", k);
+            nmzp_buf_add(&base, h, strlen(h));
+        }
+        nmzp_buf_add(&base, "\n", 1);
+        for (k = 0; k < 5000; k++) nmzp_buf_add(&base, k ? ",1" : "1", k ? 2 : 1);
+        nmzp_buf_add(&base, "\n", 1);
+        for (k = 0; k < 2; k++) { /* two names of 301 bytes, the same but for their last */
+            for (i = 0; i < 300; i++) nmzp_buf_add(&cols, "L", 1);
+            nmzp_buf_add(&cols, k ? "b\n" : "a,", 2);
+        }
+        nmzp_buf_add(&cols, "7,8\n", 4);
+        nmzp_mw_init(&w, &wb);
+        nmzp_mw_map(&w);
+        CHECK(derive_csv((const char *)base.data, base.len, (const char *)cols.data, cols.len, &out, &w, &rows, &e) == 0 &&
+              rows == 1);
+        nmzp_mw_end_map(&w);
+        CHECK(out.len == base.len + 2 * 302 + 4 && !memcmp(out.data + out.len - 6, "1,7,8\n", 6));
+        CHECK(wb.len > 600); /* "added": both names, whole */
+        api_error_clear(&e);
+        nmzp_buf_free(&base);
+        nmzp_buf_free(&cols);
+        nmzp_buf_free(&out);
+        nmzp_buf_free(&wb);
+    }
+    /* training options: a value of 271 bytes (a value was at most 62 bytes) and more than 100 of them */
+    {
+        char steps[400] = "", *line;
+        nmzp_buf b;
+        nmzp_mw w;
+        nmzp_val *req;
+        nmz_train_opts o = nmz_train_defaults();
+        api_error e = {0};
+        int k;
+        g_srv.cfg.max_epochs = 10000; /* (the server's bound on epochs, checked last) */
+        for (k = 0; k < 16; k++) snprintf(steps + strlen(steps), sizeof steps - strlen(steps), "%s0.0%07dx%d", k ? "," : "", 1234567 + k, 10 + k);
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_key(&w, "options");
+        nmzp_mw_map(&w);
+        nmzp_mw_kstr(&w, "schedule", "steps");
+        nmzp_mw_kstr(&w, "lr_steps", steps);
+        nmzp_mw_end_map(&w);
+        nmzp_mw_end_map(&w);
+        req = nmzp_decode(b.data, b.len, err, sizeof err);
+        CHECK(strlen(steps) > 200 && req && work_options(req, &o, &e) == 0 && o.n_lr_steps == 16);
+        line = work_train_describe(&o);
+        CHECK(line && strstr(line, " x10") && strstr(line, " x25")); /* the first step and the last, in the whole line */
+        free(line);
+        nmzp_val_free(req);
+        nmzp_buf_free(&b);
+        /* "args" of 300 entries (they were at most 256) */
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        nmzp_mw_key(&w, "args");
+        nmzp_mw_arr(&w);
+        for (k = 0; k < 150; k++) {
+            nmzp_mw_str(&w, "--batch");
+            nmzp_mw_str(&w, k == 149 ? "7" : "3");
+        }
+        nmzp_mw_end_arr(&w);
+        nmzp_mw_end_map(&w);
+        req = nmzp_decode(b.data, b.len, err, sizeof err);
+        o = nmz_train_defaults();
+        CHECK(req && work_options(req, &o, &e) == 0 && o.batch_size == 7);
+        nmzp_val_free(req);
+        nmzp_buf_free(&b);
+        api_error_clear(&e);
+    }
 }
 
 int main(void) {
     test_chat_sessions();
+    test_limits();
     test_config();
     test_auth();
     test_paths();

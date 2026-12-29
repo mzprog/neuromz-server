@@ -16,7 +16,8 @@ void log_line(int level, const char *event, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)))
 #endif
     ;
-/* a value safe for logfmt: quoted and escaped if needed (a static ring of buffers) */
+/* a value safe for logfmt: quoted and escaped if needed, whole (a ring of this thread's last 8, each in memory that
+ * grows to fit) */
 const char *log_quote(const char *s);
 
 #endif

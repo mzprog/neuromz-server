@@ -59,7 +59,7 @@ static size_t g_bytes;   /* every entry's, busy ones included */
 static int g_gpu_jobs;   /* jobs computing on the GPU now: no cached net keeps a device copy meanwhile */
 static long long g_hits, g_misses, g_evicted;
 
-static size_t limit_bytes(void) { return (size_t)g_srv.cfg.model_cache_mb << 20; }
+static size_t limit_bytes(void) { return config_mib(g_srv.cfg.model_cache_mb); }
 
 int mcache_enabled(void) { return g_srv.cfg.model_cache_mb > 0; }
 

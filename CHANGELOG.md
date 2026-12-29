@@ -53,6 +53,11 @@ speaks has its own number (protocol 1,
   their end. The integration test's `--only crash_resume` stops the server
   at each point of a checkpoint's and a result's write and checks the run
   against one that never stopped (`NMZS_IT_DEVICE=cuda` for a GPU).
+- New keys for what were fixed numbers, with those numbers as defaults:
+  `[network] listen_backlog` (128) and `shutdown_wait_s` (15), `[auth]
+  max_lockout_s` (86400, the longest lockout) and `failure_records` (1024),
+  `[compute] idle_check_s` (10), `[storage] sweep_s` (60) and
+  `partial_upload_hours` (24), `[jobs] stop_wait_s` (10).
 
 ### Changed
 
@@ -91,6 +96,17 @@ speaks has its own number (protocol 1,
 - The log's timing line for a training job also gives `evaluating_s` and
   `validating_s`, the time of the passes that measure its epochs, and
   `train_host_mb`, the library's host memory the training took at its peak.
+- No fixed limits beyond the protocol's and the formats': the keys lost their
+  upper bounds but an int's (`max_frame_mb` keeps 4095, a 32-bit frame
+  length; `upload_zstd_window_mb` 2048, zstd's window), and a request's
+  window size, stride and horizon, generation length, top_k and context,
+  test and predict sample indices, diffusion steps, a predicted text's
+  length, `options` and `args` (any number, any length), a batch's label,
+  datasets.derive's columns (were 4096), an image of an images.upload (up to
+  the call's 256 MiB) and a stage's number have none but an int's.
+  `[storage] dataset_roots`, `bind` and the retention keys take any length; a
+  config line any length. Paths up to 4096 bytes (Linux's `PATH_MAX`; were
+  1024) are refused when longer, never cut.
 
 ### Fixed
 
@@ -133,6 +149,24 @@ speaks has its own number (protocol 1,
   Lab's tests about 1 run in 10.)
 - The server is built with the same commit of neuromz-protocol (f28f91f) as
   the program and the layer.
+- Text the server cut at a buffer's size is whole: error messages (700
+  bytes; a long one is shortened only to fit the client's frame, where it was
+  not sent at all), a job's reasons and its configuration line (a long
+  `lr_steps` was cut at 599 bytes, and an `options` value of 63 bytes or more
+  refused), `models.set`'s settings, the HELLO's client name (40 bytes), an
+  unknown operation's name (47; one of 48 bytes or more was called a missing
+  "op"), the log's quoted values (511), layer descriptions, token labels,
+  datasets.derive's column names (255, so long names alike in their first
+  255 were "repeated"), config errors and warnings (past 4 KiB they were
+  dropped). A CSV header longer than 64 KiB is whole in every part of a
+  split. `--create-admin` reads the whole password (it was cut at 511 bytes,
+  and the account then had another password), `--set` takes any number of
+  keys (past 64 it exited without a word), and chat counts a user of a
+  64-character name as that user (the name was cut at 63). Files are read
+  whole (jobs, events, batches, metadata, accounts, tokens, the config, a
+  `new_only` list), a registered dataset of 4 GiB or more gets its SHA-256
+  (it is hashed as a stream), output accuracies past 256 outputs are given,
+  and a directory's entries with paths over 1100 bytes are no longer skipped.
 
 ### Tests
 

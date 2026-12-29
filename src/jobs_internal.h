@@ -37,7 +37,7 @@ typedef struct job {
     char as[32];    /* the version a training job saves as MODEL@as, "" = none */
     double order;   /* waiting jobs start in this order (seq until jobs.move) */
     int paused;     /* a waiting job held back by jobs.pause */
-    char refused[600]; /* why the server paused it: refused for memory, or it failed (2.3.0; until jobs.resume) */
+    char *refused; /* why the server paused it: refused for memory, or it failed (2.3.0; until jobs.resume); JT() */
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
@@ -87,7 +87,7 @@ typedef struct job {
     long long created, started, finished;
     unsigned char *body; /* the request (an encoded map), decoded again by the worker */
     size_t body_n;
-    char config[600];
+    char *config; /* the run's configuration, as the library says it; JT() */
     char type[12];            /* train, predict, importance */
     char (*sets)[65];         /* the training datasets, in order (one, or a multi-file run) */
     int n_sets;
@@ -107,7 +107,8 @@ typedef struct job {
     /* result */
     int has_result;
     nmz_train_result res;
-    char err_code[32], err_msg[700], waiting[800];
+    char err_code[32];
+    char *err_msg, *waiting; /* the error's message; what a waiting job waits for; JT() */
     double gpu_peak_mb;
     long long disk[JOB_FILES]; /* the sizes of its files: set as they are written, read once when loaded */
     volatile int cancel, interrupt;
@@ -117,7 +118,8 @@ typedef struct job {
 } job;
 
 typedef struct batch {
-    char id[24], project[65], owner[65], label[129];
+    char id[24], project[65], owner[65];
+    char *label; /* (2.3.0) any length, NULL = none: it was at most 128 bytes */
     long seq;
     long expected; /* the jobs announced at batches.create ("jobs"), room reserved for them; 0 = none */
     long long created;
@@ -181,6 +183,15 @@ batch *find_batch(const char *id);
 void free_job(job *j);
 void drop_samples(job *j);
 char *job_strdup(const char *s); /* malloc'd copy, NULL when out of memory */
+/* (2.3.0) a job's texts (refused, config, err_msg, waiting) are whole, in memory of their own (they were fixed
+ * arrays that cut them): JT(text) reads one ("" for NULL), job_text sets one (fmt NULL: none), freeing what it had
+ * (after formatting: an argument may be the old text) */
+#define JT(text) ((text) ? (const char *)(text) : "")
+void job_text(char **text, const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
 void add_sample(job *j, int epoch, char *text); /* text: malloc'd, the job's now */
 void finish(job *j, int state);
 void fail_job(job *j, const api_error *e);

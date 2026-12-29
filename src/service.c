@@ -4,6 +4,7 @@
  * same clean shutdown as Ctrl+C). On Linux the foreground mode runs under
  * systemd. Also the port file for --port 0. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "server.h"
@@ -86,11 +87,23 @@ int service_dispatch(void) {
     return 0;
 }
 
-static int widen(const char *s, wchar_t *out, int n) { return MultiByteToWideChar(CP_UTF8, 0, s, -1, out, n) > 0 ? 0 : -1; }
+/* s as UTF-16 in memory of its own (NULL: not UTF-8, or out of memory) */
+static wchar_t *widen_new(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w;
+    if (n <= 0 || !(w = malloc((size_t)n * sizeof *w))) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
 
 int service_install(const char *config_path) {
-    char exe[1024], cfg[1024], cmd[2400], st[CFG_PATH];
-    wchar_t wcmd[2400];
+    /* (2.3.0) paths of the system's length and a command of any length: the command was cut at 2399 bytes, and the
+     * service then started something else */
+    char exe[CFG_PATH], cfg[CFG_PATH], st[CFG_PATH], *cmd;
+    wchar_t *wcmd;
     SC_HANDLE scm, svc;
     SERVICE_DESCRIPTIONW desc;
     if (plat_exe_path(exe, sizeof exe)) {
@@ -104,20 +117,33 @@ int service_install(const char *config_path) {
         }
     } else {
         config_state_dir(st, sizeof st);
-        plat_join(cfg, sizeof cfg, st, "server.conf");
+        if (plat_join(cfg, sizeof cfg, st, "server.conf")) {
+            fprintf(stderr, "error: the state directory's path is too long\n");
+            return 1;
+        }
     }
-    snprintf(cmd, sizeof cmd, "\"%s\" --service --config \"%s\"", exe, cfg);
-    if (widen(cmd, wcmd, 2400)) return 1;
+    if (!(cmd = str_printf("\"%s\" --service --config \"%s\"", exe, cfg))) {
+        fprintf(stderr, "error: out of memory\n");
+        return 1;
+    }
+    if (!(wcmd = widen_new(cmd))) {
+        free(cmd);
+        return 1;
+    }
     if (!(scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE))) {
         fprintf(stderr, "error: cannot open the service manager (run this as administrator): error %lu\n",
                 (unsigned long)GetLastError());
+        free(cmd);
+        free(wcmd);
         return 1;
     }
     svc = CreateServiceW(scm, SERVICE_NAME, L"NeuroMZ server", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
                          SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, wcmd, NULL, NULL, NULL, NULL, NULL);
+    free(wcmd);
     if (!svc) {
         DWORD e = GetLastError();
         CloseServiceHandle(scm);
+        free(cmd);
         fprintf(stderr, "error: cannot create the service NeuroMZServer: %s (error %lu)\n",
                 e == ERROR_SERVICE_EXISTS ? "it exists already (--uninstall-service first)" : "", (unsigned long)e);
         return 1;
@@ -130,6 +156,7 @@ int service_install(const char *config_path) {
            "  command: %s\n  start it now: sc.exe start NeuroMZServer   (or: net start NeuroMZServer)\n"
            "  the log: [logging] file, else %%ProgramData%%\\NeuroMZ\\server.log\n",
            cmd);
+    free(cmd);
     if (!plat_exists(cfg)) printf("  note: %s does not exist yet: the defaults apply (--example-config shows them)\n", cfg);
     return 0;
 }

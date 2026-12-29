@@ -29,6 +29,8 @@
  * minute: ttl:H after the last use, downloaded after a whole download,
  * delete_after_training once a job trained on a dataset and none uses it.
  * Settings are read before the store's lock is taken, never under it. */
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -321,8 +323,10 @@ static unsigned char *members_of(nmz_net *net, int full, size_t *n) {
 /* the description of a model file (an older store's, or one adopted) */
 static int describe_file(const char *path, mrec *m) {
     nmz_net *net = NULL;
-    api_error e;
-    if (work_load_structure(path, &net, &e)) return -1; /* read whole, no values held */
+    api_error e = {0};
+    int r = work_load_structure(path, &net, &e); /* read whole, no values held */
+    api_error_clear(&e);
+    if (r) return -1;
     free(m->desc);
     free(m->desc_short);
     m->desc = members_of(net, 1, &m->desc_n);
@@ -419,13 +423,14 @@ typedef struct scan {
  * its version */
 static void repair_meta(mrec *m, const char *nmz) {
     nmz_net *net = NULL;
-    api_error e;
+    api_error e = {0};
     const char *app;
     char job[24] = "";
     unsigned char *old = m->desc;
     size_t old_n = m->desc_n;
-    int changed;
-    if (work_load_structure(nmz, &net, &e)) return; /* (skipped below when it cannot be described) */
+    int changed, r = work_load_structure(nmz, &net, &e);
+    api_error_clear(&e);
+    if (r) return; /* (skipped below when it cannot be described) */
     app = nmz_net_app_data(net);
     if (app) {
         nmzp_json *a = nmzp_json_parse(app, strlen(app), 8, NULL, 0);
@@ -463,7 +468,7 @@ static void load_model_meta(const char *file, void *ud) {
     memcpy(name, file, n);
     name[n] = '\0';
     if (!store_model_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
-    if (!(text = plat_read_file(path, 64u << 20, &len))) return;
+    if (!(text = plat_read_file(path, SIZE_MAX, &len))) return; /* (2.3.0: whole; it was at most 64 MiB) */
     j = nmzp_json_parse(text, len, 64, NULL, 0);
     free(text);
     if (!j || !(m = calloc(1, sizeof *m))) {
@@ -516,13 +521,17 @@ static void adopt_model(const char *file, void *ud) {
     char name[80], path[CFG_PATH];
     size_t n = strlen(file) - 4;
     nmz_net *net = NULL;
-    api_error e;
+    api_error e = {0};
     mrec *m;
+    int r;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!store_model_name_valid(name) || find_model(sc->project, name)) return;
-    if (plat_join(path, sizeof path, sc->dir, file) || work_load_structure(path, &net, &e)) return;
+    if (!store_model_name_valid(name) || find_model(sc->project, name) || plat_join(path, sizeof path, sc->dir, file))
+        return;
+    r = work_load_structure(path, &net, &e);
+    api_error_clear(&e);
+    if (r) return;
     if ((m = calloc(1, sizeof *m)) != NULL) {
         snprintf(m->project, sizeof m->project, "%s", sc->project);
         snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
@@ -566,7 +575,7 @@ static void load_set_meta(const char *file, void *ud) {
     memcpy(name, file, n);
     name[n] = '\0';
     if (!nmzp_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
-    if (!(text = plat_read_file(path, 1u << 20, &len))) return;
+    if (!(text = plat_read_file(path, SIZE_MAX, &len))) return; /* (2.3.0: whole; it was at most 1 MiB) */
     j = nmzp_json_parse(text, len, 16, NULL, 0);
     free(text);
     if (!j || !(d = calloc(1, sizeof *d))) {
@@ -747,13 +756,13 @@ int store_model_stage_max(const char *project, const char *model) {
     plat_lock(&g_mu);
     for (m = g_models; m; m = m->next) {
         const char *v = m->name + n + 6, *p;
-        long k;
+        long long k;
         if (strcmp(m->project, project) || strncmp(m->name, model, n) || strncmp(m->name + n, "@stage", 6) || !*v) continue;
         for (p = v; *p >= '0' && *p <= '9'; p++) {
         }
-        if (*p || p - v > 6) continue;
-        k = strtol(v, NULL, 10);
-        if (k > best) best = (int)k;
+        if (*p || p - v > 10) continue; /* (2.3.0) an int's digits: it stopped at 6, so stage 1000000 on was missed */
+        k = strtoll(v, NULL, 10);
+        if (k > best && k <= INT_MAX) best = (int)k;
     }
     plat_unlock(&g_mu);
     return best;
@@ -1330,7 +1339,7 @@ int store_put_dataset(const char *project, const char *name, const user *u, cons
 
 /* rel under one of the roots, as an absolute path that stays inside it */
 static int resolve_rooted(const char *rel, char *out, size_t n, api_error *e) {
-    const char *p = g_srv.cfg.dataset_roots;
+    const char *p = CFG_TEXT(g_srv.cfg.dataset_roots);
     const char *c;
     if (!*p) return api_fail(e, NMZP_E_FORBIDDEN, "this server allows no dataset paths ([storage] dataset_roots)");
     if (!*rel || rel[0] == '/' || rel[0] == '\\' || strchr(rel, ':') || strchr(rel, '\\'))
@@ -1372,6 +1381,9 @@ int store_register_dataset(const char *project, const char *name, const user *u,
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
     if (check_format(format, labels, e)) return -1;
     if (set_dir(project, dir, sizeof dir) || plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
+    if (strlen(rel_path) >= sizeof d->rel) /* (refused, never cut: a path of the system's length at most) */
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the dataset path is longer than %d bytes, the system's limit",
+                        (int)sizeof d->rel - 1);
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     if (resolve_rooted(rel_path, d->file, sizeof d->file, e)) {
         free(d);
@@ -1386,12 +1398,9 @@ int store_register_dataset(const char *project, const char *name, const user *u,
     snprintf(d->rel, sizeof d->rel, "%s", rel_path);
     d->size = plat_file_size(d->file);
     d->created = d->last_used = nmzp_now();
-    { /* the hash of a registered file (read once) */
-        size_t n;
-        char *data = plat_read_file(d->file, (size_t)1 << 32, &n);
-        if (data) nmzp_sha256_hex(data, n, d->sha256);
-        free(data);
-    }
+    /* the hash of a registered file, read once as a stream (2.3.0: it was read whole into memory, and a file of
+     * 4 GiB or more had none) */
+    if (file_sha256(d->file, d->sha256)) d->sha256[0] = '\0';
     settings_retention(project, SET_DATASET_RETENTION, &rt);
     plat_lock(&g_mu);
     r = put_set(d, u, overwrite, created, e);
@@ -1695,7 +1704,6 @@ int store_model_stamp(const char *project, const char *name, unsigned long long 
 
 /* ---------------------------------------------- resumable uploads */
 
-#define PARTIAL_HOURS 24 /* an interrupted upload's bytes wait this long for the client to come back */
 
 static int partial_dir(char *out, size_t n) { return plat_join(out, n, g_srv.cfg.datasets_dir, ".partial"); }
 
@@ -1835,10 +1843,13 @@ static void partial_old(const char *file, void *ud) {
     long long now = *(long long *)ud, t;
     if (partial_dir(dir, sizeof dir) || plat_join(p, sizeof p, dir, file)) return;
     t = plat_file_mtime(p);
-    if (t >= 0 && now > t + PARTIAL_HOURS * 3600LL) {
+    /* an interrupted upload's bytes wait [storage] partial_upload_hours for the client to come back (it was 24, fixed) */
+    if (t >= 0 && now - t > g_srv.cfg.partial_upload_hours * 3600LL) {
+        char m[96];
+        snprintf(m, sizeof m, "an interrupted upload's bytes, not resumed within %d hours: deleted",
+                 g_srv.cfg.partial_upload_hours);
         plat_remove(p);
-        log_line(LOG_INFO, "store", "file=%s message=%s", log_quote(file),
-                 log_quote("an interrupted upload's bytes, not resumed within 24 hours: deleted"));
+        log_line(LOG_INFO, "store", "file=%s message=%s", log_quote(file), log_quote(m));
     }
 }
 

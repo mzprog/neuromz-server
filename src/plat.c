@@ -11,6 +11,7 @@
 #include "plat.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +166,19 @@ void plat_cond_broadcast(plat_cond *c) { pthread_cond_broadcast(c); }
 
 /* -------------------------------------------------------------- files */
 
+/* dir/name in memory of its own (NULL: out of memory). (2.3.0) a walk through a directory builds its paths so,
+ * whatever their length: in 1100 bytes, a longer one was skipped without a word */
+static char *join_new(const char *dir, const char *name) {
+    size_t dl = strlen(dir), nl = strlen(name);
+    int need_sep = dl && dir[dl - 1] != '/' && dir[dl - 1] != '\\';
+    char *p;
+    if (dl > SIZE_MAX - nl - 2 || !(p = malloc(dl + nl + 2))) return NULL;
+    memcpy(p, dir, dl);
+    if (need_sep) p[dl++] = PLAT_SEP;
+    memcpy(p + dl, name, nl + 1);
+    return p;
+}
+
 #if defined(_WIN32)
 static wchar_t *wide(const char *s) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
@@ -179,8 +193,20 @@ static wchar_t *wide(const char *s) {
 }
 
 static int narrow(const wchar_t *w, char *out, size_t n) {
-    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL);
+    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n > INT_MAX ? INT_MAX : (int)n, NULL, NULL);
     return k > 0 ? 0 : -1;
+}
+
+/* w as UTF-8 in memory of its own (NULL: out of memory, or not UTF-16) */
+static char *narrow_new(const wchar_t *w) {
+    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char *out;
+    if (k <= 0 || !(out = malloc((size_t)k))) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, k, NULL, NULL) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
 }
 
 /* a path for the file API: one whose full form has 240 characters or more gets the extended-length prefix
@@ -352,10 +378,17 @@ int plat_private_tree(const char *dir, int *opened) {
         struct dirent *e;
         if (!d) return rc;
         while ((e = readdir(d)) != NULL) {
-            char full[1100];
+            char *full;
             struct stat st;
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            if (plat_join(full, sizeof full, dir, e->d_name) || lstat(full, &st)) continue;
+            if (!(full = join_new(dir, e->d_name))) {
+                rc = -1;
+                continue;
+            }
+            if (lstat(full, &st)) {
+                free(full);
+                continue;
+            }
             if (S_ISDIR(st.st_mode)) {
                 if (plat_private_tree(full, opened)) rc = -1;
             } else if (S_ISREG(st.st_mode)) {
@@ -363,6 +396,7 @@ int plat_private_tree(const char *dir, int *opened) {
                 if (plat_private(full, 0, &was)) rc = -1;
                 if (was) (*opened)++;
             }
+            free(full);
         }
         closedir(d);
     }
@@ -518,9 +552,10 @@ static int mkdir1(const char *path) {
 }
 
 int plat_mkdirs(const char *path) {
-    char buf[1024];
     size_t i, n = strlen(path);
-    if (n == 0 || n >= sizeof buf) return -1;
+    char *buf; /* (2.3.0) a path of any length: one of 1024 bytes or more failed */
+    int r;
+    if (n == 0 || !(buf = malloc(n + 1))) return -1;
     memcpy(buf, path, n + 1);
     for (i = 1; i < n; i++) {
         if (buf[i] == '/' || buf[i] == '\\') {
@@ -528,13 +563,15 @@ int plat_mkdirs(const char *path) {
             if (i == 2 && buf[1] == ':') continue; /* C:\ */
             buf[i] = '\0';
             if (!plat_is_dir(buf) && mkdir1(buf)) {
-                buf[i] = c;
+                free(buf);
                 return -1;
             }
             buf[i] = c;
         }
     }
-    return plat_is_dir(buf) || mkdir1(buf) == 0 ? 0 : -1;
+    r = plat_is_dir(buf) || mkdir1(buf) == 0 ? 0 : -1;
+    free(buf);
+    return r;
 }
 
 int plat_remove(const char *path) {
@@ -562,22 +599,28 @@ int plat_rmdir(const char *path) {
 }
 
 int plat_remove_tree(const char *path) {
-    char full[1100];
+    char *full; /* (2.3.0) any length: one of 1100 bytes or more was left behind */
     int rc = 0;
 #if defined(_WIN32)
-    char pattern[1100], name[600];
+    char *pattern, *name;
     wchar_t *wp;
     WIN32_FIND_DATAW fd;
     HANDLE h;
     if (!plat_is_dir(path)) return plat_remove(path);
-    if (plat_join(pattern, sizeof pattern, path, "*") || !(wp = wpath(pattern))) return -1;
+    if (!(pattern = join_new(path, "*"))) return -1;
+    wp = wpath(pattern);
+    free(pattern);
+    if (!wp) return -1;
     h = FindFirstFileW(wp, &fd);
     free(wp);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             const wchar_t *n = fd.cFileName;
             if (n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2]))) continue;
-            if (narrow(n, name, sizeof name) || plat_join(full, sizeof full, path, name)) {
+            name = narrow_new(n);
+            full = name ? join_new(path, name) : NULL;
+            free(name);
+            if (!full) {
                 rc = -1;
                 continue;
             }
@@ -587,6 +630,7 @@ int plat_remove_tree(const char *path) {
             } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? plat_rmdir(full) : plat_remove(full)) {
                 rc = -1;
             }
+            free(full);
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
@@ -599,7 +643,7 @@ int plat_remove_tree(const char *path) {
     if ((d = opendir(path)) != NULL) {
         while ((e = readdir(d)) != NULL) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            if (plat_join(full, sizeof full, path, e->d_name)) {
+            if (!(full = join_new(path, e->d_name))) {
                 rc = -1;
                 continue;
             }
@@ -608,6 +652,7 @@ int plat_remove_tree(const char *path) {
             } else if (plat_remove(full)) {
                 rc = -1;
             }
+            free(full);
         }
         closedir(d);
     }
@@ -710,6 +755,34 @@ char *plat_read_file(const char *path, size_t max, size_t *n) {
     buf[len] = '\0';
     if (n) *n = len;
     return buf;
+}
+
+long long plat_read_line(FILE *f, char **buf, size_t *cap) {
+    size_t len = 0;
+    for (;;) {
+        size_t got;
+        if (*cap - len < 2) { /* room for a piece and its NUL */
+            size_t nc = *cap ? *cap * 2 : 256;
+            char *nb;
+            if (nc < *cap || !(nb = realloc(*buf, nc))) return -1;
+            *buf = nb;
+            *cap = nc;
+        }
+        if (!fgets(*buf + len, (int)(*cap - len > 1u << 30 ? 1u << 30 : *cap - len), f)) {
+            if (!len) return -1; /* the end */
+            break;               /* a last line without its end */
+        }
+        got = strlen(*buf + len);
+        len += got;
+        if (len && (*buf)[len - 1] == '\n') {
+            len--;
+            break;
+        }
+        if (got == 0) break; /* a NUL byte: the line ends there */
+    }
+    if (len && (*buf)[len - 1] == '\r') len--;
+    (*buf)[len] = '\0';
+    return (long long)len;
 }
 
 /* ---------------------------------------------------- on the disk (2.3.0) */
@@ -885,7 +958,7 @@ static void stale_one(const char *name, void *ud) {
     size_t n = strlen(name);
     const char *end = name + n - 4, *b, *a; /* ".tmp" */
     int ours = 0;
-    char path[1100];
+    char *path;
     if (n < 6) return;
     if (name[0] == '.') ours = 1; /* the store's */
     else { /* NAME.PID.K.tmp */
@@ -895,7 +968,10 @@ static void stale_one(const char *name, void *ud) {
         }
         ours = a > name && digits_between(b + 1, end) && digits_between(a + 1, b);
     }
-    if (ours && !plat_join(path, sizeof path, st->dir, name) && !plat_remove(path)) st->n++;
+    if (ours && (path = join_new(st->dir, name)) != NULL) {
+        if (!plat_remove(path)) st->n++;
+        free(path);
+    }
 }
 
 int plat_remove_stale_tmp(const char *dir) {
@@ -906,19 +982,32 @@ int plat_remove_stale_tmp(const char *dir) {
     return st.n;
 }
 
+static int write_file_as(const char *path, const char *tmp, const void *p, size_t n);
+
 int plat_write_file(const char *path, const void *p, size_t n) {
-    char tmp[1100];
-    FILE *f;
+    /* (2.3.0) the temporary name in memory of its own: in 1100 bytes, a longer path's was cut, and written beside
+     * the wrong file */
+    size_t tn = strlen(path) + 64;
+    char *tmp = malloc(tn);
     static unsigned long counter;
     unsigned long k;
+    int r;
+    if (!tmp) return -1;
     /* a unique temporary name next to the target, then an atomic replace */
 #if defined(_WIN32)
     k = (unsigned long)InterlockedIncrement((volatile LONG *)&counter);
-    snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", path, (unsigned long)GetCurrentProcessId(), k);
+    snprintf(tmp, tn, "%s.%lu.%lu.tmp", path, (unsigned long)GetCurrentProcessId(), k);
 #else
     k = __sync_add_and_fetch(&counter, 1);
-    snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", path, (unsigned long)getpid(), k);
+    snprintf(tmp, tn, "%s.%lu.%lu.tmp", path, (unsigned long)getpid(), k);
 #endif
+    r = write_file_as(path, tmp, p, n);
+    free(tmp);
+    return r;
+}
+
+static int write_file_as(const char *path, const char *tmp, const void *p, size_t n) {
+    FILE *f;
     if (!(f = plat_fopen(tmp, "wb"))) return -1;
 #if defined(_WIN32)
     { /* the replacement is as private as the directory makes it, and no less (tokens, accounts) */
@@ -960,22 +1049,29 @@ int plat_write_file(const char *path, const void *p, size_t n) {
 
 int plat_list_dir(const char *dir, const char *suffix, void (*fn)(const char *name, void *user), void *user) {
     size_t sl = strlen(suffix);
+    int rc = 0; /* (2.3.0) every entry, whatever its path's length: in 1100 bytes, a longer one was skipped */
 #if defined(_WIN32)
-    char pattern[1100], name[600];
+    char *pattern, *name;
     wchar_t *wp;
     WIN32_FIND_DATAW fd;
     HANDLE h;
-    if (plat_join(pattern, sizeof pattern, dir, "*")) return -1;
-    if (!(wp = wpath(pattern))) return -1;
+    if (!(pattern = join_new(dir, "*"))) return -1;
+    wp = wpath(pattern);
+    free(pattern);
+    if (!wp) return -1;
     h = FindFirstFileW(wp, &fd);
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
         size_t nl;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (narrow(fd.cFileName, name, sizeof name)) continue;
+        if (!(name = narrow_new(fd.cFileName))) {
+            rc = -1;
+            continue;
+        }
         nl = strlen(name);
         if (nl >= sl && !strcmp(name + nl - sl, suffix)) fn(name, user);
+        free(name);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
@@ -984,14 +1080,20 @@ int plat_list_dir(const char *dir, const char *suffix, void (*fn)(const char *na
     if (!d) return 0;
     while ((e = readdir(d)) != NULL) {
         size_t nl = strlen(e->d_name);
-        char full[1100];
+        char *full;
+        int there;
         if (nl < sl || strcmp(e->d_name + nl - sl, suffix)) continue;
-        if (plat_join(full, sizeof full, dir, e->d_name) || !plat_exists(full)) continue;
-        fn(e->d_name, user);
+        if (!(full = join_new(dir, e->d_name))) {
+            rc = -1;
+            continue;
+        }
+        there = plat_exists(full);
+        free(full);
+        if (there) fn(e->d_name, user);
     }
     closedir(d);
 #endif
-    return 0;
+    return rc;
 }
 
 int plat_join(char *out, size_t n, const char *dir, const char *name) {
@@ -1003,19 +1105,26 @@ int plat_join(char *out, size_t n, const char *dir, const char *name) {
 
 int plat_realpath(const char *path, char *out, size_t n) {
 #if defined(_WIN32)
-    wchar_t *wp = wpath(path), full[1024];
+    wchar_t *wp = wpath(path), *full; /* (2.3.0) the final path whatever its length: one of 1024 or more failed */
     HANDLE h;
-    DWORD k;
+    DWORD k, need;
+    int r;
     if (!wp) return -1;
     h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return -1;
-    k = GetFinalPathNameByHandleW(h, full, 1024, FILE_NAME_NORMALIZED);
+    need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED); /* (with its NUL) */
+    full = need ? malloc((size_t)need * sizeof *full) : NULL;
+    k = full ? GetFinalPathNameByHandleW(h, full, need, FILE_NAME_NORMALIZED) : 0;
     CloseHandle(h);
-    if (k == 0 || k >= 1024) return -1;
-    if (!wcsncmp(full, L"\\\\?\\", 4)) return narrow(full + 4, out, n);
-    return narrow(full, out, n);
+    if (k == 0 || k >= need) {
+        free(full);
+        return -1;
+    }
+    r = !wcsncmp(full, L"\\\\?\\", 4) ? narrow(full + 4, out, n) : narrow(full, out, n);
+    free(full);
+    return r;
 #else
     char buf[PATH_MAX];
     if (!realpath(path, buf)) return -1;
@@ -1061,17 +1170,20 @@ char **plat_utf8_args(int argc, char **argv) {
 
 const char *plat_getenv(const char *name) {
 #if defined(_WIN32)
-    /* the UTF-8 form of a (wide) environment variable; kept per name */
-    static NMZS_TLS char buf[4][2048];
+    /* the UTF-8 form of a (wide) environment variable; the last 4 kept for the thread (2.3.0: whole, in memory of its
+     * own; a value of 2048 bytes or more read as unset) */
+    static NMZS_TLS char *buf[4];
     static NMZS_TLS int k;
     wchar_t *wn = wide(name), *wv;
+    char *v;
     if (!wn) return NULL;
     wv = _wgetenv(wn);
     free(wn);
-    if (!wv) return NULL;
+    if (!wv || !(v = narrow_new(wv))) return NULL;
     k = (k + 1) % 4;
-    if (narrow(wv, buf[k], sizeof buf[k])) return NULL;
-    return buf[k];
+    free(buf[k]);
+    buf[k] = v;
+    return v;
 #else
     return getenv(name);
 #endif
@@ -1091,10 +1203,21 @@ int plat_setenv(const char *name, const char *value) {
 
 int plat_exe_path(char *out, size_t n) {
 #if defined(_WIN32)
-    wchar_t w[1024];
-    DWORD k = GetModuleFileNameW(NULL, w, 1024);
-    if (k == 0 || k >= 1024) return -1;
-    return narrow(w, out, n);
+    /* (2.3.0) a path of any length: one of 1024 characters or more failed */
+    DWORD cap = 1024, k = 0;
+    wchar_t *w = NULL;
+    int r;
+    for (;;) {
+        wchar_t *nw = realloc(w, (size_t)cap * sizeof *w);
+        if (!nw) break;
+        w = nw;
+        k = GetModuleFileNameW(NULL, w, cap);
+        if (k == 0 || k < cap || cap >= 32768) break; /* (32 767: the longest path Windows has) */
+        cap *= 2;
+    }
+    r = w && k > 0 && k < cap ? narrow(w, out, n) : -1;
+    free(w);
+    return r;
 #else
     ssize_t k = readlink("/proc/self/exe", out, n - 1);
     if (k <= 0) return -1;
@@ -1120,51 +1243,106 @@ int plat_stderr_is_terminal(void) {
 #endif
 }
 
-int plat_read_password(const char *prompt, char *out, size_t n) {
-    size_t len;
-    int ok;
+/* a secret's memory, grown: the old copy cleared before it is freed */
+static int secret_grow(char **buf, size_t *cap, size_t need) {
+    size_t nc = *cap ? *cap : 256;
+    char *nb;
+    while (nc < need) {
+        if (nc > SIZE_MAX / 2) return -1;
+        nc *= 2;
+    }
+    if (nc == *cap) return 0;
+    if (!(nb = malloc(nc))) return -1;
+    if (*buf) {
+        memcpy(nb, *buf, *cap);
+        memset(*buf, 0, *cap);
+        free(*buf);
+    }
+    *buf = nb;
+    *cap = nc;
+    return 0;
+}
+
+char *plat_read_password(const char *prompt) {
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    int ok = 1;
 #if defined(_WIN32)
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     int tty = _isatty(_fileno(stdin)) && GetConsoleMode(in, &mode);
     if (tty) {
         /* the console's UTF-16, as UTF-8: fgets would give the console's code page (720, 1252, ...),
-         * and a verifier of those bytes matches no client that sends the password in UTF-8 */
+         * and a verifier of those bytes matches no client that sends the password in UTF-8. Read a piece at a
+         * time to the line's end (2.3.0: it was cut at 511 characters) */
         wchar_t w[512];
-        DWORD got = 0;
+        int got_line = 0;
         fprintf(stderr, "%s", prompt);
         fflush(stderr);
         SetConsoleMode(in, mode & ~(DWORD)ENABLE_ECHO_INPUT);
-        ok = ReadConsoleW(in, w, (DWORD)(sizeof w / sizeof w[0]) - 1, &got, NULL) != 0;
+        while (ok && !got_line) {
+            DWORD got = 0;
+            int k;
+            if (!ReadConsoleW(in, w, (DWORD)(sizeof w / sizeof w[0]) - 1, &got, NULL) || got == 0) {
+                ok = len > 0;
+                break;
+            }
+            w[got] = L'\0';
+            got_line = got > 0 && w[got - 1] == L'\n';
+            k = WideCharToMultiByte(CP_UTF8, 0, w, (int)got, NULL, 0, NULL, NULL);
+            if (k <= 0 || secret_grow(&out, &cap, len + (size_t)k + 1) ||
+                WideCharToMultiByte(CP_UTF8, 0, w, (int)got, out + len, k, NULL, NULL) <= 0)
+                ok = 0;
+            else
+                len += (size_t)k;
+        }
         SetConsoleMode(in, mode);
         fprintf(stderr, "\n");
-        if (ok) {
-            w[got] = L'\0';
-            ok = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) > 0;
-        }
         SecureZeroMemory(w, sizeof w);
     } else {
-        ok = fgets(out, (int)n, stdin) != NULL;
+        int c;
+        while ((c = getc(stdin)) != EOF && c != '\n') {
+            if (secret_grow(&out, &cap, len + 2)) {
+                ok = 0;
+                break;
+            }
+            out[len++] = (char)c;
+        }
+        if (c == EOF && len == 0) ok = 0;
     }
 #else
     struct termios old, quiet;
-    int tty = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &old) == 0;
+    int tty = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &old) == 0, c;
     if (tty) {
         fprintf(stderr, "%s", prompt);
         quiet = old;
         quiet.c_lflag &= ~(tcflag_t)ECHO;
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet);
     }
-    ok = fgets(out, (int)n, stdin) != NULL;
+    /* (2.3.0) the whole line, however long: it was read into 512 bytes, and the rest of a longer line stayed in
+     * standard input */
+    while ((c = getc(stdin)) != EOF && c != '\n') {
+        if (secret_grow(&out, &cap, len + 2)) {
+            ok = 0;
+            break;
+        }
+        out[len++] = (char)c;
+    }
+    if (c == EOF && len == 0) ok = 0;
     if (tty) {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
         fprintf(stderr, "\n");
     }
 #endif
-    if (!ok) return -1;
-    len = strlen(out);
+    if (ok && secret_grow(&out, &cap, len + 1)) ok = 0;
+    if (!ok) {
+        if (out) memset(out, 0, cap);
+        free(out);
+        return NULL;
+    }
+    out[len] = '\0';
     while (len && (out[len - 1] == '\n' || out[len - 1] == '\r')) out[--len] = '\0';
-    return 0;
+    return out;
 }
 
 int plat_stdin_is_terminal(void) {
@@ -1253,7 +1431,8 @@ int plat_config_files(char paths[][PLAT_CONFIG_PATH], const char *state_dir) {
 #else
     (void)state_dir;
     snprintf(paths[np++], PLAT_CONFIG_PATH, "/etc/neuromz/server.conf");
-    if (*plat_home()) snprintf(paths[np++], PLAT_CONFIG_PATH, "%s/.config/neuromz/server.conf", plat_home());
+    if (*plat_home() && strlen(plat_home()) + 30 < PLAT_CONFIG_PATH) /* (a home too long for a path: not looked at) */
+        snprintf(paths[np++], PLAT_CONFIG_PATH, "%s/.config/neuromz/server.conf", plat_home());
 #endif
     return np;
 }

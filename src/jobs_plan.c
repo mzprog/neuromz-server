@@ -14,7 +14,9 @@
  * stage's (the plan's result), as it names a job's.
  */
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,28 +95,47 @@ static int csv_header(const char *l1, size_t n1, const char *l2, size_t n2) {
     return all || any;
 }
 
-/* the lines of a file: its rows (CSV), and the first two (for the header rule) */
-static int count_lines(const char *path, long long *lines, char *l1, size_t n1, char *l2, size_t n2) {
+/* a growing text: bytes added at its end, NUL-terminated (2.3.0: the plan's lines and header, whole) */
+typedef struct gtext {
+    char *p;
+    size_t n, cap;
+} gtext;
+
+static int gtext_add(gtext *t, const void *p, size_t n) {
+    if (n >= SIZE_MAX - t->n) return -1;
+    if (t->n + n + 1 > t->cap) {
+        size_t nc = t->cap ? t->cap : 256;
+        char *np;
+        while (nc < t->n + n + 1) nc = nc > SIZE_MAX / 2 ? t->n + n + 1 : nc * 2;
+        if (!(np = realloc(t->p, nc))) return -1;
+        t->p = np;
+        t->cap = nc;
+    }
+    memcpy(t->p + t->n, p, n);
+    t->n += n;
+    t->p[t->n] = '\0';
+    return 0;
+}
+
+/* the lines of a file: its rows (CSV), and the first two, whole (for the header rule): -1 unread, -2 out of memory */
+static int count_lines(const char *path, long long *lines, gtext *l1, gtext *l2) {
     FILE *f = plat_fopen(path, "rb");
     char buf[65536];
-    size_t got, i, at = 0;
+    size_t got, i;
     long long n = 0;
     int last = '\n';
     if (!f) return -1;
-    l1[0] = l2[0] = '\0';
-    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
-        for (i = 0; i < got; i++) {
-            char *l = n == 0 ? l1 : n == 1 ? l2 : NULL;
-            size_t ln = n == 0 ? n1 : n2;
-            if (buf[i] == '\n') {
-                n++;
-                at = 0;
-            } else if (l && at + 1 < ln) {
-                l[at++] = buf[i];
-                l[at] = '\0';
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
+        for (i = 0; n < 2 && i < got; i++) { /* the first two lines */
+            if (buf[i] == '\n') n++;
+            else if (gtext_add(n == 0 ? l1 : l2, buf + i, 1)) {
+                fclose(f);
+                return -2;
             }
-            last = (unsigned char)buf[i];
         }
+        for (; i < got; i++) n += buf[i] == '\n';
+        last = (unsigned char)buf[got - 1];
+    }
     fclose(f);
     *lines = n + (last != '\n'); /* a last line without its end counts */
     return 0;
@@ -141,16 +162,17 @@ static int store_part(const char *project, const user *u, const char *name, cons
 /* the dataset `src` cut into k parts of about equal size (and rows), NAME.p01 ... */
 static int cut(const char *project, const user *u, plan *pl, int si, const char *path, int k, int header, api_error *e) {
     source *s = &pl->s[si];
-    int csv = !strcmp(s->format, "csv"), digits = k < 100 ? 2 : k < 1000 ? 3 : k < 10000 ? 4 : 5, part = 0;
+    int csv = !strcmp(s->format, "csv"), digits = 2, part = 0;
     long long want_b = (s->bytes + k - 1) / k, want_r = csv && s->rows > 0 ? (s->rows - header + k - 1) / k : 0;
-    long long pb = 0, pr = 0;
-    char head[65536], tmp[CFG_PATH], name[96], sha[65];
-    size_t hn = 0;
+    long long pb = 0, pr = 0, d10;
+    char tmp[CFG_PATH], name[96], sha[65];
+    gtext head = {NULL, 0, 0}; /* (2.3.0) the header, whole: it was cut at 64 KiB */
     FILE *in = plat_fopen(path, "rb"), *out = NULL;
     nmzp_sha256 h;
     unsigned char dig[32], buf[65536];
     size_t got, i, from;
     int at_line_start = 1, in_header = csv && header, r = 0;
+    for (d10 = 100; d10 <= k; d10 *= 10) digits++; /* NAME.p01 .. NAME.p99, then .p001 ... */
     if (!in) return api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
     if (strlen(s->name) + 2 + (size_t)digits > 64) {
         fclose(in);
@@ -165,10 +187,10 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
         }                                                                                                              \
         nmzp_sha256_init(&h);                                                                                          \
         pb = pr = 0;                                                                                                   \
-        if (hn) {                                                                                                      \
-            fwrite(head, 1, hn, out);                                                                                  \
-            nmzp_sha256_update(&h, head, hn);                                                                          \
-            pb = (long long)hn;                                                                                        \
+        if (head.n) {                                                                                                  \
+            fwrite(head.p, 1, head.n, out);                                                                            \
+            nmzp_sha256_update(&h, head.p, head.n);                                                                    \
+            pb = (long long)head.n;                                                                                    \
         }                                                                                                              \
     } while (0)
 #define CLOSE_PART()                                                                                                   \
@@ -193,7 +215,10 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
         for (from = 0, i = 0; i < got; i++) {
             int nl = buf[i] == '\n';
             if (in_header) { /* the header: kept, written at the start of every part */
-                if (hn < sizeof head) head[hn++] = (char)buf[i];
+                if (gtext_add(&head, buf + i, 1)) {
+                    r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+                    goto done;
+                }
                 if (nl) {
                     in_header = 0;
                     from = i + 1;
@@ -246,6 +271,7 @@ done:
         plat_remove(tmp);
     }
     fclose(in);
+    free(head.p);
     return r;
 }
 
@@ -269,18 +295,21 @@ static int pieces(const char *project, const user *u, char (*sets)[65], int n_se
         csv = !strcmp(s->format, "csv");
         text = !strcmp(s->format, "text");
         if (split && csv) { /* its rows, and whether its first line is a header (the request's, or the auto rule's) */
-            char l1[4096], l2[4096];
-            if (count_lines(path, &s->rows, l1, sizeof l1, l2, sizeof l2))
-                return api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
-            hdr = header >= 0 ? header : csv_header(l1, strlen(l1), l2, strlen(l2));
+            gtext l1 = {NULL, 0, 0}, l2 = {NULL, 0, 0};
+            int cr = count_lines(path, &s->rows, &l1, &l2);
+            if (!cr) hdr = header >= 0 ? header : csv_header(l1.p ? l1.p : "", l1.n, l2.p ? l2.p : "", l2.n);
+            free(l1.p);
+            free(l2.p);
+            if (cr == -2) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+            if (cr) return api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
             s->rows -= hdr;
         }
         if (split && (csv || text)) { /* (.nmzd and IDX images train whole) */
             if (lb > 0 && s->bytes > lb) parts = (s->bytes + lb - 1) / lb;
             if (csv && lr > 0 && s->rows > lr && (s->rows + lr - 1) / lr > parts) parts = (s->rows + lr - 1) / lr;
         }
-        if (parts > 99999) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: %lld parts is too many (split_mb, "
-                                           "split_rows)", s->name, parts);
+        if (parts > INT_MAX) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: %lld parts is too many (split_mb, "
+                                             "split_rows)", s->name, parts);
         if (parts > 1) {
             if (store_room(project, u->name, s->bytes, "the parts of the dataset", e) ||
                 cut(project, u, pl, k, path, (int)parts, hdr, e))
@@ -324,7 +353,7 @@ static int stage_base(const char *project, const char *model) {
             strncmp(j->as, "stage", 5) || !*v)
             continue;
         k = strtol(v, &end, 10);
-        if (!*end && k > base && k < 1000000) base = (int)k;
+        if (!*end && k > base && k <= INT_MAX) base = (int)k;
     }
     return base;
 }
@@ -452,6 +481,11 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         plat_lock(&g_mu);
         base = into ? 0 : stage_base(project, model);
         plat_unlock(&g_mu);
+        if (base > INT_MAX - n) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "model %s: its stages are numbered up to %d already: name them "
+                     "(\"labels\")", model, base);
+            goto out;
+        }
         for (k = 0; k < n; k++) {
             const char *l = nmzp_is_nil(labels) ? NULL : nmzp_str(nmzp_at(labels, (size_t)k));
             if (!nmzp_is_nil(labels) && (!l || !nmzp_name_valid(l) || strlen(l) > 24)) {
@@ -506,6 +540,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
             nmzp_mw_init(&sw, &sb);
             jobs_cancel(ids[c], u, &sw, &ce);
             nmzp_buf_free(&sb);
+            api_error_clear(&ce);
         }
         if (own_batch && bid[0]) { /* and its batch, with them when they ended at once (one started ends by itself) */
             nmzp_buf sb;
@@ -516,6 +551,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
             nmzp_mw_init(&sw, &sb);
             jobs_batch_delete(bid, u, &sw, &ce);
             nmzp_buf_free(&sb);
+            api_error_clear(&ce);
         }
         goto out;
     }
@@ -571,6 +607,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         api_error je;
         memset(&je, 0, sizeof je);
         if (jobs_json(ids[k], 0, u, w, &je)) nmzp_mw_nil(w);
+        api_error_clear(&je);
     }
     nmzp_mw_end_arr(w);
     nmzp_mw_end_map(w);

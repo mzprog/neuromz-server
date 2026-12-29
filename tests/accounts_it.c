@@ -22,7 +22,10 @@
  *      running job resumes, the queued ones stay queued; jobs.retry
  *   7. the heartbeat: a server that stops answering is noticed in seconds
  *   8. fuzz: mutated password handshakes and requests of the new
- *      operations; the server still answers */
+ *      operations; the server still answers
+ *   9. (2.3.0) no fixed limits: an admin of a 64-character name and a
+ *      700-byte password from standard input logs in (the password was
+ *      cut at 511 bytes); [auth] max_lockout_s caps the doubling lockout */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +41,7 @@ static proc g_proc;
 static const char *k_laptop = "it-laptop-token-0123456789abcdef";
 static const char *k_boss = "it-boss-token-0123456789abcdef00";
 static const char *k_root_pw = "root password, long enough";
+static char g_long_name[65], g_long_pw[701]; /* (2.3.0) a name of 64 characters, a password of 700 bytes */
 #define ITER 4096
 
 #define CHECK(cond, ...)                                                                                               \
@@ -187,21 +191,27 @@ static nmzp_mw *begin(req *r, const char *op) {
 static const char *call_on(nmzp_client *c, req *r, nmzp_val **v, nmzp_error *eo) {
     static char out[8][48];
     static int k;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *got = NULL;
     int rc;
     nmzp_mw_end_map(&r->w);
     rc = nmzp_call(c, &r->b, &got, &e);
     nmzp_buf_free(&r->b);
     k = (k + 1) % 8;
-    if (eo) *eo = e;
     if (rc == 0) {
         if (v) *v = got;
         else nmzp_val_free(got);
+        nmzp_error_clear(&e);
         return "ok";
     }
     if (v) *v = NULL;
     snprintf(out[k], sizeof out[k], "%s", rc == 1 ? e.name : "connection");
+    if (eo) { /* the caller's now (what it held freed) */
+        nmzp_error_clear(eo);
+        *eo = e;
+    } else {
+        nmzp_error_clear(&e);
+    }
     return out[k];
 }
 
@@ -211,31 +221,37 @@ static const char *call_as(const who *w, req *r, nmzp_val **v) {
     const char *res;
     client_for(&c, w);
     res = call_on(&c, r, v, NULL);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     return res;
 }
 
 /* connect only: "ok", or the error's name */
 static const char *login(const who *w, nmzp_client *keep, nmzp_error *eo) {
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     static char out[48];
     client_for(&c, w);
     if (nmzp_client_connect(&c, &e) == 0) {
         if (keep) *keep = c;
-        else nmzp_client_close(&c);
+        else nmzp_client_free(&c);
+        nmzp_error_clear(&e);
         return "ok";
     }
-    if (eo) *eo = e;
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     snprintf(out, sizeof out, "%s", e.code > 0 ? e.name : "connection");
+    if (eo) { /* the caller's now (what it held freed) */
+        nmzp_error_clear(eo);
+        *eo = e;
+    } else {
+        nmzp_error_clear(&e);
+    }
     return out;
 }
 
 static void upload(const who *w, const char *project, const char *name, const char *data, size_t n, const char **res) {
     nmzp_client c;
     req r;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     begin(&r, "datasets.upload");
     if (project) nmzp_mw_kstr(&r.w, "project", project);
@@ -253,7 +269,8 @@ static void upload(const who *w, const char *project, const char *name, const ch
     }
     nmzp_val_free(v);
     nmzp_buf_free(&r.b);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
+    nmzp_error_clear(&e);
 }
 
 static const char *k_xor = "0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
@@ -468,13 +485,13 @@ static void t_heartbeat(void) {
     char err[200];
     nmzp_client c;
     req r;
-    nmzp_error e;
+    nmzp_error e = {0};
     double t0;
     const char *res;
     memset(&f, 0, sizeof f);
     f.ls = nmzp_listen("127.0.0.1", 0, 4, &f.port, err, sizeof err);
     CHECK(f.ls != NMZP_NO_SOCKET, "a listening socket for the silent server");
-    if (f.ls == NMZP_NO_SOCKET) return;
+    if (f.ls == NMZP_NO_SOCKET) { nmzp_error_clear(&e); return; }
     plat_thread_start(&t, fake_server, &f);
     nmzp_client_init(&c, "127.0.0.1", f.port, "");
     c.ping_ms = 500;
@@ -483,13 +500,14 @@ static void t_heartbeat(void) {
     t0 = nmzp_clock();
     begin(&r, "health");
     res = call_on(&c, &r, NULL, &e);
-    CHECK(!strcmp(res, "connection") && strstr(e.message, "lost") && nmzp_clock() - t0 < 6,
+    CHECK(!strcmp(res, "connection") && strstr(nmzp_error_message(&e), "lost") && nmzp_clock() - t0 < 6,
           "a server that answers nothing, not even PING, is reported lost in seconds (%.1f s: %s)", nmzp_clock() - t0,
-          e.message);
-    nmzp_client_close(&c);
+          nmzp_error_message(&e));
+    nmzp_client_free(&c);
     f.stop = 1;
     plat_thread_join(&t);
     nmzp_close(f.ls);
+    nmzp_error_clear(&e);
 }
 
 /* ------------------------------------------------------------ the parts */
@@ -500,7 +518,7 @@ static who g_root, g_laptop, g_boss, g_alice, g_bob;
 static void t_heartbeat_idle(void) {
     nmzp_client c;
     req r;
-    nmzp_error e;
+    nmzp_error e = {0};
     const char *res;
     client_for(&c, &g_root);
     c.ping_ms = 500;
@@ -509,8 +527,9 @@ static void t_heartbeat_idle(void) {
     nmzp_sleep_ms(3000);
     begin(&r, "health");
     res = call_on(&c, &r, NULL, &e);
-    CHECK(!strcmp(res, "ok"), "after 3 s idle (lost_ms 2 s) the next call still works (%s: %s)", res, e.message);
-    nmzp_client_close(&c);
+    CHECK(!strcmp(res, "ok"), "after 3 s idle (lost_ms 2 s) the next call still works (%s: %s)", res, nmzp_error_message(&e));
+    nmzp_client_free(&c);
+    nmzp_error_clear(&e);
 }
 
 static void t_migration(void) {
@@ -545,6 +564,18 @@ static void t_migration(void) {
     CHECK(code == 0, "--create-admin root reads the password from standard input (exit %d)", code);
     plat_remove(pwfile);
     CHECK(!file_has("accounts.json", k_root_pw), "the accounts file does not hold the password");
+    { /* (2.3.0) a password of 700 bytes from standard input, whole; an admin's name of 64 characters */
+        char *line = malloc(sizeof g_long_pw + 1);
+        if (line) {
+            memcpy(line, g_long_pw, 700);
+            line[700] = '\n';
+            plat_write_file(pwfile, line, 701);
+            free(line);
+        }
+        code = run_once("users", "--create-admin", g_long_name, pwfile);
+        CHECK(code == 0, "--create-admin of a 64-character name, with a 700-byte password (exit %d)", code);
+        plat_remove(pwfile);
+    }
     /* 3. users mode: the tokens are imported */
     CHECK(start("users", NULL) == 0, "the server starts in users mode");
     begin(&r, "models.list");
@@ -567,17 +598,19 @@ static void t_migration(void) {
 
 static void t_logins(void) {
     who wrong = {NULL, "root", "not the password"}, ghost = {NULL, "ghost", "whatever it is"};
-    nmzp_error e;
+    nmzp_error e = {0};
     unsigned char s1[16], s2[16], s3[16];
     long long it1 = 0, it2 = 0;
     int i;
     CHECK(!strcmp(login(&g_root, NULL, NULL), "ok"), "root logs in with the password (the server proves itself too)");
     CHECK(!strcmp(login(&wrong, NULL, &e), "unauthorized"), "a wrong password: unauthorized");
     {
-        char m1[sizeof e.message];
-        memcpy(m1, e.message, sizeof m1);
-        CHECK(!strcmp(login(&ghost, NULL, &e), "unauthorized") && !strcmp(e.message, m1),
+        size_t n1 = strlen(nmzp_error_message(&e)) + 1;
+        char *m1 = malloc(n1);
+        if (m1) memcpy(m1, nmzp_error_message(&e), n1);
+        CHECK(m1 && !strcmp(login(&ghost, NULL, &e), "unauthorized") && !strcmp(nmzp_error_message(&e), m1),
               "an unknown user gets the same answer as a wrong password");
+        free(m1);
     }
     CHECK(raw_challenge("ghost-user", s1, &it1) == 0 && raw_challenge("ghost-user", s2, &it2) == 0 && !memcmp(s1, s2, 16) &&
               it1 == it2 && it1 == ITER,
@@ -587,11 +620,12 @@ static void t_logins(void) {
     for (i = 0; i < 3; i++) login(&ghost, NULL, &e);
     {
         const char *res = login(&ghost, NULL, &e);
-        CHECK(!strcmp(res, "too_many_failures"), "after 3 failures the name is locked (%s: %s)", res, e.message);
+        CHECK(!strcmp(res, "too_many_failures"), "after 3 failures the name is locked (%s: %s)", res, nmzp_error_message(&e));
     }
     nmzp_sleep_ms(2600);
     CHECK(!strcmp(login(&ghost, NULL, &e), "unauthorized"), "and unlocked after lockout_s");
     CHECK(!strcmp(login(&g_root, NULL, NULL), "ok"), "the other names were never locked");
+    nmzp_error_clear(&e);
 }
 
 /* one predict (inputs [0, 1]) as w: the result's name; *cache = where its net came from, *outs = its outputs */
@@ -640,7 +674,8 @@ static void t_users_projects(void) {
     CHECK(!strcmp(call_as(&g_alice, &r, NULL), "forbidden"), "alice may not create users");
     begin(&r, "users.list");
     res = call_as(&g_root, &r, &v);
-    CHECK(v && nmzp_get(v, "items") && nmzp_get(v, "items")->n == 5, "users: root, laptop, boss, alice, bob (%s)", res);
+    CHECK(v && nmzp_get(v, "items") && nmzp_get(v, "items")->n == 6,
+          "users: root, the 64-character admin, laptop, boss, alice, bob (%s)", res);
     nmzp_val_free(v);
     /* alice works in her project */
     upload(&g_alice, NULL, "d", k_xor, strlen(k_xor), &res);
@@ -827,7 +862,7 @@ static void t_tokens_password(void) {
     begin(&r, "users.passwd");
     verifier(&r.w, "alice's NEW password");
     CHECK(!strcmp(call_on(&c, &r, NULL, NULL), "ok"), "and changes her password");
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     CHECK(!strcmp(login(&g_alice, NULL, NULL), "unauthorized"), "the old password stops working");
     CHECK(!strcmp(login(&newpw, NULL, NULL), "ok"), "the new one works");
     g_alice.password = "alice's NEW password";
@@ -942,7 +977,7 @@ static void t_jobs(void) {
         res = call_on(&c, &r, &v, NULL);
         CHECK(!strcmp(res, "ok") && nmzp_get(v, "items")->n == 5, "filtered by batch: its 5");
         nmzp_val_free(v);
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
     }
     /* wait for the queue to drain (2 workers) */
     for (i = 0; i < 1200; i++) {
@@ -1044,11 +1079,12 @@ static void t_jobs(void) {
         nmzp_mw_kstr(&r.w, "id", "j999999");
         {
             nmzp_client c;
-            nmzp_error e;
+            nmzp_error e = {0};
             client_for(&c, &g_alice);
             res = call_on(&c, &r, NULL, &e);
-            nmzp_client_close(&c);
-            CHECK(!strcmp(res, "not_found") && strstr(e.message, "j999999"), "an error names the job (%s)", e.message);
+            nmzp_client_free(&c);
+            CHECK(!strcmp(res, "not_found") && strstr(nmzp_error_message(&e), "j999999"), "an error names the job (%s)", nmzp_error_message(&e));
+            nmzp_error_clear(&e);
         }
     }
 }
@@ -1154,6 +1190,50 @@ static void t_fuzz(int n) {
     CHECK(alive, "fuzz: %d mutated password handshakes and requests of the new operations, the server still answers", n);
 }
 
+/* how many times needle is in the test directory's file name */
+static int count_in(const char *name, const char *needle) {
+    char path[1100], *t, *p;
+    size_t n;
+    int k = 0;
+    path_in(path, sizeof path, name);
+    if (!(t = plat_read_file(path, (size_t)-1, &n))) return 0;
+    for (p = t; (p = strstr(p, needle)) != NULL; p += strlen(needle)) k++;
+    free(t);
+    return k;
+}
+
+/* 2.3.0: no fixed limits. The admin t_migration made, of a 64-character name and a 700-byte password, logs in
+ * with it, not with its first 511 bytes (the line was cut there); [auth] max_lockout_s caps the doubling of a
+ * lockout in a row (it was a day, fixed): with lockout_s = max_lockout_s = 2, the second lockout lasts 2 s, not 4 */
+static void t_limits(void) {
+    char cut[512];
+    who lw = {NULL, g_long_name, g_long_pw}, lc = {NULL, g_long_name, cut};
+    who ghost = {NULL, "lockcap-ghost", "not a password at all"};
+    nmzp_error e = {0};
+    const char *res;
+    int i;
+    memcpy(cut, g_long_pw, 511);
+    cut[511] = '\0';
+    CHECK(!strcmp(res = login(&lw, NULL, &e), "ok"), "the 64-character admin logs in with the 700-byte password (%s: %s)",
+          res, nmzp_error_message(&e));
+    CHECK(!strcmp(res = login(&lc, NULL, &e), "unauthorized"), "and not with its first 511 bytes (%s)", res);
+    proc_stop(&g_proc);
+    CHECK(start("users", "auth.max_lockout_s=2") == 0, "the server starts with [auth] max_lockout_s = 2");
+    for (i = 0; i < 3; i++) login(&ghost, NULL, &e);
+    CHECK(!strcmp(res = login(&ghost, NULL, &e), "too_many_failures"), "3 failures lock the name (%s)", res);
+    nmzp_sleep_ms(2600);
+    for (i = 0; i < 3; i++) login(&ghost, NULL, &e); /* a lockout in a row: it would double to 4 s */
+    CHECK(!strcmp(res = login(&ghost, NULL, &e), "too_many_failures") && e.retry_after_s <= 2,
+          "the second lockout in a row is locked again, for at most max_lockout_s (%s, retry after %ld s)", res,
+          e.retry_after_s);
+    nmzp_sleep_ms(300); /* (the audit line is written) */
+    CHECK(count_in("audit.log", "what=u:lockcap-ghost seconds=2") == 2 && !count_in("audit.log", "what=u:lockcap-ghost seconds=4"),
+          "the audit log has two lockouts of 2 s, none of 4 (%d)", count_in("audit.log", "what=u:lockcap-ghost seconds=2"));
+    nmzp_sleep_ms(2300);
+    CHECK(!strcmp(res = login(&ghost, NULL, &e), "unauthorized"), "unlocked after 2 s (%s)", res);
+    nmzp_error_clear(&e);
+}
+
 int main(int argc, char **argv) {
     int i;
     for (i = 1; i < argc; i++) {
@@ -1181,6 +1261,8 @@ int main(int argc, char **argv) {
     path_in(g_port_file, sizeof g_port_file, "port");
     path_in(g_log, sizeof g_log, "server.log");
     g_root.user = "root", g_root.password = k_root_pw;
+    for (i = 0; i < 64; i++) g_long_name[i] = (char)('a' + i % 26);
+    for (i = 0; i < 700; i++) g_long_pw[i] = (char)('A' + i % 26); /* (letters: a password's bytes, no line end) */
     g_laptop.token = k_laptop;
     g_boss.token = k_boss;
     g_alice.user = "alice", g_alice.password = "alice's password";
@@ -1195,6 +1277,7 @@ int main(int argc, char **argv) {
     t_jobs();
     t_conformance();
     t_fuzz(plat_getenv("NMZS_FUZZ") ? atoi(plat_getenv("NMZS_FUZZ")) : 300);
+    t_limits();
     proc_stop(&g_proc);
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

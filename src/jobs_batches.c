@@ -38,7 +38,7 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     nmzp_mw_kstr(w, "id", b->id);
     nmzp_mw_kstr(w, "project", b->project);
     nmzp_mw_kstr(w, "owner", b->owner);
-    nmzp_mw_kstr(w, "label", b->label[0] ? b->label : NULL);
+    nmzp_mw_kstr(w, "label", b->label && b->label[0] ? b->label : NULL);
     nmzp_mw_kint(w, "created", b->created);
     if (b->expected) nmzp_mw_kint(w, "expected", b->expected); /* the jobs announced at its creation */
     nmzp_mw_kstr(w, "state", state);
@@ -57,8 +57,11 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
 
 int jobs_batch_create(const char *project, const char *label, long jobs, const user *u, nmzp_mw *w, api_error *e) {
     batch *b;
-    if (label && strlen(label) > 128) return api_fail(e, NMZP_E_BAD_REQUEST, "a label of at most 128 bytes");
     if (!(b = calloc(1, sizeof *b))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    if (label && *label && !(b->label = str_printf("%s", label))) {
+        free(b);
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    }
     plat_lock(&g_mu);
     if (jobs > 0) { /* all of them fit now (queued or held), or the batch is refused whole */
         long q, h;
@@ -66,6 +69,7 @@ int jobs_batch_create(const char *project, const char *label, long jobs, const u
         jobs_room_now(project, u->name, &q, &h);
         if (jobs > q + h) {
             plat_unlock(&g_mu);
+            free(b->label);
             free(b);
             return api_fail(e, NMZP_E_QUEUE_FULL, "a batch of %ld jobs does not fit: %ld fit now (%ld in the queue, %ld held for "
                             "it; max_held_per_user %d, max_held %d); submit at most %ld, or wait for jobs to finish",
@@ -77,7 +81,6 @@ int jobs_batch_create(const char *project, const char *label, long jobs, const u
     snprintf(b->id, sizeof b->id, "b%ld", b->seq);
     snprintf(b->project, sizeof b->project, "%s", project);
     snprintf(b->owner, sizeof b->owner, "%s", u->name);
-    snprintf(b->label, sizeof b->label, "%s", label ? label : "");
     b->created = nmzp_now();
     b->next = g_batches;
     g_batches = b;
@@ -274,6 +277,7 @@ int jobs_prune(const char *project, const char *model, const char *tag, const ch
             if (!job_file(b->id, ".batch.json", p, sizeof p)) plat_remove(p);
         }
         *pb = b->next;
+        free(b->label);
         free(b);
     }
     nmzp_mw_end_arr(w);
@@ -328,6 +332,7 @@ int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
             char p[CFG_PATH];
             if (!job_file(b->id, ".batch.json", p, sizeof p)) plat_remove(p);
             *pb = b->next;
+            free(b->label);
             free(b);
             break;
         }

@@ -45,10 +45,12 @@ extern server g_srv;
 
 /* ------------------------------------------------------------- errors */
 
-/* an error to answer with: the protocol's code (NMZP_E_...) and a message */
+/* an error to answer with: the protocol's code (NMZP_E_...) and a message. (2.3.0) The message is whole, in memory
+ * of its own (it was message[700], cut to fit): start each api_error as {0} (or memset), read the message with
+ * api_error_text, and free it with api_error_clear. api_fail frees what it had. */
 typedef struct api_error {
     int code;
-    char message[700];
+    char *message; /* NULL = none */
     char job[24];       /* the job the error is about ("" = none): sent in details {"job": ...} */
     long retry_after_s; /* > 0: sent in details {"retry_after_s": ...} */
 } api_error;
@@ -56,6 +58,14 @@ typedef struct api_error {
 int api_fail(api_error *e, int code, const char *fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 3, 4)))
+#endif
+    ;
+const char *api_error_text(const api_error *e); /* the message, "" if none */
+void api_error_clear(api_error *e);            /* the message freed; the error empty again */
+/* a text formatted whole, in memory of its own (free it): NULL only when out of memory */
+char *str_printf(const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 1, 2)))
 #endif
     ;
 /* the library's last error as invalid_argument (GPU memory: out_of_memory, ...) */
@@ -435,11 +445,25 @@ int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int
 int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, nmzp_mw *w, api_error *e);
 /* models.gradcheck: the numerical gradient check of the request's sample, its fields into w */
 int work_gradcheck(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
+/* (2.3.0) the library's line of a training configuration (nmz_train_describe), and a net's training setting i
+ * (nmz_net_train_setting), whole however long (a long lr_steps): malloc'd, NULL when out of memory. They were cut
+ * at 511 to 599 bytes, and a setting at 255. */
+char *work_train_describe(const nmz_train_opts *o);
+char *work_train_setting(const nmz_net *net, int i);
 /* training options (`options` or `args`) applied onto o; also validates */
 int work_options(const nmzp_val *req, nmz_train_opts *o, api_error *e);
+/* (2.3.0) a list of arguments, as many and as long as they come (each in memory of its own): it was at most 256 or
+ * 512 of them, of at most 63 or 1023 bytes, and an `options` value of 63 bytes or more (a long lr_steps) was
+ * refused. Start it {0}; arg_list_free it. */
+typedef struct arg_list {
+    char **av;
+    int ac, cap;
+} arg_list;
+int arg_push(arg_list *a, const char *s, api_error *e); /* a copy of s at the end; 0 = ok */
+void arg_list_free(arg_list *a);
 /* the program's option arguments for an `options` map ({"lr": 0.01} -> "--lr" "0.01"):
- * appended to av (strings in store), at most max; 0 = ok */
-int work_option_tokens(const nmzp_val *options, char **av, char (*store)[64], int max, int *ac, api_error *e);
+ * appended to a; 0 = ok */
+int work_option_tokens(const nmzp_val *options, arg_list *a, api_error *e);
 
 /* --------------------------------------------------------------- jobs */
 

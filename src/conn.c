@@ -46,7 +46,8 @@ typedef struct inflight {
 
 typedef struct conn {
     nmzp_socket s;
-    char peer[64], session[24], client[80];
+    /* client: the HELLO's "client/version", at most 64 and 32 bytes (PROTOCOL.md §5.2; it was cut at 40 bytes) */
+    char peer[64], session[24], client[64 + 1 + 32 + 1];
     char protocol[16]; /* the version both sides speak ("1.1"): the smaller minor of the two (§5.4) */
     user u;
     plat_mutex send_mu, mu;
@@ -59,6 +60,7 @@ typedef struct conn {
     double last_rx;
     double held_since; /* the reader handling a frame (an upload's bytes to the disk) since then; 0 = reading */
     int watched, ending; /* a thread tells the client the server lives while the reader is held; the end */
+    int welcomed;        /* WELCOME went out: the handshake's 65 536 bytes a frame no longer hold (§3) */
 } conn;
 
 /* --------------------------------------------------------------- sending */
@@ -104,13 +106,40 @@ int conn_send(void *cv, int type, int flags, uint32_t id, const void *p, size_t 
     return r;
 }
 
+/* an ERROR. Its message goes whole when the frame holds it; only one larger than the frame the client takes (§3:
+ * 65 536 bytes in the handshake, its max_frame after) is shortened to fit, ending in "...", at a UTF-8 character's
+ * start (2.3.0: such an ERROR was not sent at all) */
 static int send_code(conn *c, uint32_t id, int code, const char *msg, const void *details, size_t dn) {
+    size_t limit = c->welcomed ? c->max_out : (c->max_out < 65536 ? c->max_out : 65536), ml = strlen(msg);
+    char *short_msg = NULL;
     nmzp_buf b;
     int r;
     nmzp_buf_init(&b);
     nmzp_error_payload(&b, code, msg, details, dn);
+    if (b.len > limit && dn) { /* the details first: they are for programs, the message for people */
+        details = NULL;
+        dn = 0;
+        nmzp_buf_free(&b);
+        nmzp_buf_init(&b);
+        nmzp_error_payload(&b, code, msg, NULL, 0);
+    }
+    while (b.len > limit && ml) {
+        size_t over = b.len - limit + 16; /* (16: "..." and a str header's bytes) */
+        char *nm;
+        ml = over < ml ? ml - over : 0;
+        while (ml && ((unsigned char)msg[ml] & 0xC0) == 0x80) ml--;
+        if (!(nm = malloc(ml + 4))) break;
+        memcpy(nm, msg, ml);
+        memcpy(nm + ml, "...", 4);
+        free(short_msg);
+        short_msg = nm;
+        nmzp_buf_free(&b);
+        nmzp_buf_init(&b);
+        nmzp_error_payload(&b, code, short_msg, NULL, 0);
+    }
     r = conn_send(c, NMZP_ERROR, 0, id, b.data, b.len);
     nmzp_buf_free(&b);
+    free(short_msg);
     return r;
 }
 
@@ -118,14 +147,15 @@ int conn_send_error(void *cv, uint32_t id, const api_error *e) {
     nmzp_buf d;
     nmzp_mw w;
     int r;
-    if (!e->job[0] && e->retry_after_s <= 0) return send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, e->message, NULL, 0);
+    if (!e->job[0] && e->retry_after_s <= 0)
+        return send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, api_error_text(e), NULL, 0);
     nmzp_buf_init(&d); /* details: the job it is about, when to try again */
     nmzp_mw_init(&w, &d);
     nmzp_mw_map(&w);
     if (e->job[0]) nmzp_mw_kstr(&w, "job", e->job);
     if (e->retry_after_s > 0) nmzp_mw_kint(&w, "retry_after_s", e->retry_after_s);
     nmzp_mw_end_map(&w);
-    r = send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, e->message, d.data, d.len);
+    r = send_code((conn *)cv, id, e->code ? e->code : NMZP_E_INTERNAL, api_error_text(e), d.data, d.len);
     nmzp_buf_free(&d);
     return r;
 }
@@ -284,7 +314,8 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         snprintf(msg, sizeof msg, "the HELLO's map cannot be read: %s", err);
         return fatal(c, NMZP_E_PROTOCOL, msg);
     }
-    snprintf(c->client, sizeof c->client, "%.40s/%.32s", nmzp_get_str(v, "client") ? nmzp_get_str(v, "client") : "?",
+    /* (the protocol's longest name and version fit whole; a longer one, against the protocol, is cut for the log) */
+    snprintf(c->client, sizeof c->client, "%.64s/%.32s", nmzp_get_str(v, "client") ? nmzp_get_str(v, "client") : "?",
              nmzp_get_str(v, "version") ? nmzp_get_str(v, "version") : "?");
     if (use_hmac) { /* §6: a proof, never a token or a password */
         size_t nn = 0;
@@ -310,16 +341,13 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
             return fatal(c, NMZP_E_UNAUTHORIZED, "a password hello names its \"user\" (a valid name)");
         }
         if (accounts_locked(password ? login : "", ip, &retry)) { /* locked: before anything is checked */
-            char msg[200];
-            api_error le;
-            snprintf(msg, sizeof msg, "too many failed logins%s: try again in %ld s", password ? " for this user name" : " from this address",
-                     retry);
+            api_error le = {0};
             audit_line("login_refused", "user=%s ip=%s reason=locked retry_after_s=%ld", log_quote(password ? login : "-"), c->peer, retry);
-            memset(&le, 0, sizeof le);
-            le.code = NMZP_E_TOO_MANY_FAILURES;
-            snprintf(le.message, sizeof le.message, "%s", msg);
+            api_fail(&le, NMZP_E_TOO_MANY_FAILURES, "too many failed logins%s: try again in %ld s",
+                     password ? " for this user name" : " from this address", retry);
             le.retry_after_s = retry;
             conn_send_error(c, 0, &le);
+            api_error_clear(&le);
             nmzp_val_free(v);
             return -1;
         }
@@ -420,6 +448,7 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         r = nmzp_mw_done(&w) || conn_send(c, NMZP_WELCOME, 0, 0, out.data, out.len);
         nmzp_buf_free(&out);
         if (r) return -1;
+        c->welcomed = 1;
         auth_perms_text(c->u.perms, perms, sizeof perms);
         log_line(LOG_INFO, "connection", "session=%s ip=%s user=%s permissions=%s auth=%s project=%s client=%s", c->session,
                  c->peer, log_quote(c->u.name), perms, c->u.via, c->u.project, log_quote(c->client));
@@ -500,13 +529,14 @@ static int start(conn *c, inflight *f) {
     c->n_threads++;
     plat_unlock(&c->mu);
     if (plat_thread_detached(request_thread, f)) {
-        api_error e;
+        api_error e = {0};
         plat_lock(&c->mu);
         c->n_threads--;
         f->has_thread = 0;
         plat_unlock(&c->mu);
         api_fail(&e, NMZP_E_UNAVAILABLE, "the server cannot start a thread for this request now");
         conn_send_error(c, f->rq.id, &e);
+        api_error_clear(&e);
         plat_lock(&c->mu);
         if (f->linked) unlink_req(c, f);
         plat_unlock(&c->mu);
@@ -562,15 +592,18 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         return 0;
     }
     op = nmzp_get_str(v, "op");
-    if (!op || strlen(op) >= sizeof f->rq.op) {
+    if (!op) {
         nmzp_val_free(v);
         send_code(c, h->id, NMZP_E_BAD_REQUEST, "a request needs \"op\" (a str): the operation", NULL, 0);
         return 0;
     }
-    if ((stream = api_takes_stream(op)) < 0) {
-        snprintf(msg, sizeof msg, "no operation '%.47s' (PROTOCOL.md §12)", op);
+    /* (an operation's name fits rq.op: every name longer is unknown, and said whole: 2.3.0, it was cut at 47 bytes,
+     * and one of 48 bytes or more was called a missing "op") */
+    if (strlen(op) >= sizeof f->rq.op || (stream = api_takes_stream(op)) < 0) {
+        char *m = str_printf("no operation '%s' (PROTOCOL.md §12)", op);
         nmzp_val_free(v);
-        send_code(c, h->id, NMZP_E_UNKNOWN_OPERATION, msg, NULL, 0);
+        send_code(c, h->id, NMZP_E_UNKNOWN_OPERATION, m ? m : "no such operation (PROTOCOL.md §12)", NULL, 0);
+        free(m);
         return 0;
     }
     body = more && !nmzp_is_nil(nmzp_get(v, "request_size")); /* a request larger than a frame (§8.3) */
@@ -666,11 +699,12 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
                 return 0;
             }
             { /* the bytes still to come must fit the quotas and the disk */
-                api_error e;
+                api_error e = {0};
                 if (store_room(proj, c->u.name, size - off, "this upload", &e)) {
                     nmzp_val_free(v);
                     free(f);
-                    send_code(c, h->id, e.code, e.message, NULL, 0);
+                    send_code(c, h->id, e.code, api_error_text(&e), NULL, 0);
+                    api_error_clear(&e);
                     return 0;
                 }
             }
@@ -693,12 +727,13 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     }
     if (stream && !f->pf) { /* not resumable: the bytes go to a file of their own, once they fit */
         const char *proj = nmzp_get_str(v, "project");
-        api_error e;
+        api_error e = {0};
         if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
         if (store_room(proj, c->u.name, size, "this upload", &e)) {
             nmzp_val_free(v);
             free(f);
-            send_code(c, h->id, e.code, e.message, NULL, 0);
+            send_code(c, h->id, e.code, api_error_text(&e), NULL, 0);
+            api_error_clear(&e);
             return 0;
         }
         if (upload_temp_path(proj, c->u.name, f->ppath, sizeof f->ppath) || !(f->pf = plat_fopen(f->ppath, "wb"))) {
@@ -711,8 +746,14 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     }
     if (stream && !strcmp(op, "datasets.upload")) { /* "encoding": "zstd" */
         const char *enc = nmzp_get_str(v, "encoding");
-        if (enc && strcmp(enc, "zstd")) {
-            snprintf(msg, sizeof msg, "\"encoding\" is \"zstd\" or absent, not '%.40s'", enc);
+        if (enc && strcmp(enc, "zstd")) { /* (2.3.0: the value whole; it was cut at 40 bytes) */
+            char *m = str_printf("\"encoding\" is \"zstd\" or absent, not '%s'", enc);
+            close_file(f, 1);
+            nmzp_val_free(v);
+            free(f);
+            send_code(c, h->id, NMZP_E_BAD_REQUEST, m ? m : "\"encoding\" is \"zstd\" or absent", NULL, 0);
+            free(m);
+            return 0;
         } else if (enc && g_srv.cfg.upload_zstd_window_mb <= 0) {
             snprintf(msg, sizeof msg, "this server takes uncompressed uploads only (upload_zstd_window_mb 0)");
         } else if (enc) {
@@ -1026,23 +1067,23 @@ static conn *new_conn(nmzp_socket s, const char *peer) {
 }
 
 int conn_run(char *err, size_t errn) {
-    nmzp_socket ls = nmzp_listen(g_srv.cfg.bind, g_srv.cfg.port, 128, &g_port, err, errn);
+    nmzp_socket ls = nmzp_listen(CFG_TEXT(g_srv.cfg.bind), g_srv.cfg.port, g_srv.cfg.listen_backlog, &g_port, err, errn);
     double last_sweep = nmzp_clock(), last_gpu_check = nmzp_clock();
-    int i;
+    long long i;
     if (ls == NMZP_NO_SOCKET) return -1;
-    log_line(LOG_INFO, "listen", "address=%s port=%d protocol=%s", g_srv.cfg.bind, g_port, NMZP_PROTOCOL);
+    log_line(LOG_INFO, "listen", "address=%s port=%d protocol=%s", log_quote(CFG_TEXT(g_srv.cfg.bind)), g_port, NMZP_PROTOCOL);
     while (!g_srv.stop) {
         char peer[64];
         int timed_out = 0, busy;
         nmzp_socket s = nmzp_accept(ls, 500, &timed_out, peer, sizeof peer);
         conn *c;
-        if (nmzp_clock() - last_gpu_check > 10) { /* the GPU's idle release */
+        if (nmzp_clock() - last_gpu_check > g_srv.cfg.idle_check_s) { /* the GPU's idle release ([compute] idle_check_s) */
             work_gpu_idle_check();
             mcache_idle_check(); /* the model cache's idle release */
             chat_sweep(nmzp_clock()); /* chat sessions unused for [chat] idle_minutes */
             last_gpu_check = nmzp_clock();
         }
-        if (nmzp_clock() - last_sweep > 60) {
+        if (nmzp_clock() - last_sweep > g_srv.cfg.sweep_s) { /* ([storage] sweep_s) */
             store_sweep(nmzp_now());
             partial_sweep(nmzp_now());
             jobs_sweep(nmzp_now());
@@ -1084,7 +1125,8 @@ int conn_run(char *err, size_t errn) {
         }
     }
     nmzp_close(ls);
-    for (i = 0; i < 150; i++) { /* let the connections say goodbye and finish (15 s at most) */
+    for (i = 0; i < 10LL * g_srv.cfg.shutdown_wait_s; i++) { /* let the connections say goodbye and finish
+                                                                  * ([network] shutdown_wait_s) */
         int n;
         plat_lock(&g_mu);
         n = g_active;

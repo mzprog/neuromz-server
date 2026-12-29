@@ -72,7 +72,7 @@ static void trim(size_t limit) {
     }
 }
 
-static size_t limit_bytes(void) { return (size_t)g_srv.cfg.dataset_cache_mb << 20; }
+static size_t limit_bytes(void) { return config_mib(g_srv.cfg.dataset_cache_mb); }
 
 int dcache_get(const char *sha, const char *path, const char *name, int binary, const nmz_table **out, dcache_ref *ref,
                api_error *e) {
@@ -105,14 +105,11 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
         t = NULL;
         if ((s = nmz_table_load(&t, path, &to)) != NMZ_OK) {
             /* the message names the dataset, not the server's file, which the user never sees */
-            char why[600];
             const char *m = nmz_last_error(), *p = strstr(m, path);
-            if (p)
-                snprintf(why, sizeof why, "%.*s%s%s", (int)(p - m), m, name, p + strlen(path));
-            else
-                snprintf(why, sizeof why, "%s", m);
-            return api_fail(e, s == NMZ_ERR_NOMEM ? NMZP_E_OUT_OF_MEMORY : NMZP_E_INVALID_ARGUMENT, "reading the data: %s",
-                            why);
+            int code = s == NMZ_ERR_NOMEM ? NMZP_E_OUT_OF_MEMORY : NMZP_E_INVALID_ARGUMENT;
+            if (p) /* (2.3.0) whole: it was cut at 599 bytes */
+                return api_fail(e, code, "reading the data: %.*s%s%s", (int)(p - m), m, name, p + strlen(path));
+            return api_fail(e, code, "reading the data: %s", m);
         }
         if (sha[0] && !binary) { /* an uploaded .nmzd is read as it is */
             char dir[CFG_PATH];

@@ -1,5 +1,6 @@
 /* jobs_files.c — the queue on disk (jobs.c): a job's ID.json and ID.events,
  * a batch's ID.batch.json, and reading a job's request back. */
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,9 +12,10 @@
 /* --------------------------------------------------------------- files */
 
 int job_file(const char *id, const char *ext, char *out, size_t n) {
-    char f[48];
-    snprintf(f, sizeof f, "%s%s", id, ext);
-    return plat_join(out, n, g_srv.cfg.jobs_dir, f);
+    char *f = str_printf("%s%s", id, ext); /* (2.3.0: whole; it was cut at 47 characters) */
+    int r = f ? plat_join(out, n, g_srv.cfg.jobs_dir, f) : -1;
+    free(f);
+    return r;
 }
 
 static void hexs(nmzp_jw *w, const char *k, const unsigned char *p, size_t n) {
@@ -141,7 +143,7 @@ void job_extras(job *j, const nmzp_val *req) {
         double f = 0, sp = 0;
         j->stage_k = j->stage_n = 0;
         j->sched_from = j->sched_span = 0;
-        if (st && nmzp_get_int(st, "k", &k) && nmzp_get_int(st, "n", &n) && k >= 1 && k <= n && n <= 100000) {
+        if (st && nmzp_get_int(st, "k", &k) && nmzp_get_int(st, "n", &n) && k >= 1 && k <= n && n <= INT_MAX) {
             j->stage_k = (int)k;
             j->stage_n = (int)n;
             if (nmzp_get_num(st, "schedule_from", &f) && nmzp_get_num(st, "schedule_span", &sp) && f >= 0 && sp > 0 &&
@@ -163,7 +165,7 @@ void job_extras(job *j, const nmzp_val *req) {
 /* the datasets and normalize_from of a job from its request (submit, load) */
 void fill_from_body(job *j) {
     nmzp_val *req = nmzp_decode(j->body, j->body_n, NULL, 0);
-    api_error e;
+    api_error e = {0};
     const char *nf;
     free(j->sets);
     j->sets = NULL;
@@ -173,6 +175,7 @@ void fill_from_body(job *j) {
     j->vsets = NULL;
     j->n_vsets = 0;
     if (req && request_vsets(req, &j->vsets, &j->n_vsets, &e) != 0) j->n_vsets = 0;
+    api_error_clear(&e);
     nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
     snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && nmzp_name_valid(nf) ? nf : "");
     job_extras(j, req);
@@ -209,7 +212,7 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kstr(&w, "as", j->as);
     nmzp_jw_knum(&w, "order", j->order); /* a waiting job's place */
     nmzp_jw_kbool(&w, "paused", j->paused);
-    if (j->refused[0]) nmzp_jw_kstr(&w, "refused", j->refused); /* (2.3.0: only for such a job) */
+    if (JT(j->refused)[0]) nmzp_jw_kstr(&w, "refused", j->refused); /* (2.3.0: only for such a job) */
     nmzp_jw_kint(&w, "checkpoint_every", j->ckpt_every);
     nmzp_jw_kint(&w, "checkpoint_epoch", j->ckpt_epoch);
     nmzp_jw_kint(&w, "checkpoint_minutes", j->ckpt_minutes);
@@ -269,7 +272,7 @@ void write_job(job *j) { /* lock held */
     nmzp_jw_kint(&w, "created", j->created);
     nmzp_jw_kint(&w, "started", j->started);
     nmzp_jw_kint(&w, "finished", j->finished);
-    nmzp_jw_kstr(&w, "config", j->config);
+    nmzp_jw_kstr(&w, "config", JT(j->config));
     nmzp_jw_kint(&w, "epoch", j->epoch);
     nmzp_jw_kint(&w, "epochs", j->epochs);
     nmzp_jw_kint(&w, "batches", j->batches);
@@ -307,7 +310,7 @@ void write_job(job *j) { /* lock held */
         nmzp_jw_end_obj(&w);
     }
     nmzp_jw_kstr(&w, "error", j->err_code);
-    nmzp_jw_kstr(&w, "message", j->err_msg);
+    nmzp_jw_kstr(&w, "message", JT(j->err_msg));
     nmzp_jw_knum(&w, "gpu_memory_peak_mb", j->gpu_peak_mb);
     if (j->body) hexs(&w, "request_mp", j->body, j->body_n);
     if (j->result_mp) hexs(&w, "result_mp", j->result_mp, j->result_n);
@@ -363,7 +366,7 @@ void write_batch(const batch *b) { /* lock held */
     nmzp_jw_kint(&w, "seq", b->seq);
     nmzp_jw_kstr(&w, "project", b->project);
     nmzp_jw_kstr(&w, "owner", b->owner);
-    nmzp_jw_kstr(&w, "label", b->label);
+    nmzp_jw_kstr(&w, "label", b->label ? b->label : "");
     nmzp_jw_kint(&w, "created", b->created);
     if (b->expected) nmzp_jw_kint(&w, "expected", b->expected);
     nmzp_jw_end_obj(&w);

@@ -3,6 +3,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "nmzp.h"
@@ -37,23 +38,82 @@ int log_level_parse(const char *s) {
     return -1;
 }
 
+/* log_quote's ring: 8 values of this thread, each in memory that grows to fit (a value is never cut), freed
+ * when the thread ends */
+typedef struct quote_ring {
+    char *buf[8];
+    size_t cap[8];
+    int k;
+} quote_ring;
+
+#if defined(_WIN32)
+static DWORD g_ring_key = FLS_OUT_OF_INDEXES;
+static INIT_ONCE g_ring_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI ring_free(void *p) {
+#else
+static pthread_key_t g_ring_key;
+static pthread_once_t g_ring_once = PTHREAD_ONCE_INIT;
+static void ring_free(void *p) {
+#endif
+    quote_ring *r = p;
+    int i;
+    if (!r) return;
+    for (i = 0; i < 8; i++) free(r->buf[i]);
+    free(r);
+}
+#if defined(_WIN32)
+static BOOL CALLBACK ring_init(PINIT_ONCE o, PVOID a, PVOID *c) {
+    (void)o, (void)a, (void)c;
+    g_ring_key = FlsAlloc(ring_free);
+    return TRUE;
+}
+#else
+static void ring_init(void) { (void)pthread_key_create(&g_ring_key, ring_free); }
+#endif
+
+static quote_ring *ring_get(void) {
+    quote_ring *r;
+#if defined(_WIN32)
+    InitOnceExecuteOnce(&g_ring_once, ring_init, NULL, NULL);
+    if (g_ring_key == FLS_OUT_OF_INDEXES) return NULL;
+    if ((r = FlsGetValue(g_ring_key)) == NULL && (r = calloc(1, sizeof *r)) != NULL && !FlsSetValue(g_ring_key, r)) {
+#else
+    pthread_once(&g_ring_once, ring_init);
+    if ((r = pthread_getspecific(g_ring_key)) == NULL && (r = calloc(1, sizeof *r)) != NULL &&
+        pthread_setspecific(g_ring_key, r)) {
+#endif
+        free(r);
+        r = NULL;
+    }
+    return r;
+}
+
 const char *log_quote(const char *s) {
-    static NMZS_TLS char ring[8][512];
-    static NMZS_TLS int k;
+    quote_ring *r = ring_get();
     char *o;
-    size_t i, w = 0;
-    int plain = s && *s;
+    size_t i, w = 0, need = 3;
+    int plain = s && *s, k;
     if (!s) s = "";
-    for (i = 0; s[i] && plain; i++)
-        if ((unsigned char)s[i] <= ' ' || s[i] == '"' || s[i] == '=' || s[i] == '\\') plain = 0;
-    k = (k + 1) % 8;
-    o = ring[k];
+    for (i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c == '"' || c == '=' || c == '\\') plain = 0;
+        need += c == '"' || c == '\\' || c == '\n' ? 2 : 1;
+    }
+    if (!r) return plain ? s : "\"(out of memory)\"";
+    k = r->k = (r->k + 1) % 8;
+    if (r->cap[k] < need) {
+        char *nb = realloc(r->buf[k], need);
+        if (!nb) return plain ? s : "\"(out of memory)\"";
+        r->buf[k] = nb;
+        r->cap[k] = need;
+    }
+    o = r->buf[k];
     if (plain) {
-        snprintf(o, sizeof ring[k], "%s", s);
+        memcpy(o, s, i + 1);
         return o;
     }
     o[w++] = '"';
-    for (i = 0; s[i] && w < sizeof ring[k] - 4; i++) {
+    for (i = 0; s[i]; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '"' || c == '\\') o[w++] = '\\', o[w++] = (char)c;
         else if (c == '\n') o[w++] = '\\', o[w++] = 'n';
@@ -67,17 +127,28 @@ const char *log_quote(const char *s) {
 
 void log_line(int level, const char *event, const char *fmt, ...) {
     static const char *const names[] = {"debug", "info", "warn", "error"};
-    char ts[32], body[2048];
+    char ts[32], small[2048], *body = small;
     va_list ap;
     FILE *f;
+    int len;
     if (level < g_level) return;
     nmzp_time_rfc3339(nmzp_now(), ts);
     va_start(ap, fmt);
-    vsnprintf(body, sizeof body, fmt, ap);
+    len = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
+    if (len >= (int)sizeof small) { /* a longer line: whole, in memory of its own */
+        if ((body = malloc((size_t)len + 1)) != NULL) {
+            va_start(ap, fmt);
+            vsnprintf(body, (size_t)len + 1, fmt, ap);
+            va_end(ap);
+        } else {
+            body = small; /* out of memory: the line as far as it fits */
+        }
+    }
     plat_lock(&g_mu);
     f = g_file ? g_file : stderr;
     fprintf(f, "ts=%s level=%s event=%s%s%s\n", ts, names[level], event, body[0] ? " " : "", body);
     fflush(f);
     plat_unlock(&g_mu);
+    if (body != small) free(body);
 }

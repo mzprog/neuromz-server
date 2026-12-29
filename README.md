@@ -183,15 +183,15 @@ heartbeat_s = 5                                  # default
 ```
 
 The sections: `[network]` bind, port, max_connections, idle_timeout_s,
-handshake_timeout_s, heartbeat_s · `[auth]` enabled, mode, accounts_file,
-password_iterations, max_failures, lockout_s, ip_max_failures, tokens_file ·
+handshake_timeout_s, heartbeat_s, listen_backlog, shutdown_wait_s · `[auth]` enabled, mode, accounts_file,
+password_iterations, max_failures, lockout_s, ip_max_failures, max_lockout_s, failure_records, tokens_file ·
 `[compute]` backend, cpu_kernels, gpu_driver, cudnn_path, cuda_device,
-cpu_threads, max_vram_mb, gpu_reserve_mb, gpu_uncounted_mb, gpu_idle_release_minutes, max_keep_alive_minutes,
+cpu_threads, max_vram_mb, gpu_reserve_mb, gpu_uncounted_mb, idle_check_s, gpu_idle_release_minutes, max_keep_alive_minutes,
 model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
 datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
 allowed_save, quota_per_user_mb,
-dataset_retention, model_retention, client_model_retention · `[jobs]`
-max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir,
+dataset_retention, model_retention, client_model_retention, sweep_s, partial_upload_hours · `[jobs]`
+max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir, stop_wait_s,
 resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
 max_message_mb, max_inflight_per_connection, upload_zstd_window_mb,
 max_epochs · `[trace]` enabled,
@@ -506,7 +506,8 @@ program does, against a server with `upload-resume`) are written to
 `datasets_dir/.partial/` as they arrive; after a dropped link the next
 upload of the same file starts where the server is
 (`datasets.upload_offset`), and the whole file is checked against its
-SHA-256 at the end. Unfinished uploads are deleted after 24 hours.
+SHA-256 at the end. Unfinished uploads are deleted after 24 hours
+(`[storage] partial_upload_hours`).
 
 Models live in `models_dir` as `NAME.nmz` with `NAME.meta.json` (owner,
 version, times, the description) and survive restarts; datasets in
@@ -640,7 +641,8 @@ default. To serve other machines:
   server's account only. An unknown user name gets the same kind of answer
   as a wrong password, with a salt of its own that never changes, so names
   cannot be found out; five failures lock a name (existing or not), twenty
-  an address, for `lockout_s` doubling each time (locks are in memory).
+  an address, for `lockout_s` doubling each time, at most `max_lockout_s`
+  (a day; locks are in memory, for `failure_records` names and addresses).
   Logins and admin actions are in the audit log (`audit_file`).
 * **What is not protected**: there is still no TLS. After the handshake
   the traffic (models, data, answers, a password's *verifier* when an

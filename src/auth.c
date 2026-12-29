@@ -59,16 +59,24 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
     const char *p = text;
     int line_no = 0, cap = 0, n = 0;
     token_entry *t = NULL;
+    char *line = NULL; /* (2.3.0) a line of any length: it was refused past 1023 bytes */
+    size_t line_cap = 0;
     while (*p) {
-        char line[1024], *f[3] = {NULL, NULL, NULL}, *s;
+        char *f[3] = {NULL, NULL, NULL}, *s;
         int nf = 0;
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
         line_no++;
-        if (len >= sizeof line) {
-            snprintf(err, errn, "%s:%d: the line is too long", name, line_no);
-            free(t);
-            return -1;
+        if (len + 1 > line_cap) {
+            char *nb = realloc(line, len + 1);
+            if (!nb) {
+                snprintf(err, errn, "out of memory");
+                free(line);
+                free(t);
+                return -1;
+            }
+            line = nb;
+            line_cap = len + 1;
         }
         memcpy(line, p, len);
         line[len] = '\0';
@@ -84,6 +92,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
         while (*s == ' ' || *s == '\t' || *s == '\r') s++;
         if (nf != 3 || (*s && *s != '#')) {
             snprintf(err, errn, "%s:%d: expected NAME PERMISSIONS TOKEN", name, line_no);
+            free(line);
             free(t);
             return -1;
         }
@@ -92,6 +101,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
             cap = cap ? cap * 2 : 8;
             nt = realloc(t, (size_t)cap * sizeof *nt);
             if (!nt) {
+                free(line);
                 free(t);
                 snprintf(err, errn, "out of memory");
                 return -1;
@@ -100,7 +110,8 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
         }
         memset(&t[n], 0, sizeof t[n]);
         if (strlen(f[0]) >= sizeof t[n].u.name || !*f[0]) {
-            snprintf(err, errn, "%s:%d: a user name of 1-63 characters", name, line_no);
+            snprintf(err, errn, "%s:%d: a user name of 1-64 characters", name, line_no);
+            free(line);
             free(t);
             return -1;
         }
@@ -108,6 +119,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
         if (auth_parse_perms(f[1], &t[n].u.perms)) {
             snprintf(err, errn, "%s:%d: permissions are read, train, admin (comma-separated), got '%s'", name, line_no,
                      f[1]);
+            free(line);
             free(t);
             return -1;
         }
@@ -115,6 +127,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
             int i;
             if (strlen(f[2]) != 7 + 64) {
                 snprintf(err, errn, "%s:%d: sha256: needs 64 hex digits", name, line_no);
+                free(line);
                 free(t);
                 return -1;
             }
@@ -122,6 +135,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
                 int b = hexbyte(f[2] + 7 + 2 * i);
                 if (b < 0) {
                     snprintf(err, errn, "%s:%d: sha256: needs 64 hex digits", name, line_no);
+                    free(line);
                     free(t);
                     return -1;
                 }
@@ -131,6 +145,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
             nmzp_sha256 h;
             if (strlen(f[2]) < 16) {
                 snprintf(err, errn, "%s:%d: a token of at least 16 characters", name, line_no);
+                free(line);
                 free(t);
                 return -1;
             }
@@ -141,6 +156,7 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
         nmzp_auth_key_id(t[n].hash, t[n].kid);
         n++;
     }
+    free(line);
     plat_lock(&g_mu);
     free(g_tokens);
     g_tokens = t;
@@ -153,7 +169,7 @@ int auth_new_token(const char *name, const char *perms, char *token, size_t tn, 
     unsigned char r[24];
     char hex[49], hash[65];
     unsigned p;
-    if (!name || !*name || strlen(name) > 63 || strpbrk(name, " \t#") || auth_parse_perms(perms, &p)) return -1;
+    if (!name || !*name || strlen(name) > 64 || strpbrk(name, " \t#") || auth_parse_perms(perms, &p)) return -1;
     if (nmzp_random(r, sizeof r)) return -1;
     nmzp_hex(r, sizeof r, hex);
     snprintf(token, tn, "nmz_%s", hex);
@@ -193,7 +209,7 @@ int auth_load(const char *path, int create, char *err, size_t errn) {
                 "neuromz-server: created %s with one admin token (it is stored hashed; keep it now):\n  %s\n",
                 path, token);
     }
-    if (!(text = plat_read_file(path, 1 << 20, &n))) {
+    if (!(text = plat_read_file(path, SIZE_MAX, &n))) { /* (2.3.0: whole; it was at most 1 MiB) */
         snprintf(err, errn, "cannot read the tokens file %s", path);
         return -1;
     }

@@ -121,8 +121,9 @@ sharing `jobs_internal.h`.
   the terminal (twice, no echo) or a stdin line, never the command line (`ps` shows it). Unknown
   names get fake salts from a secret in the accounts file.
 - **Lockout** in memory per name and address (`max_failures` 5, `ip_max_failures` 20) for
-  `lockout_s`, doubling per lockout in a row, at most a day; a restart clears it, the trade for not
-  writing a file on every failure.
+  `lockout_s`, doubling per lockout in a row, at most `max_lockout_s` (a day); a restart clears it, the
+  trade for not writing a file on every failure. `failure_records` (1024) names and addresses are
+  remembered at once, the one unused longest forgotten first.
 - **The server's files are its own** (token hashes authenticate). POSIX: umask 077 at start, so
   files are 0600 and directories 0700 (the library's writes included); `plat_fopen` for writing sets
   0600 on the open file, so rewrites, appends and atomic replaces are private even if the old file
@@ -176,6 +177,15 @@ sharing `jobs_internal.h`.
   non-negative seed, sample indices, float32 inputs in whole samples, generation counts and lengths,
   trace events ≤ `[trace] max_events`), a dataset's format at upload (content when loaded). The
   library's own checks remain and their messages pass through.
+- **No fixed limits (2.3.0).** Text the server keeps or sends (messages, job texts, names of columns,
+  option values, lines of its files) has memory of its own and is never cut: the only bound is a
+  failed allocation (`out of memory`), and an `ERROR` larger than the frame the client takes is
+  shortened to fit it (`...`), as it could not be sent otherwise. What stays fixed is the protocol's
+  (PROTOCOL.md's numbers for the reference server) or a format's (a 32-bit frame length:
+  `max_frame_mb` ≤ 4095; zstd's window ≤ 2^31: `upload_zstd_window_mb` ≤ 2048), and a path's
+  length, the system's (4096 bytes, Linux's `PATH_MAX`). Timings and table sizes that are a choice
+  are keys: `listen_backlog`, `shutdown_wait_s`, `idle_check_s`, `sweep_s`, `partial_upload_hours`,
+  `stop_wait_s`, `max_lockout_s`, `failure_records`. The other keys have no upper bound but an int's.
 - **One storage limit: the quota.** Nothing else bounds what is stored: no largest model, upload or
   imported file. Everything a user stores counts against their `quota_mb` and the project's
   (`store_use_of`: models with every version, client models, uploaded datasets, jobs' files,
@@ -289,7 +299,7 @@ sharing `jobs_internal.h`.
   names the writer; the old request's next DATA ends in `conflict`; the new one truncates to its
   `offset` and appends. `datasets.upload_offset` reports held bytes. At END the file is read back,
   checked and stored; a wrong hash is `integrity_error` and drops the bytes, as ABORT does; files
-  not resumed within 24 hours are swept. On Windows partial files open with `FILE_SHARE_DELETE`, so
+  not resumed within `partial_upload_hours` (24) are swept. On Windows partial files open with `FILE_SHARE_DELETE`, so
   a takeover can remove a file the old connection holds. Without `resume`, uploads stay in memory.
 - **Compressed uploads** (`"encoding": "zstd"`, capability `upload-zstd`) are decoded per DATA frame
   into the request's data or partial file; END checks the wire's SHA-256 (a whole upload naming
@@ -324,8 +334,8 @@ sharing `jobs_internal.h`.
   policy that could not be read would act as `keep`. `downloaded` is never the client
   default: a client model trained per shard and saved between shards must not vanish at its first
   download. Users and projects may only make policies stricter.
-- **The sweep** runs once a minute. Objects say when they go (`expires`, `deleted_when_downloaded`,
-  `deleted_after_training`). Partial uploads go after 24 hours (nothing a user can see or use).
+- **The sweep** runs once a minute (`[storage] sweep_s`). Objects say when they go (`expires`, `deleted_when_downloaded`,
+  `deleted_after_training`). Partial uploads go after 24 hours (`partial_upload_hours`; nothing a user can see or use).
 - **Quotas:** `quota_mb` (system `quota_per_user_mb`; per user with `settings.set user`), checked
   per project and per user. `storage.usage` sums a user's model and dataset records and their jobs'
   files (record, events, predicted rows; read from disk when asked). Versions count, parsed copies
@@ -432,7 +442,7 @@ sharing `jobs_internal.h`.
 - **Events:** `state`, `epoch` and `end` events are encoded once (MessagePack), numbered and
   replayed to late subscribers (`after`); `batch` events are live, at most four a second per
   subscription. A subscription ends with `end`, or `cancelled` on ABORT; a quiet one gets a PING
-  every 30 s. At shutdown jobs are freed after their subscribers leave. `jobs.status` `history`
+  every 30 s. At shutdown jobs are freed after their subscribers leave (`[jobs] stop_wait_s`, 10 s at most). `jobs.status` `history`
   copies the stored epoch events.
 - **Counts are real:** an epoch's mini-batches are counted before the run (`0/N`, not `0/?`);
   `batches_done` and totals are 64-bit (a 32-bit `long` overflows on Windows); a batch's total
@@ -532,7 +542,7 @@ sharing `jobs_internal.h`.
   GPT-2 small 482.6 MiB instead of 1.9 GiB), same output.
 - **Bounds:** `[compute] model_cache_mb` (2048; 0 = off) of host memory (`nmz_net_host_bytes` on
   return, activations included), least recently used first, a net larger than the bound not kept;
-  `model_cache_idle_minutes` (30; 0 = bound only) checked every 10 s; a request's `keep_alive` keeps
+  `model_cache_idle_minutes` (30; 0 = bound only) checked every 10 s (`[compute] idle_check_s`); a request's `keep_alive` keeps
   its entry at least that long.
 - **Access:** lookup comes after `api_project` (reader) and the store's lookup, so a cached net only
   serves a request that may read that model; `server.capabilities` shows counts and MiB, never
@@ -590,7 +600,7 @@ sharing `jobs_internal.h`.
   and jobs' nets are never the cache's, and a busy entry is skipped, so nothing in use goes. Lock
   order as everywhere: `g_devmu`, then the cache's lock; no code holds either while it calls a
   check (loads run outside them). Logged `event=memory message=reclaimed`.
-- **Idle release:** a shared card should not stay occupied by an idle server. Every 10 s the
+- **Idle release:** a shared card should not stay occupied by an idle server. Every 10 s (`idle_check_s`) the
   listener checks; after `gpu_idle_release_minutes` (5; 0 = never) with nothing on the GPU and no
   `keep_alive` pending it releases the GPU under the lock, cached device copies first. A chat
   session on the GPU keeps its model and attention cache there between turns, so it counts as use

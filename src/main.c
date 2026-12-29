@@ -35,13 +35,10 @@ static void usage(FILE *f) {
             SERVER_VERSION, NMZP_PROTOCOL_MAJOR, NMZP_DEFAULT_PORT, plat_service_usage());
 }
 
-#define MAX_FLAGS 64
-
 typedef struct options {
     const char *config, *port_file;
-    config_flag flags[MAX_FLAGS];
-    int n_flags;
-    char store[MAX_FLAGS][1200]; /* SECTION.KEY of --set */
+    config_flag *flags; /* (2.3.0) as many as given: there were at most 64, and more exited 2 without a word */
+    int n_flags, cap_flags;
     int print_config, example, service, install, uninstall;
     const char *new_token_name, *new_token_perms, *create_admin;
 } options;
@@ -49,7 +46,13 @@ typedef struct options {
 static options g_opt;
 
 static int add_flag(options *o, const char *key, const char *value, const char *flag) {
-    if (o->n_flags >= MAX_FLAGS) return -1;
+    if (o->n_flags == o->cap_flags) {
+        int nc = o->cap_flags ? o->cap_flags * 2 : 16;
+        config_flag *nf = nc > o->cap_flags ? realloc(o->flags, (size_t)nc * sizeof *nf) : NULL;
+        if (!nf) return fprintf(stderr, "error: out of memory\n"), -1;
+        o->flags = nf;
+        o->cap_flags = nc;
+    }
     o->flags[o->n_flags].key = key;
     o->flags[o->n_flags].value = value;
     o->flags[o->n_flags].flag = flag;
@@ -81,10 +84,12 @@ static int parse_args(int argc, char **argv, options *o) {
         else if (!strcmp(a, "--set") && i + 1 < argc) {
             const char *kv = argv[++i], *eq = strchr(kv, '=');
             size_t kl = eq ? (size_t)(eq - kv) : 0;
-            if (!eq || !kl || kl >= sizeof o->store[0]) return fprintf(stderr, "error: --set SECTION.KEY=VALUE\n"), -1;
-            memcpy(o->store[o->n_flags], kv, kl);
-            o->store[o->n_flags][kl] = '\0';
-            if (add_flag(o, o->store[o->n_flags], eq + 1, "--set")) return -1;
+            char *key;
+            if (!eq || !kl) return fprintf(stderr, "error: --set SECTION.KEY=VALUE\n"), -1;
+            if (!(key = malloc(kl + 1))) return fprintf(stderr, "error: out of memory\n"), -1; /* (kept: the flag's) */
+            memcpy(key, kv, kl);
+            key[kl] = '\0';
+            if (add_flag(o, key, eq + 1, "--set")) return free(key), -1;
         } else if (!strcmp(a, "--no-auth")) {
             if (add_flag(o, "auth.enabled", "false", "--no-auth")) return -1;
         } else if (!strcmp(a, "--print-config")) o->print_config = 1;
@@ -136,11 +141,11 @@ static void compute_setup(void) {
 }
 
 int server_run(int service_mode) {
-    char err[1200];
+    char err[2 * CFG_PATH + 1200]; /* a start-up message names at most two paths: whole */
     nmz_device_info di;
     int rc = 0;
     if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, sizeof err)) {
-        fprintf(stderr, "error: %s\n", err);
+        fprintf(stderr, "error: %s\n", config_error());
         return 2;
     }
     plat_set_sync(g_srv.cfg.sync_writes); /* (2.3.0) before anything is written */
@@ -177,11 +182,11 @@ int server_run(int service_mode) {
     }
     snprintf(g_srv.default_device, sizeof g_srv.default_device, "%s",
              !strcmp(g_srv.cfg.backend, "auto") ? (g_srv.cuda_usable ? "cuda" : "cpu") : g_srv.cfg.backend);
-    if (g_srv.cfg.max_ram_mb > 0) nmz_memory_limit((size_t)g_srv.cfg.max_ram_mb << 20);
-    nmz_backend_memory_uncounted((size_t)g_srv.cfg.gpu_uncounted_mb << 20); /* (2.3.0) */
+    if (g_srv.cfg.max_ram_mb > 0) nmz_memory_limit(config_mib(g_srv.cfg.max_ram_mb));
+    nmz_backend_memory_uncounted(config_mib(g_srv.cfg.gpu_uncounted_mb)); /* (2.3.0) */
     if (g_srv.cuda_usable && nmz_backend_select_thread("cuda") == NMZ_OK) {
-        if (g_srv.cfg.max_vram_mb > 0) nmz_backend_memory_limit((size_t)g_srv.cfg.max_vram_mb << 20);
-        nmz_backend_memory_reserve((size_t)g_srv.cfg.gpu_reserve_mb << 20); /* (0: the library's default) */
+        if (g_srv.cfg.max_vram_mb > 0) nmz_backend_memory_limit(config_mib(g_srv.cfg.max_vram_mb));
+        nmz_backend_memory_reserve(config_mib(g_srv.cfg.gpu_reserve_mb)); /* (0: the library's default) */
         nmz_backend_select_thread(NULL);
     }
     work_memory_reclaim_init(); /* before a refusal for memory, what the server keeps idle there goes */
@@ -214,7 +219,7 @@ int server_run(int service_mode) {
              g_srv.cfg.auth_enabled ? g_srv.cfg.mode : "off",
              auth_count(), g_srv.cfg.max_concurrent,
              log_quote(g_srv.cfg.n_files ? g_srv.cfg.files[g_srv.cfg.n_files - 1] : "(defaults)"));
-    if (!g_srv.cfg.auth_enabled && strcmp(g_srv.cfg.bind, "127.0.0.1") && strcmp(g_srv.cfg.bind, "::1"))
+    if (!g_srv.cfg.auth_enabled && strcmp(CFG_TEXT(g_srv.cfg.bind), "127.0.0.1") && strcmp(CFG_TEXT(g_srv.cfg.bind), "::1"))
         log_line(LOG_WARN, "start", "message=%s", log_quote("authentication is off on an address other machines can reach"));
     if (g_opt.port_file) service_write_port_later(g_opt.port_file);
     if (conn_run(err, sizeof err)) {
@@ -252,40 +257,57 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (g_opt.create_admin) {
-        char err[1200], pw[512], again[512];
-        if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, sizeof err)) {
-            fprintf(stderr, "error: %s\n", err);
+        size_t en = strlen(g_opt.create_admin) + 2 * CFG_PATH + 1200; /* its messages, whole */
+        char *err = malloc(en), *pw, *again = NULL;
+        if (!err) {
+            fprintf(stderr, "error: out of memory\n");
             return 2;
         }
-        if (plat_read_password("password: ", pw, sizeof pw)) {
+        if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, en)) {
+            fprintf(stderr, "error: %s\n", config_error());
+            free(err);
+            return 2;
+        }
+        if (!(pw = plat_read_password("password: "))) { /* (2.3.0) the whole line: it was cut at 511 bytes */
             fprintf(stderr, "error: no password on standard input\n");
+            free(err);
             return 2;
         }
-        if (plat_stdin_is_terminal() && (plat_read_password("again: ", again, sizeof again) || strcmp(pw, again))) {
+        if (plat_stdin_is_terminal() && (!(again = plat_read_password("again: ")) || strcmp(pw, again))) {
+            memset(pw, 0, strlen(pw));
+            free(pw);
+            if (again) memset(again, 0, strlen(again));
+            free(again);
             fprintf(stderr, "error: the two passwords differ\n");
+            free(err);
             return 2;
         }
+        if (again) memset(again, 0, strlen(again));
+        free(again);
         {
             char dir[CFG_PATH];
             snprintf(dir, sizeof dir, "%s", g_srv.cfg.accounts_file);
             plat_dirname(dir);
             plat_mkdirs(dir);
         }
-        if (accounts_create_admin(g_opt.create_admin, pw, err, sizeof err)) {
-            memset(pw, 0, sizeof pw);
+        if (accounts_create_admin(g_opt.create_admin, pw, err, en)) {
+            memset(pw, 0, strlen(pw));
+            free(pw);
             fprintf(stderr, "error: %s\n", err);
+            free(err);
             return 2;
         }
-        memset(pw, 0, sizeof pw);
-        memset(again, 0, sizeof again);
+        memset(pw, 0, strlen(pw));
+        free(pw);
+        free(err);
         printf("admin %s is ready in %s (PBKDF2, %d iterations); the server takes passwords with [auth] mode = users or both\n",
                g_opt.create_admin, g_srv.cfg.accounts_file, g_srv.cfg.password_iterations);
         return 0;
     }
     if (g_opt.print_config) {
-        char err[1200];
+        char err[2 * CFG_PATH + 1200];
         if (config_load(&g_srv.cfg, g_opt.config, g_opt.flags, g_opt.n_flags, err, sizeof err)) {
-            fprintf(stderr, "error: %s\n", err);
+            fprintf(stderr, "error: %s\n", config_error());
             return 2;
         }
         config_print(&g_srv.cfg, stdout);

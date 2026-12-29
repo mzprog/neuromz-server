@@ -1,6 +1,8 @@
 /* jobs_run.c — one job run by a worker (jobs.c): training, predict and
  * importance, with the library's progress callbacks. */
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -73,8 +75,9 @@ static void checkpoint(job *j, nmz_net *net, int epoch, long at_batch, int n_bat
         plat_unlock(&g_mu);
         plat_test_crash("ckpt_end", NULL);
     } else {
-        log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(ce.message[0] ? ce.message : "the checkpoint was not saved"));
+        log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(ce.message ? ce.message : "the checkpoint was not saved"));
     }
+    api_error_clear(&ce);
 }
 
 /* checkpoint_minutes, or checkpoint_batches mini-batches, since the last checkpoint (or the start of the training) */
@@ -530,8 +533,10 @@ static void keep_for_next(job *j, nmz_net **net) {
     api_error e;
     job *n;
     memset(&e, 0, sizeof e);
-    if (j->cancel || j->interrupt || store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e))
+    if (j->cancel || j->interrupt || store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) {
+        api_error_clear(&e);
         return;
+    }
     plat_lock(&g_mu);
     n = model_next(j);
     if (n && !g_stopping && !n->paused && !n->retry_alone && !n->reserved_by && !strcmp(n->type[0] ? n->type : "train", "train") &&
@@ -581,11 +586,14 @@ static void prefetch_run(void *arg) {
         dcache_ref ref;
         api_error e;
         memset(&e, 0, sizeof e);
-        if (store_dataset_files(p->project, p->names[k], path, sizeof path, format, sizeof format, labels, sizeof labels, &e))
-            continue; /* the job says what is wrong */
-        if (strcmp(format, "csv") && strcmp(format, "nmzd")) continue;
+        if (store_dataset_files(p->project, p->names[k], path, sizeof path, format, sizeof format, labels, sizeof labels, &e) ||
+            (strcmp(format, "csv") && strcmp(format, "nmzd"))) {
+            api_error_clear(&e); /* the job says what is wrong */
+            continue;
+        }
         store_dataset_sha(p->project, p->names[k], sha);
         if (sha[0] && !dcache_get(sha, path, p->names[k], !strcmp(format, "nmzd"), &t, &ref, &e)) dcache_release(&ref);
+        api_error_clear(&e);
     }
     for (k = 0; req && k < p->n; k++) /* then the datasets, as the job makes them (normalize_from: no limit) */
         (void)work_data_prepare(&p->made, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : (int)limit,
@@ -655,7 +663,7 @@ static void stopped_by_server(job *j) {
     j->pending_resume = 1;
     j->elapsed = j->t0 > 0 ? nmzp_clock() - j->t0 : 0;
     snprintf(j->err_code, sizeof j->err_code, "shutting_down");
-    snprintf(j->err_msg, sizeof j->err_msg,
+    job_text(&j->err_msg,
              "the server stopped while job %s ran: nothing was written; it runs again after the restart when that is "
              "safe, or with jobs.retry",
              j->id);
@@ -709,7 +717,10 @@ static int found_result(job *j, const char *path, const user *owner) {
     api_error le;
     int done = 0, ok = 0;
     memset(&le, 0, sizeof le);
-    if (work_load_structure(path, &net, &le)) return 0;
+    if (work_load_structure(path, &net, &le)) {
+        api_error_clear(&le);
+        return 0;
+    }
     app = nmz_net_app_data(net);
     if (app) a = nmzp_json_parse(app, strlen(app), 8, NULL, 0);
     if (a && nmzp_json_get_str(a, "job") && !strcmp(nmzp_json_get_str(a, "job"), j->id) &&
@@ -761,6 +772,7 @@ static int found_result(job *j, const char *path, const user *owner) {
     }
     nmzp_json_free(a);
     nmz_net_free(net);
+    api_error_clear(&le);
     return ok;
 }
 
@@ -897,8 +909,9 @@ void run_job(job *j) {
     if (work_gpu_driver(req, &e) || work_device(want, used, sizeof used, &e)) goto failed;
     {
         long keep = -1; /* keep_alive: checked at submit; the GPU stays this long after the job */
-        api_error ke;
+        api_error ke = {0};
         if (!work_keep_alive(req, j->project, j->owner, &keep, &ke)) work_device_keep(keep);
+        api_error_clear(&ke);
     }
     on_gpu = !strcmp(used, "cuda");
     plat_lock(&g_mu);
@@ -934,8 +947,12 @@ void run_job(job *j) {
             j->resume_epoch = 0;
             j->resume_batch = 0;
             plat_unlock(&g_mu);
-            if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
+            if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) {
+                api_error_clear(&ce);
+                goto failed;
+            }
         }
+        api_error_clear(&ce);
     }
     if (kept && kept_version == version && !strcmp(j->type, "train") && !j->resume_epoch) { /* the file is still the net it saved */
         char msg[160];
@@ -980,7 +997,7 @@ void run_job(job *j) {
         nmzp_buf_init(&rb);
         nmzp_mw_init(&rw, &rb);
         plat_lock(&g_mu);
-        snprintf(j->config, sizeof j->config, "%s of %s on %s", j->type, j->model, j->dataset);
+        job_text(&j->config, "%s of %s on %s", j->type, j->model, j->dataset);
         plat_unlock(&g_mu);
         r = !strcmp(j->type, "predict") ? run_predict(j, net, req, limit, header, on_gpu, &gpu_t0, &rw, &e)
                                         : run_importance(j, net, req, limit, header, on_gpu, &gpu_t0, &rw, &e);
@@ -1093,7 +1110,7 @@ void run_job(job *j) {
             long long sd;
             if (nmzp_get_bool(req, "shuffle_files", &b)) po.shuffle_parts = b;
             if (nmzp_get_int(req, "shuffle_files_from", &sd)) { /* a curriculum: the listed order before epoch N */
-                if (sd < 1 || sd > 1000000) {
+                if (sd < 1 || sd > INT_MAX) { /* (an int: it was at most 1 000 000) */
                     api_fail(&e, NMZP_E_BAD_REQUEST, "shuffle_files_from is an epoch >= 1");
                     goto failed;
                 }
@@ -1109,15 +1126,16 @@ void run_job(job *j) {
     pf.n_inputs = nmz_net_input_size(net);
     if (!nmz_net_is_sequence(net)) prefetch_next(j, &pf); /* a text model's data are not tables */
     {
-        char cfg[600];
+        char *cfg;
         /* the mini-batches of an epoch, known before the first one ends, and the schedule of this run (its end
          * rate and warm-up worked out from the run's rate and updates), as the library will train */
         long per_epoch = nmz_train_batches(&o, (const nmz_dataset *const *)parts, n_parts, vds);
         nmz_train_opts run = o;
         nmz_train_resolve(&run, nmz_train_schedule_updates(&o, per_epoch));
-        nmz_train_describe(&run, cfg, sizeof cfg);
+        cfg = work_train_describe(&run); /* (2.3.0) whole: it was cut at 599 characters (a long lr_steps) */
         plat_lock(&g_mu);
-        snprintf(j->config, sizeof j->config, "%s", cfg);
+        job_text(&j->config, "%s", cfg ? cfg : "");
+        free(cfg);
         if (per_epoch > 0) j->batches = (int)per_epoch;
         j->epochs = o.max_epochs;
         j->run_batch = o.batch_size;
@@ -1278,9 +1296,9 @@ done:
         j->started = 0;
         j->epoch = j->batch = 0;
         j->batches_done = 0;
-        snprintf(j->refused, sizeof j->refused, "%s", refused_why);
-        snprintf(j->waiting, sizeof j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` cancels it "
-                 "and the jobs after it)", j->refused, j->id, j->id);
+        job_text(&j->refused, "%s", refused_why);
+        job_text(&j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` cancels it "
+                 "and the jobs after it)", JT(j->refused), j->id, j->id);
         push_state(j, "state");
         log_line(LOG_WARN, "job", "id=%s message=%s reason=%s", j->id,
                  log_quote("refused for memory: paused, and the jobs after it on its model wait (`jobs resume` runs "
@@ -1316,6 +1334,7 @@ done:
     work_dataset_free(vds);
     nmz_net_free(net);
     nmzp_val_free(req);
+    api_error_clear(&e);
     if (on_gpu) work_gpu_note(j->id, 1); /* what the GPU holds after the job: flat from job to job */
     if (timed) /* where a training job's time went: the setup beside the training */
         log_line(LOG_INFO, "job",

@@ -169,15 +169,16 @@ static const char *const k_prose_gpt[] = {"128", "32:embed", "32:heads=4", "32:h
 static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
     nmzp_client c;
     int rc;
-    nmzp_error tmp;
+    nmzp_error tmp = {0};
     if (!e) e = &tmp;
     nmzp_mw_end_map(&r->w);
     nmzp_client_init(&c, "127.0.0.1", g_port, token);
     snprintf(c.name, sizeof c.name, "server_it");
     c.timeout_ms = 120000;
     rc = nmzp_call(&c, &r->b, v, e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r->b);
+    nmzp_error_clear(&tmp);
     return rc;
 }
 
@@ -185,12 +186,13 @@ static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
 static const char *result(const char *token, req *r) {
     static char out[8][40];
     static int k;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     int rc = call(token, r, &v, &e);
     nmzp_val_free(v);
     k = (k + 1) % 8;
     snprintf(out[k], sizeof out[k], "%s", rc == 0 ? "ok" : e.name);
+    nmzp_error_clear(&e);
     return out[k];
 }
 
@@ -210,7 +212,7 @@ static const char *upload(const char *token, const char *op, const char *name, c
                           size_t n, const char *save) {
     req r;
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     static char out[40];
     int rc;
@@ -223,10 +225,11 @@ static const char *upload(const char *token, const char *op, const char *name, c
     nmzp_mw_end_map(&r.w);
     nmzp_client_init(&c, "127.0.0.1", g_port, token);
     rc = nmzp_call_upload_mem(&c, &r.b, data, n, &v, &e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     nmzp_val_free(v);
     snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    nmzp_error_clear(&e);
     return out;
 }
 
@@ -405,7 +408,7 @@ static void t_protocol_version(void) {
     if (open_raw(1, &c) != NMZP_NO_SOCKET) {
         snprintf(agreed, sizeof agreed, "%d.%d", c.major, c.minor);
         CHECK(!strcmp(agreed, NMZP_PROTOCOL), "this client and server agree on %s", agreed);
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
     } else
         CHECK(0, "the handshake failed");
     v = get("server.info", NULL, NULL);
@@ -441,7 +444,7 @@ static void t_malformed(void) {
         nmzp_head_encode(h, NMZP_REQUEST, 0, 1, 0xffffffffu);
         nmzp_send_all(s, h, sizeof h);
         CHECK(!strcmp(first_error(s, 5000), "frame_too_large"), "a 4 GiB frame");
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
     }
     /* random bytes, before and after the handshake */
     big = malloc(40000);
@@ -452,7 +455,7 @@ static void t_malformed(void) {
     if ((s = open_raw(1, &c)) != NMZP_NO_SOCKET) {
         nmzp_send_all(s, big, 40000);
         first_error(s, 2000);
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
     }
     free(big);
     { /* a model is measured before the library allocates anything: one beyond the memory available is refused
@@ -460,7 +463,7 @@ static void t_malformed(void) {
        * and moments, past the 2 GiB the server computes in here), an absurd one
        * as too large, never wrapped */
         req r;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_val *v = NULL;
         int k;
         begin(&r, "models.create");
@@ -471,9 +474,9 @@ static void t_malformed(void) {
         for (k = 0; k < 13; k++) nmzp_mw_str(&r.w, "46000:relu");
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
-        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "out_of_memory") && strstr(e.message, "GiB of memory;") &&
-                  strstr(e.message, "is available"),
-              "a model beyond the memory available: %s %s", e.name, e.message);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "out_of_memory") && strstr(nmzp_error_message(&e), "GiB of memory;") &&
+                  strstr(nmzp_error_message(&e), "is available"),
+              "a model beyond the memory available: %s %s", e.name, nmzp_error_message(&e));
         nmzp_val_free(v);
         v = NULL;
         begin(&r, "models.create");
@@ -485,18 +488,19 @@ static void t_malformed(void) {
         nmzp_mw_str(&r.w, "100000000:relu");
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
-        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "100000000"),
-              "an absurd model: %s %s", e.name, e.message);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(nmzp_error_message(&e), "100000000"),
+              "an absurd model: %s %s", e.name, nmzp_error_message(&e));
         nmzp_val_free(v);
         begin(&r, "models.describe");
         nmzp_mw_kstr(&r.w, "name", "it-huge");
         CHECK(!strcmp(result(g_admin, &r), "not_found"), "a refused model is not stored");
+        nmzp_error_clear(&e);
     }
     { /* a request over the frame limit (1 MiB here) travels as a stream of its map, up to max_message (4 MiB
        * here); a larger one is refused before it is sent */
         req r;
         nmzp_val *v = NULL;
-        nmzp_error e;
+        nmzp_error e = {0};
         size_t k, n = 0;
         float *x = malloc(1200000 * sizeof *x);
         begin(&r, "models.predict");
@@ -511,7 +515,7 @@ static void t_malformed(void) {
         }
         nmzp_mw_end_arr(&r.w);
         CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_bin(nmzp_get(v, "outputs"), &n) && n == 320000,
-              "a request over max_frame is answered: %s, %zu bytes of outputs", v ? "answered" : e.message, n);
+              "a request over max_frame is answered: %s, %zu bytes of outputs", v ? "answered" : nmzp_error_message(&e), n);
         nmzp_val_free(v);
         CHECK(x != NULL, "memory for the next request");
         if (x) {
@@ -523,6 +527,7 @@ static void t_malformed(void) {
             CHECK(!strcmp(result(g_admin, &r), "payload_too_large"), "a request over max_message");
         }
         free(x);
+        nmzp_error_clear(&e);
     }
     CHECK(server_alive(), "the server survived the malformed input");
 }
@@ -535,11 +540,12 @@ typedef struct load_arg {
 /* one request of a worker thread: 1 = answered; else its error into why (once). Threads
  * do not use result(), whose strings live in a buffer they would share. */
 static int hammer_one(const char *token, req *r, const char *what, load_arg *a) {
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     int rc = call(token, r, &v, &e);
     nmzp_val_free(v);
-    if (rc != 0 && !a->why[0]) snprintf(a->why, sizeof a->why, "%s: %.40s %.20s", what, e.name, e.message);
+    if (rc != 0 && !a->why[0]) snprintf(a->why, sizeof a->why, "%s: %.40s %.20s", what, e.name, nmzp_error_message(&e));
+    nmzp_error_clear(&e);
     return rc == 0;
 }
 
@@ -616,7 +622,7 @@ static void t_inflight(void) {
         n++;
     }
     nmzp_frame_free(&f);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     for (i = 1; i <= 8; i++) CHECK(got[i] == 1, "request %d in flight on one connection: %d answers", i, got[i]);
 }
 
@@ -897,7 +903,7 @@ static void t_fuzz(void) {
             nmzp_send_all(s, b.data, b.len);
             if (rnd() % 3) first_error(s, 300); /* read a moment, or hang up at once */
             if (before_hello) nmzp_close(s);
-            else nmzp_client_close(&c);
+            else nmzp_client_free(&c);
         }
         nmzp_buf_free(&b);
     }
@@ -948,7 +954,7 @@ static void submit(const char *model, const char *dataset, long long epochs, int
                    size_t n) {
     req r;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     begin(&r, "jobs.train");
     nmzp_mw_kstr(&r.w, "model", model);
     nmzp_mw_kstr(&r.w, "dataset", dataset);
@@ -963,9 +969,10 @@ static void submit(const char *model, const char *dataset, long long epochs, int
     if (device) nmzp_mw_kint(&r.w, "patience", 0);
     nmzp_mw_end_map(&r.w);
     id[0] = '\0';
-    CHECK(call(g_admin, &r, &v, &e) == 0, "submit a job for %s: %s", model, e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "submit a job for %s: %s", model, nmzp_error_message(&e));
     if (nmzp_get_str(v, "id")) snprintf(id, n, "%.23s", nmzp_get_str(v, "id"));
     nmzp_val_free(v);
+    nmzp_error_clear(&e);
 }
 
 /* the number after KEY= in the line with a (NAN: none yet, after 5 s) */
@@ -1007,7 +1014,7 @@ static void t_job_host_peaks(void) {
     make_xor("it-hp-small", NULL);
     {
         req r;
-        nmzp_error ce;
+        nmzp_error ce = {0};
         nmzp_mw *mw = begin(&r, "models.create");
         nmzp_mw_kstr(mw, "name", "it-hp-big");
         nmzp_mw_key(mw, "args");
@@ -1018,7 +1025,8 @@ static void t_job_host_peaks(void) {
         nmzp_mw_str(mw, "1");
         nmzp_mw_end_arr(mw);
         nmzp_mw_kbool(mw, "overwrite", 1);
-        CHECK(call(g_admin, &r, NULL, &ce) == 0, "models.create it-hp-big: %s", ce.message);
+        CHECK(call(g_admin, &r, NULL, &ce) == 0, "models.create it-hp-big: %s", nmzp_error_message(&ce));
+        nmzp_error_clear(&ce);
     }
     submit("it-hp-small", "it-mid", 300, 1, "cpu", small, sizeof small); /* (seconds, at batch 1) */
     for (k = 0; k < 600 && strcmp(job_state(small, st, sizeof st), "running") && not_ended(st); k++) nmzp_sleep_ms(20);
@@ -1090,22 +1098,23 @@ static nmzp_val *job_end(const char *id) {
 
 static void submit_req(req *r, char *id, size_t n, const char *what) {
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     id[0] = '\0';
-    CHECK(call(g_admin, r, &v, &e) == 0, "submit %s: %s", what, e.message);
+    CHECK(call(g_admin, r, &v, &e) == 0, "submit %s: %s", what, nmzp_error_message(&e));
     if (nmzp_get_str(v, "id")) snprintf(id, n, "%.23s", nmzp_get_str(v, "id"));
     nmzp_val_free(v);
+    nmzp_error_clear(&e);
 }
 
 /* the start of a resumable upload on its own connection: REQUEST and `bytes` of DATA, then the connection is
  * left open (*c) or closed */
 static int partial_upload(nmzp_client *c, const char *name, const char *data, size_t total, size_t offset, size_t bytes,
                           const char *sha, int close_it) {
-    nmzp_error e;
+    nmzp_error e = {0};
     req r;
     int rc;
     nmzp_client_init(c, "127.0.0.1", g_port, g_admin);
-    if (nmzp_client_connect(c, &e)) return -1;
+    if (nmzp_client_connect(c, &e)) { nmzp_error_clear(&e); return -1; }
     begin(&r, "datasets.upload");
     nmzp_mw_kstr(&r.w, "name", name);
     nmzp_mw_kstr(&r.w, "format", "csv");
@@ -1118,7 +1127,8 @@ static int partial_upload(nmzp_client *c, const char *name, const char *data, si
     rc = nmzp_client_send(c, NMZP_REQUEST, NMZP_MORE, 7, r.b.data, r.b.len);
     nmzp_buf_free(&r.b);
     if (!rc && bytes) rc = nmzp_client_send(c, NMZP_DATA, NMZP_MORE, 7, data + offset, bytes);
-    if (close_it) nmzp_client_close(c);
+    if (close_it) nmzp_client_free(c);
+    nmzp_error_clear(&e);
     return rc;
 }
 
@@ -1139,7 +1149,7 @@ static long long held_bytes(const char *name, size_t size, const char *sha) {
 static const char *resume_rest(const char *name, const char *data, size_t total, size_t offset, const char *sha) {
     req r;
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     static char out[40];
     int rc;
@@ -1154,10 +1164,11 @@ static const char *resume_rest(const char *name, const char *data, size_t total,
     nmzp_mw_end_map(&r.w);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
     rc = nmzp_call_upload_mem(&c, &r.b, data + offset, total - offset, &v, &e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     nmzp_val_free(v);
     snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    nmzp_error_clear(&e);
     return out;
 }
 
@@ -1198,7 +1209,7 @@ static void t_resume(void) {
         k = nmzp_client_recv(&a, &f, 5000);
         CHECK(k == 1 && f.h.type == NMZP_ERROR, "the taken-over upload ends with an ERROR");
         nmzp_frame_free(&f);
-        nmzp_client_close(&a);
+        nmzp_client_free(&a);
     }
     v = get("datasets.describe", "name", "it-resume");
     CHECK(v && nmzp_get_str(v, "sha256") && !strcmp(nmzp_get_str(v, "sha256"), sha), "the resumed dataset is the file");
@@ -1385,7 +1396,7 @@ static void t_gaps(void) {
         char csv[4000], tid[24] = "";
         req m;
         nmzp_val *tv = NULL;
-        nmzp_error te;
+        nmzp_error te = {0};
         double acc = 0;
         int f, n;
         for (f = 0; f < 3; f++) {
@@ -1453,6 +1464,7 @@ static void t_gaps(void) {
         begin(&r, "jobs.prune");
         nmzp_mw_kstr(&r.w, "state", "running");
         CHECK(!strcmp(result(g_admin, &r), "bad_request"), "only finished jobs are pruned");
+        nmzp_error_clear(&te);
     }
     /* study windows: a minmax range, scale-only inputs, a mode per target, window ends */
     {
@@ -1590,8 +1602,9 @@ static void t_dataset_cache(void) {
         nmzp_mw_str(mw, "1");
         nmzp_mw_end_arr(mw);
         nmzp_mw_kbool(mw, "overwrite", 1);
-        nmzp_error ce;
-        CHECK(call(g_admin, &r, NULL, &ce) == 0, "models.create it-cache: %s", ce.message);
+        nmzp_error ce = {0};
+        CHECK(call(g_admin, &r, NULL, &ce) == 0, "models.create it-cache: %s", nmzp_error_message(&ce));
+        nmzp_error_clear(&ce);
     }
     t0 = nmzp_clock();
     submit("it-cache", "it-cache", 1, 0, "cpu", id1, sizeof id1);
@@ -1616,8 +1629,9 @@ static void t_dataset_cache(void) {
         req r;
         nmzp_mw *mw = begin(&r, "datasets.delete");
         nmzp_mw_kstr(mw, "name", "it-cache");
-        nmzp_error ce;
-        CHECK(call(g_admin, &r, NULL, &ce) == 0, "datasets.delete it-cache: %s", ce.message);
+        nmzp_error ce = {0};
+        CHECK(call(g_admin, &r, NULL, &ce) == 0, "datasets.delete it-cache: %s", nmzp_error_message(&ce));
+        nmzp_error_clear(&ce);
     }
     plat_list_dir(cache, ".nmzd", count_file, &n2);
     CHECK(n2 == n0, "the parsed copy goes with the dataset (%d .nmzd files, %d before)", n2, n0);
@@ -1941,7 +1955,7 @@ static const char *zupload(const char *name, const char *data, size_t total, siz
                            int level, uint64_t *wire, char *sha_out) {
     req r;
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     memsrc m;
     static char out[40];
@@ -1962,7 +1976,7 @@ static const char *zupload(const char *name, const char *data, size_t total, siz
     m.left = total - offset;
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
     rc = nmzp_call_upload_zstd(&c, &r.b, total - offset, level, mem_read, &m, &v, &e, wire);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     if (sha_out) {
         const char *h = nmzp_get_str(nmzp_get(v, "dataset"), "sha256");
@@ -1970,7 +1984,8 @@ static const char *zupload(const char *name, const char *data, size_t total, siz
     }
     nmzp_val_free(v);
     snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
-    if (rc) printf("  %s: %s\n", name, e.message);
+    if (rc) printf("  %s: %s\n", name, nmzp_error_message(&e));
+    nmzp_error_clear(&e);
     return out;
 }
 
@@ -1978,7 +1993,7 @@ static const char *zupload(const char *name, const char *data, size_t total, siz
 static const char *upload_named(const char *name, const char *data, size_t n, const char *sha) {
     req r;
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     static char out[40];
     int rc;
@@ -1991,11 +2006,12 @@ static const char *upload_named(const char *name, const char *data, size_t n, co
     nmzp_mw_end_map(&r.w);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
     rc = nmzp_call_upload_mem(&c, &r.b, data, n, &v, &e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     nmzp_val_free(v);
     snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
-    if (rc) printf("  %s: %s\n", name, e.message);
+    if (rc) printf("  %s: %s\n", name, nmzp_error_message(&e));
+    nmzp_error_clear(&e);
     return out;
 }
 
@@ -2003,7 +2019,7 @@ static const char *upload_named(const char *name, const char *data, size_t n, co
 static const char *zraw(const char *name, size_t size, const void *stream, size_t n) {
     req r;
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_val *v = NULL;
     static char out[40];
     int rc;
@@ -2016,10 +2032,11 @@ static const char *zraw(const char *name, size_t size, const void *stream, size_
     nmzp_mw_end_map(&r.w);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
     rc = nmzp_call_upload_mem(&c, &r.b, stream, n, &v, &e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     nmzp_val_free(v);
     snprintf(out, sizeof out, "%s", rc == 0 ? "ok" : e.name);
+    nmzp_error_clear(&e);
     return out;
 }
 
@@ -2095,7 +2112,7 @@ static void t_zstd_upload(void) {
             nmzp_buf_free(&r.b);
             for (i = 0; i < cut; i += 65536) nmzp_client_send(&a, NMZP_DATA, NMZP_MORE, 7, z.data + i, cut - i < 65536 ? cut - i : 65536);
             nmzp_sleep_ms(200);
-            nmzp_client_close(&a);
+            nmzp_client_free(&a);
         }
         nmzp_buf_free(&z);
         for (k = 0; k < 100 && (held = held_bytes("it-z2", n, sha)) <= 0; k++) nmzp_sleep_ms(50);
@@ -2112,7 +2129,7 @@ static void t_zstd_upload(void) {
         nmzp_zenc *enc = nmzp_zenc_new(3, NMZP_ZSTD_WINDOW_LOG, n, NULL, 0);
         req r;
         nmzp_val *v = NULL;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_buf_init(&z);
         if (enc) nmzp_zenc_feed(enc, csv, n, 1, &z, NULL, 0);
         nmzp_zenc_free(enc);
@@ -2130,9 +2147,10 @@ static void t_zstd_upload(void) {
         nmzp_client_init(&a, "127.0.0.1", g_port, g_admin);
         CHECK(nmzp_call_upload_mem(&a, &r.b, "1,2,3\n", 6, &v, &e) == 1 && !strcmp(e.name, "bad_request"),
               "encoding gzip: bad_request (%s)", e.name);
-        nmzp_client_close(&a);
+        nmzp_client_free(&a);
         nmzp_buf_free(&r.b);
         nmzp_val_free(v);
+        nmzp_error_clear(&e);
     }
     /* a window past the server's limit (1 MiB here): refused before anything is decoded */
     proc_stop(&g_proc);
@@ -2154,7 +2172,7 @@ static void t_zstd_upload(void) {
     {
         req r;
         nmzp_val *v = NULL, *x = NULL;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_client q;
         char *big = calloc(1, 2 << 20);
         begin(&r, "datasets.upload");
@@ -2164,10 +2182,10 @@ static void t_zstd_upload(void) {
         nmzp_mw_end_map(&r.w);
         nmzp_client_init(&q, "127.0.0.1", g_port, g_admin);
         CHECK(big && nmzp_call_upload_mem(&q, &r.b, big, 2 << 20, &v, &e) == 1 && !strcmp(e.name, "quota_exceeded") &&
-                  strstr(e.message, "(2.0 MiB) does not fit") && strstr(e.message, "quota: 1 MiB, of which") &&
-                  strstr(e.message, "MiB used") && strstr(e.message, "MiB free"),
-              "a 2 MiB upload over a 1 MiB quota: %s (%s)", e.name, e.message);
-        nmzp_client_close(&q);
+                  strstr(nmzp_error_message(&e), "(2.0 MiB) does not fit") && strstr(nmzp_error_message(&e), "quota: 1 MiB, of which") &&
+                  strstr(nmzp_error_message(&e), "MiB used") && strstr(nmzp_error_message(&e), "MiB free"),
+              "a 2 MiB upload over a 1 MiB quota: %s (%s)", e.name, nmzp_error_message(&e));
+        nmzp_client_free(&q);
         nmzp_buf_free(&r.b);
         nmzp_val_free(v);
         free(big);
@@ -2180,8 +2198,8 @@ static void t_zstd_upload(void) {
         nmzp_mw_str(&r.w, "600");
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
-        CHECK(call(g_admin, &r, &x, &e) == 1 && !strcmp(e.name, "quota_exceeded") && strstr(e.message, "storing this model"),
-              "a model over the quota: %s (%s)", e.name, e.message);
+        CHECK(call(g_admin, &r, &x, &e) == 1 && !strcmp(e.name, "quota_exceeded") && strstr(nmzp_error_message(&e), "storing this model"),
+              "a model over the quota: %s (%s)", e.name, nmzp_error_message(&e));
         nmzp_val_free(x);
         begin(&r, "models.describe");
         nmzp_mw_kstr(&r.w, "name", "it-big");
@@ -2191,6 +2209,7 @@ static void t_zstd_upload(void) {
                   nmzp_get(v, "disk_free"),
               "storage.usage says every kind (uploads, imports, client models) and the disk's free space");
         nmzp_val_free(v);
+        nmzp_error_clear(&e);
     }
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
@@ -2207,7 +2226,7 @@ static void t_generate_stream(void) {
     nmzp_val *v = NULL, *head = NULL, *caps = get("server.capabilities", NULL, NULL);
     const nmzp_val *cl = nmzp_get(caps, "capabilities");
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_buf got;
     for (i = 0; cl && i < (int)cl->n; i++) {
         has_s |= nmzp_str(cl->items[i]) && !strcmp(nmzp_str(cl->items[i]), "generate-stream");
@@ -2240,8 +2259,8 @@ static void t_generate_stream(void) {
     nmzp_mw_end_map(&r.w);
     nmzp_buf_init(&got);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
-    CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 0, "models.generate_stream: %s", e.message);
-    nmzp_client_close(&c);
+    CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 0, "models.generate_stream: %s", nmzp_error_message(&e));
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     CHECK(head && nmzp_get_str(head, "kind") && !strcmp(nmzp_get_str(head, "kind"), "text"), "its head says text");
     nmzp_val_free(head);
@@ -2276,8 +2295,8 @@ static void t_generate_stream(void) {
         nmzp_mw_kstr(&r.w, "name", "it-prose");
         nmzp_mw_kint(&r.w, "count", 65);
         v = NULL;
-        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT && strstr(e.message, "max_generate_count 64"),
-              "generate of 65 texts: %s", e.message);
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT && strstr(nmzp_error_message(&e), "max_generate_count 64"),
+              "generate of 65 texts: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
     }
     v = NULL;
@@ -2312,8 +2331,8 @@ static void t_generate_stream(void) {
             nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
             CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 1, "refused (%d)", k);
             errs[k] = e.name;
-            CHECK(!strcmp(errs[k], k ? "invalid_argument" : "bad_request"), "%s: %s", errs[k], e.message);
-            nmzp_client_close(&c);
+            CHECK(!strcmp(errs[k], k ? "invalid_argument" : "bad_request"), "%s: %s", errs[k], nmzp_error_message(&e));
+            nmzp_client_free(&c);
             nmzp_buf_free(&r.b);
             nmzp_val_free(head);
             head = NULL;
@@ -2322,6 +2341,7 @@ static void t_generate_stream(void) {
     }
     free(text);
     free(nm);
+    nmzp_error_clear(&e);
 }
 
 /* ------------------------------------------------------ the model cache */
@@ -2330,7 +2350,7 @@ static void t_generate_stream(void) {
 static nmzp_val *mc_generate(const char *model, int seed, const char **text, const char **source, double *load_s) {
     req r;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     const nmzp_val *tx;
     begin(&r, "models.generate");
     nmzp_mw_kstr(&r.w, "name", model);
@@ -2340,13 +2360,15 @@ static nmzp_val *mc_generate(const char *model, int seed, const char **text, con
     *text = *source = NULL;
     if (load_s) *load_s = -1;
     if (call(g_admin, &r, &v, &e) != 0) {
-        CHECK(0, "models.generate %s: %s", model, e.message);
+        CHECK(0, "models.generate %s: %s", model, nmzp_error_message(&e));
+        nmzp_error_clear(&e);
         return v;
     }
     tx = nmzp_get(v, "texts");
     *text = tx && tx->n == 1 ? nmzp_str(tx->items[0]) : NULL;
     *source = nmzp_get_str(v, "model_cache");
     if (load_s) nmzp_get_num(v, "load_s", load_s);
+    nmzp_error_clear(&e);
     return v;
 }
 
@@ -2447,7 +2469,7 @@ static void t_model_cache(void) {
     nmzp_val_free(v2);
     { /* streamed: the head says hit, the text is the same */
         nmzp_client c;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_buf got;
         nmzp_val *head = NULL;
         begin(&r, "models.generate_stream");
@@ -2458,8 +2480,8 @@ static void t_model_cache(void) {
         nmzp_mw_end_map(&r.w);
         nmzp_buf_init(&got);
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
-        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 0, "generate_stream: %s", e.message);
-        nmzp_client_close(&c);
+        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 0, "generate_stream: %s", nmzp_error_message(&e));
+        nmzp_client_free(&c);
         nmzp_buf_free(&r.b);
         CHECK(nmzp_get_str(head, "model_cache") && !strcmp(nmzp_get_str(head, "model_cache"), "hit"),
               "the stream's head: from the cache");
@@ -2467,6 +2489,7 @@ static void t_model_cache(void) {
               "the streamed text is the same");
         nmzp_val_free(head);
         nmzp_buf_free(&got);
+        nmzp_error_clear(&e);
     }
     CHECK(mc_stat("models") == 1 && mc_stat("hits") >= 2 && mc_stat("in_use") == 0 && mc_stat("mb") > 0,
           "server.capabilities: 1 model, %g hits, %g MiB", mc_stat("hits"), mc_stat("mb"));
@@ -2503,7 +2526,7 @@ static void t_model_cache(void) {
     /* overwritten by an upload (another model's file): read again */
     {
         nmzp_client c;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_buf file;
         nmzp_val *head = NULL;
         const char *tp, *sp, *tm, *sm;
@@ -2513,8 +2536,8 @@ static void t_model_cache(void) {
         nmzp_mw_end_map(&r.w);
         nmzp_buf_init(&file);
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
-        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &file, &e) == 0, "download it-prose: %s", e.message);
-        nmzp_client_close(&c);
+        CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &file, &e) == 0, "download it-prose: %s", nmzp_error_message(&e));
+        nmzp_client_free(&c);
         nmzp_buf_free(&r.b);
         nmzp_val_free(head);
         CHECK(!strcmp(upload(g_admin, "models.upload", "it-mc", NULL, file.data, file.len, NULL), "ok"),
@@ -2526,6 +2549,7 @@ static void t_model_cache(void) {
               sm ? sm : "?");
         nmzp_val_free(vm);
         nmzp_val_free(vp);
+        nmzp_error_clear(&e);
     }
     free(t1_copy);
     /* the idle release: a model unused for model_cache_idle_minutes (1) is freed (the check runs every 10 s) */
@@ -2543,7 +2567,7 @@ static void t_model_cache(void) {
     { /* a refused request leaves the net cached: a stream asked of a model of items, then the plain
        * generate that a program sends next, hits it (it was a miss every time) */
         nmzp_client c;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_buf got;
         nmzp_val *head = NULL, *gv;
         const char *gt, *gsrc;
@@ -2555,7 +2579,7 @@ static void t_model_cache(void) {
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
         CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &got, &e) == 1 && !strcmp(e.name, "invalid_argument"),
               "a stream of a model of items: refused (%s)", e.name);
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
         nmzp_buf_free(&r.b);
         nmzp_val_free(head);
         nmzp_buf_free(&got);
@@ -2565,11 +2589,12 @@ static void t_model_cache(void) {
         nmzp_mw_kint(&r.w, "seed", 5);
         gv = NULL;
         gt = NULL;
-        CHECK(call(g_admin, &r, &gv, &e) == 0, "models.generate it-names-gpt: %s", e.message);
+        CHECK(call(g_admin, &r, &gv, &e) == 0, "models.generate it-names-gpt: %s", nmzp_error_message(&e));
         gsrc = nmzp_get_str(gv, "model_cache");
         CHECK(gsrc && !strcmp(gsrc, "hit"), "the generate after it: from the cache (%s)", gsrc ? gsrc : "?");
         (void)gt;
         nmzp_val_free(gv);
+        nmzp_error_clear(&e);
     }
     /* the bound: model_cache_mb 1; two models of 0.6 MiB: the least recently used goes; 2.5 MiB is never kept */
     proc_stop(&g_proc);
@@ -2596,7 +2621,7 @@ static void t_model_cache(void) {
 static void t_held(void) {
     char id[6][24], bid[24], st[24], name[32];
     nmzp_val *v;
-    nmzp_error e;
+    nmzp_error e = {0};
     int i, k;
     req r;
     set_user_queue("2");
@@ -2604,7 +2629,7 @@ static void t_held(void) {
     for (i = 0; i < 6; i++) { /* two run (two workers), two wait in the queue, two are held */
         snprintf(name, sizeof name, "it-held%d", i);
         held_job(name, bid, id[i], sizeof id[i], &e);
-        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : e.message);
+        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : nmzp_error_message(&e));
         if (i == 1) running_wait(id[0], id[1]); /* the first two have left the queue */
     }
     CHECK(!strcmp(job_state(id[2], st, sizeof st), "queued") && !strcmp(job_state(id[3], st, sizeof st), "queued"),
@@ -2680,6 +2705,7 @@ static void t_held(void) {
     set_user_queue(NULL);
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    nmzp_error_clear(&e);
 }
 
 /* max_held_per_user, held jobs counted against max_queued_jobs outside a batch, and a batch announced
@@ -2687,7 +2713,7 @@ static void t_held(void) {
 static void t_hold_limits(void) {
     char id[6][24], bid[24], name[32];
     nmzp_val *v;
-    nmzp_error e;
+    nmzp_error e = {0};
     int i;
     req r;
     proc_stop(&g_proc);
@@ -2709,21 +2735,21 @@ static void t_hold_limits(void) {
     for (i = 0; i < 5; i++) { /* two run, two wait in the queue, one is held */
         snprintf(name, sizeof name, "it-hl%d", i);
         held_job(name, bid, id[i], sizeof id[i], &e);
-        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : e.message);
+        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : nmzp_error_message(&e));
         if (i == 1) running_wait(id[0], id[1]);
     }
     held_job("it-hl5", bid, id[5], sizeof id[5], &e);
-    CHECK(!id[5][0] && !strcmp(e.name, "queue_full") && strstr(e.message, "max_held_per_user 1"),
-          "the 6th is refused: one held job is admin's limit (%s)", id[5][0] ? "accepted" : e.message);
+    CHECK(!id[5][0] && !strcmp(e.name, "queue_full") && strstr(nmzp_error_message(&e), "max_held_per_user 1"),
+          "the 6th is refused: one held job is admin's limit (%s)", id[5][0] ? "accepted" : nmzp_error_message(&e));
     held_job("it-hl-alone", NULL, name, sizeof name, &e);
-    CHECK(!name[0] && !strcmp(e.name, "queue_full") && strstr(e.message, "held batch jobs included"),
-          "outside a batch the held job counts against max_queued_jobs (%s)", name[0] ? "accepted" : e.message);
+    CHECK(!name[0] && !strcmp(e.name, "queue_full") && strstr(nmzp_error_message(&e), "held batch jobs included"),
+          "outside a batch the held job counts against max_queued_jobs (%s)", name[0] ? "accepted" : nmzp_error_message(&e));
     begin(&r, "batches.create");
     nmzp_mw_kstr(&r.w, "label", "it-hl-whole");
     nmzp_mw_kint(&r.w, "jobs", 3);
     v = NULL;
-    CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "queue_full") && strstr(e.message, "a batch of 3 jobs does not fit: 0 "
-          "fit now"), "a batch of 3 jobs is refused whole, saying how many fit (%s)", e.message);
+    CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "queue_full") && strstr(nmzp_error_message(&e), "a batch of 3 jobs does not fit: 0 "
+          "fit now"), "a batch of 3 jobs is refused whole, saying how many fit (%s)", nmzp_error_message(&e));
     nmzp_val_free(v);
     begin(&r, "batches.cancel");
     nmzp_mw_kstr(&r.w, "id", bid);
@@ -2736,7 +2762,7 @@ static void t_hold_limits(void) {
     {
         long long ex = 0;
         CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_int(nmzp_get(v, "batch"), "expected", &ex) && ex == 3,
-              "a batch of 3 that fits is made, with \"expected\": 3 (%s)", e.message);
+              "a batch of 3 that fits is made, with \"expected\": 3 (%s)", nmzp_error_message(&e));
     }
     if (nmzp_get_str(nmzp_get(v, "batch"), "id")) { /* its reserved room would outlive this run (10 minutes) */
         begin(&r, "batches.delete");
@@ -2747,13 +2773,14 @@ static void t_hold_limits(void) {
     set_user_queue(NULL);
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    nmzp_error_clear(&e);
 }
 
 /* held jobs move into the queue as soon as a restart has restored it, when the restart left room
  * (here the server's queue_size, 2 before and 16 after), not at the next scheduling pass or sweep */
 static void t_held_restart(void) {
     char id[6][24], bid[24], st[24], name[32];
-    nmzp_error e;
+    nmzp_error e = {0};
     double t0, waited = -1;
     int i, k;
     proc_stop(&g_proc);
@@ -2762,7 +2789,7 @@ static void t_held_restart(void) {
     for (i = 0; i < 6; i++) { /* two run, two wait in the queue, two are held */
         snprintf(name, sizeof name, "it-hr%d", i);
         held_job(name, bid, id[i], sizeof id[i], &e);
-        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : e.message);
+        CHECK(id[i][0], "job %d of the batch is accepted: %s", i + 1, id[i][0] ? "" : nmzp_error_message(&e));
         if (i == 1) running_wait(id[0], id[1]);
     }
     CHECK(!strcmp(job_state(id[4], st, sizeof st), "held") && !strcmp(job_state(id[5], st, sizeof st), "held"),
@@ -2790,6 +2817,7 @@ static void t_held_restart(void) {
     for (i = 0; i < 6; i++) nmzp_val_free(job_end(id[i]));
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    nmzp_error_clear(&e);
 }
 
 /* a job the server's stop finds preparing (reading its data) is interrupted like a running one and runs again
@@ -2883,7 +2911,7 @@ static void t_memory_cap(void) {
        * is refused */
         static const long batch[3] = {400, 8, 0};
         double loss[3] = {0, -1, -2};
-        nmzp_error e;
+        nmzp_error e = {0};
         for (i = 0; i < 3; i++) {
             begin(&r, "models.test");
             nmzp_mw_kstr(&r.w, "name", "it-cap");
@@ -2893,11 +2921,12 @@ static void t_memory_cap(void) {
             if (i == 0)
                 CHECK(!v && !strcmp(e.name, "out_of_memory"), "test with batch 400 is refused: %s", v ? "ok" : e.name);
             else
-                CHECK(v != NULL, "test %s: %s", i == 1 ? "with batch 8" : "without a batch", v ? "ok" : e.message);
+                CHECK(v != NULL, "test %s: %s", i == 1 ? "with batch 8" : "without a batch", v ? "ok" : nmzp_error_message(&e));
             nmzp_val_free(v);
             v = NULL;
         }
         CHECK(fabs(loss[2] - loss[1]) <= 1e-6 * fabs(loss[1]), "the same loss: %.9g, %.9g", loss[2], loss[1]);
+        nmzp_error_clear(&e);
     }
     for (i = 0; i < 2; i++) {
         begin(&r, "jobs.train");
@@ -2949,7 +2978,7 @@ static void t_memory_plan(void) {
     size_t n = 0;
     int k, paused = 0, seen = 0;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     const nmzp_val *jobs;
     req r;
     proc_stop(&g_proc);
@@ -2967,7 +2996,7 @@ static void t_memory_plan(void) {
     nmzp_mw_arr(&r.w);
     for (k = 0; args[k]; k++) nmzp_mw_str(&r.w, args[k]);
     nmzp_mw_end_arr(&r.w);
-    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan of 4 stages: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan of 4 stages: %s", nmzp_error_message(&e));
     jobs = nmzp_get(v, "jobs");
     CHECK(jobs && jobs->n == 4, "4 jobs: %d", jobs ? (int)jobs->n : -1);
     if (!jobs || jobs->n != 4) {
@@ -3004,7 +3033,7 @@ restart: /* the plan as it was after a restart: stage 1 paused with its reason, 
           * claims the model first, though its later stages are newer) */
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
-    if (!paused) return;
+    if (!paused) { nmzp_error_clear(&e); return; }
     for (k = 0; k < 4; k++) {
         int p = 0;
         v = get("jobs.status", "id", id[k]);
@@ -3018,7 +3047,7 @@ restart: /* the plan as it was after a restart: stage 1 paused with its reason, 
     begin(&r, "jobs.resume");
     nmzp_mw_kstr(&r.w, "id", id[0]);
     v = NULL;
-    CHECK(call(g_admin, &r, &v, &e) == 0, "resume stage 1: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "resume stage 1: %s", nmzp_error_message(&e));
     nmzp_val_free(v);
     for (k = 0; k < 4; k++) {
         v = job_end(id[k]);
@@ -3027,6 +3056,7 @@ restart: /* the plan as it was after a restart: stage 1 paused with its reason, 
         nmzp_val_free(v);
     }
     CHECK(log_has(id[0], "message=memory device=cpu fits=yes"), "the log has stage 1's estimate when it fits");
+    nmzp_error_clear(&e);
 }
 
 /* a model described without its weights: models.download "parameters": false gives the structure
@@ -3035,7 +3065,7 @@ restart: /* the plan as it was after a restart: stage 1 paused with its reason, 
 static int download_to(const char *name, int params, nmzp_buf *file, nmzp_val **head) {
     req r;
     nmzp_client c;
-    nmzp_error e;
+    nmzp_error e = {0};
     int rc;
     begin(&r, "models.download");
     nmzp_mw_kstr(&r.w, "name", name);
@@ -3043,8 +3073,9 @@ static int download_to(const char *name, int params, nmzp_buf *file, nmzp_val **
     nmzp_mw_end_map(&r.w);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
     rc = nmzp_call_download(&c, &r.b, head, nmzp_write_to_buf, file, &e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
+    nmzp_error_clear(&e);
     return rc;
 }
 
@@ -3079,7 +3110,7 @@ static void t_train_updates(void) {
     char id[3][24], label[24], msg[64];
     long long v0 = 0, v1 = 0, st[3];
     nmzp_val *v;
-    nmzp_error e;
+    nmzp_error e = {0};
     const nmzp_val *items;
     int k, gone = 0, jid_named = 0;
     size_t i;
@@ -3135,7 +3166,7 @@ static void t_train_updates(void) {
     begin(&r, "models.list");
     nmzp_mw_kint(&r.w, "limit", 1000);
     v = NULL;
-    CHECK(call(g_admin, &r, &v, &e) == 0, "models.list: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.list: %s", nmzp_error_message(&e));
     items = nmzp_get(v, "items");
     for (i = 0; items && i < items->n; i++)
         jid_named |= nmzp_get_str(items->items[i], "name") && !strncmp(nmzp_get_str(items->items[i], "name"), "it-upd.j", 8);
@@ -3152,6 +3183,7 @@ static void t_train_updates(void) {
     begin(&r, "models.delete");
     nmzp_mw_kstr(&r.w, "name", "it-upd");
     CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd again");
+    nmzp_error_clear(&e);
 }
 
 /* a rename writes every record of the model with one time: a second that ends meanwhile (here: a pause at each record)
@@ -3160,7 +3192,7 @@ static void t_train_updates(void) {
 static void t_rename_newest(void) {
     req r;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     char id[2][40], label[16];
     int k;
     proc_stop(&g_proc);
@@ -3198,13 +3230,14 @@ static void t_rename_newest(void) {
     v = NULL;
     CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "restored_from", ""), "it-ren2@v2"),
           "the latest state deleted: it-ren2 goes on from its newest version, it-ren2@v2 (%s)",
-          v ? str_or(v, "restored_from", "?") : e.message);
+          v ? str_or(v, "restored_from", "?") : nmzp_error_message(&e));
     nmzp_val_free(v);
     begin(&r, "models.delete");
     nmzp_mw_kstr(&r.w, "name", "it-ren2");
     CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-ren2");
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again (no pauses)");
+    nmzp_error_clear(&e);
 }
 
 static const char *str_or(const nmzp_val *v, const char *key, const char *dflt) {
@@ -3335,7 +3368,7 @@ static void t_plans(void) {
     double lr[16], rate[8];
     long long v0 = 0, v1 = 0, st[4], parts = 0, stages = 0;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     const nmzp_val *plan, *jobs, *items;
     req r;
     n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
@@ -3347,7 +3380,7 @@ static void t_plans(void) {
     nmzp_val_free(v);
     plan_req(&r);
     v = NULL;
-    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan with split: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan with split: %s", nmzp_error_message(&e));
     plan = nmzp_get(v, "plan");
     jobs = nmzp_get(v, "jobs");
     items = nmzp_get(plan, "items");
@@ -3357,6 +3390,7 @@ static void t_plans(void) {
           "200 rows cut into %lld parts of 50: %lld stages, a batch", parts, stages);
     if (!jobs || jobs->n != 4) { /* (nothing to wait for) */
         nmzp_val_free(v);
+        nmzp_error_clear(&e);
         return;
     }
     for (k = 0; k < 4; k++) {
@@ -3401,7 +3435,7 @@ static void t_plans(void) {
     /* a second plan on the model: its stages are 5..8, the parts (the same bytes) kept */
     plan_req(&r);
     v = NULL;
-    CHECK(call(g_admin, &r, &v, &e) == 0, "a second plan: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a second plan: %s", nmzp_error_message(&e));
     items = nmzp_get(nmzp_get(v, "plan"), "items");
     CHECK(items && items->n == 4 && !strcmp(str_or(nmzp_at(items, 0), "label", ""), "stage5") &&
               !strcmp(str_or(nmzp_at(items, 3), "label", ""), "stage8"),
@@ -3409,6 +3443,7 @@ static void t_plans(void) {
           items && items->n ? str_or(nmzp_at(items, items->n - 1), "label", "?") : "?");
     if (!items || items->n != 4) {
         nmzp_val_free(v);
+        nmzp_error_clear(&e);
         return;
     }
     for (k = 0; k < 4; k++) snprintf(id[4 + k], sizeof id[4 + k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
@@ -3449,7 +3484,7 @@ static void t_plans(void) {
             nmzp_mw_kstr(&r.w, "new_name", to[c]);
             v = NULL;
             rc[c] = call(g_admin, &r, &v, &e);
-            CHECK(c || (v && !strcmp(str_or(v, "copied_from", ""), "it-plan@stage1")), "models.copy: %s", e.message);
+            CHECK(c || (v && !strcmp(str_or(v, "copied_from", ""), "it-plan@stage1")), "models.copy: %s", nmzp_error_message(&e));
             nmzp_val_free(v);
         }
         CHECK(rc[0] == 0 && rc[1] != 0 && rc[2] != 0 && steps_of("it-copy") == 10,
@@ -3489,6 +3524,7 @@ static void t_plans(void) {
               "backward passes over 50 rows (5 updates; %lld steps)", b, a, steps_of("it-plan"));
     }
     nmzp_val_free(v);
+    nmzp_error_clear(&e);
 }
 
 /* 2.2.0 (train-resume): a job running when the server is killed resumes from its checkpoint when it starts again:
@@ -3667,7 +3703,7 @@ static const char *crash_device(void) {
 static int crash_plan(const char *model, char id[4][24]) {
     static const char *const args[] = {"--epochs", "1", "--batch", "5", NULL};
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     const nmzp_val *jobs;
     req r;
     int k, ok;
@@ -3680,11 +3716,12 @@ static int crash_plan(const char *model, char id[4][24]) {
     nmzp_mw_arr(&r.w);
     for (k = 0; args[k]; k++) nmzp_mw_str(&r.w, args[k]);
     nmzp_mw_end_arr(&r.w);
-    if (call(g_admin, &r, &v, &e)) return 0;
+    if (call(g_admin, &r, &v, &e)) { nmzp_error_clear(&e); return 0; }
     jobs = nmzp_get(v, "jobs");
     ok = jobs && jobs->n == 4;
     for (k = 0; ok && k < 4; k++) snprintf(id[k], 24, "%.23s", str_or(nmzp_at(jobs, (size_t)k), "id", ""));
     nmzp_val_free(v);
+    nmzp_error_clear(&e);
     return ok;
 }
 
@@ -3791,7 +3828,7 @@ static void t_crash_resume(void) {
             int paused = 0, p = 0;
             char w[900] = "";
             nmzp_val *v = NULL;
-            nmzp_error e;
+            nmzp_error e = {0};
             begin(&r, "models.copy");
             nmzp_mw_kstr(&r.w, "name", "it-crash-base");
             nmzp_mw_kstr(&r.w, "new_name", rid[run]);
@@ -3830,7 +3867,7 @@ static void t_crash_resume(void) {
             begin(&r, run ? "jobs.cancel" : "jobs.resume");
             nmzp_mw_kstr(&r.w, "id", id[1]);
             v = NULL;
-            CHECK(call(g_admin, &r, &v, &e) == 0, "%s stage 2: %s", run ? "cancel" : "resume", e.message);
+            CHECK(call(g_admin, &r, &v, &e) == 0, "%s stage 2: %s", run ? "cancel" : "resume", nmzp_error_message(&e));
             nmzp_val_free(v);
             crash_results(id, got);
             for (k = 0; k < 4; k++) {
@@ -3847,6 +3884,7 @@ static void t_crash_resume(void) {
                       "the model at the plan's end is the uninterrupted run's, bit for bit");
                 remove(got_path);
             }
+            nmzp_error_clear(&e);
         }
         { /* a job with nothing behind it fails as before */
             char lone[24];
@@ -3962,7 +4000,7 @@ static void t_structure(void) {
     { /* every value of layer 0, then the first column of every layer: equal to the file's */
         req r;
         nmzp_client c;
-        nmzp_error e;
+        nmzp_error e = {0};
         int pass;
         for (pass = 0; pass < 2 && nf; pass++) {
             const unsigned char *p, *end;
@@ -3981,8 +4019,8 @@ static void t_structure(void) {
             }
             nmzp_mw_end_map(&r.w);
             nmzp_client_init(&c, "127.0.0.1", g_port, g_reader); /* read permission is enough */
-            CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &vals, &e) == 0, "models.parameters: %s", e.message);
-            nmzp_client_close(&c);
+            CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &vals, &e) == 0, "models.parameters: %s", nmzp_error_message(&e));
+            nmzp_client_free(&c);
             nmzp_buf_free(&r.b);
             nmzp_val_free(head);
             head = NULL;
@@ -4016,11 +4054,12 @@ static void t_structure(void) {
             CHECK(ok && p == end && got == want, "models.parameters (%s): %zu tensors, the file's values",
                   pass ? "the first column of every layer" : "layer 0", got);
         }
+        nmzp_error_clear(&e);
     }
     {
         req r;
         nmzp_client c;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_buf none;
         nmzp_buf_init(&none);
         begin(&r, "models.parameters");
@@ -4032,12 +4071,13 @@ static void t_structure(void) {
         nmzp_mw_end_map(&r.w);
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
         CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &none, &e) == 1 && !strcmp(e.name, "bad_request"),
-              "a layer that does not exist: bad_request (%s)", e.message);
-        nmzp_client_close(&c);
+              "a layer that does not exist: bad_request (%s)", nmzp_error_message(&e));
+        nmzp_client_free(&c);
         nmzp_buf_free(&r.b);
         nmzp_buf_free(&none);
         nmzp_val_free(head);
         head = NULL;
+        nmzp_error_clear(&e);
     }
     nmz_net_free(nf);
     nmz_net_free(ns);
@@ -4046,6 +4086,128 @@ static void t_structure(void) {
     nmzp_buf_free(&full);
     nmzp_buf_free(&st);
     nmzp_buf_free(&vals);
+}
+
+/* 2.3.0: no fixed limits. An error's message of more than 700 bytes comes back whole (an invalid name of 900, an
+ * unknown operation of 200: it was cut at 47 and called a missing "op"); a batch's label of 300 bytes (at most 128);
+ * a training option's value of 271 bytes (lr_steps: at most 62) stored and shown whole (the config line was cut at
+ * 511); a CSV whose header is longer than 64 KiB, cut into parts that each start with the whole header */
+static void t_limits(void) {
+    char name[901], op[201], label[301], steps[400] = "";
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    int k;
+    memset(name, 'n', 900);
+    name[0] = '-'; /* (not a valid name: names start with a letter or digit) */
+    name[900] = '\0';
+    begin(&r, "models.describe");
+    nmzp_mw_kstr(&r.w, "name", name);
+    CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_name") && strstr(nmzp_error_message(&e), name) &&
+              strlen(nmzp_error_message(&e)) > 900,
+          "an invalid name of 900 bytes is named whole in the error (%s, %lu bytes)", e.name,
+          (unsigned long)strlen(nmzp_error_message(&e)));
+    nmzp_val_free(v);
+    v = NULL;
+    memset(op, 'o', 200);
+    memcpy(op, "models.", 7);
+    op[200] = '\0';
+    begin(&r, op);
+    CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "unknown_operation") && strstr(nmzp_error_message(&e), op),
+          "an unknown operation of 200 bytes: unknown_operation, named whole (%s)", e.name);
+    nmzp_val_free(v);
+    v = NULL;
+    memset(label, 'l', 300);
+    label[300] = '\0';
+    v = get("batches.create", "label", label);
+    CHECK(v && nmzp_get_str(nmzp_get(v, "batch"), "label") && !strcmp(nmzp_get_str(nmzp_get(v, "batch"), "label"), label),
+          "a batch's label of 300 bytes, whole");
+    nmzp_val_free(v);
+    v = NULL;
+    /* lr_steps of 16 steps, 271 bytes: models.set stores it; the reply's config and training settings say it whole */
+    for (k = 0; k < 16; k++)
+        snprintf(steps + strlen(steps), sizeof steps - strlen(steps), "%s0.0%07dx%d", k ? "," : "", 1234567 + k, 10 + k);
+    mc_create("it-limits", "2", "4:tanh", "1", NULL);
+    begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", "it-limits");
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kstr(&r.w, "schedule", "steps");
+    nmzp_mw_kstr(&r.w, "lr_steps", steps);
+    nmzp_mw_end_map(&r.w);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.set with lr_steps of %lu bytes: %s", (unsigned long)strlen(steps),
+          nmzp_error_message(&e));
+    {
+        const char *cfg = str_or(v, "config", ""), *ls = str_or(nmzp_get(v, "training"), "lr-steps", "");
+        int xs = 0;
+        const char *p;
+        for (p = ls; (p = strchr(p, 'x')) != NULL; p++) xs++;
+        CHECK(strstr(cfg, " x10") && strstr(cfg, " x25"), "the config line has the first step and the last: %.80s...", cfg);
+        CHECK(xs == 16 && strstr(ls, "x25"), "the setting lr-steps has the 16 steps (%d): %.60s...", xs, ls);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    /* a header of 300 names of 230 bytes (69 KiB; it was cut at 64 KiB in every part), 100 rows cut into parts */
+    {
+        nmzp_buf csv;
+        size_t head = 0;
+        long long parts = 0, sum = 0;
+        const nmzp_val *items;
+        char id[24] = "";
+        nmzp_buf_init(&csv);
+        for (k = 0; k < 300; k++) {
+            char col[240];
+            memset(col, 'c', 230);
+            snprintf(col + 224, sizeof col - 224, "%06d", k);
+            if (k) nmzp_buf_add(&csv, ",", 1);
+            nmzp_buf_add(&csv, col, strlen(col));
+        }
+        nmzp_buf_add(&csv, "\n", 1);
+        head = csv.len;
+        for (k = 0; k < 100; k++) {
+            int c;
+            for (c = 0; c < 300; c++) nmzp_buf_add(&csv, c ? (c == 299 ? ",1" : ",0.5") : "0.5", c ? (c == 299 ? 2 : 4) : 3);
+            nmzp_buf_add(&csv, "\n", 1);
+        }
+        CHECK(head > 65536, "a header of %lu bytes", (unsigned long)head);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-wide", "csv", csv.data, csv.len, NULL), "ok"), "upload it-wide");
+        mc_create("it-wide", "299", "2:tanh", "1", NULL);
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-wide");
+        nmzp_mw_kstr(&r.w, "dataset", "it-wide");
+        nmzp_mw_kbool(&r.w, "split", 1);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_kint(&r.w, "batch", 10);
+        nmzp_mw_end_map(&r.w);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "a plan with split on it-wide: %s", nmzp_error_message(&e));
+        nmzp_get_int(nmzp_at(nmzp_get(nmzp_get(v, "plan"), "datasets"), 0), "parts", &parts);
+        items = nmzp_get(nmzp_get(v, "plan"), "items");
+        for (k = 0; k < (int)parts; k++) {
+            char pn[64];
+            nmzp_val *d;
+            long long sz = 0;
+            snprintf(pn, sizeof pn, "it-wide.p%02d", k + 1);
+            d = get("datasets.describe", "name", pn);
+            nmzp_get_int(d, "size", &sz);
+            sum += sz;
+            nmzp_val_free(d);
+        }
+        CHECK(parts >= 2 && sum == (long long)csv.len + (parts - 1) * (long long)head,
+              "%lld parts, each the whole header and its rows: %lld bytes in all (%lu + %lld headers)", parts, sum,
+              (unsigned long)csv.len, parts - 1);
+        for (k = 0; items && k < (int)items->n; k++) { /* (the stages end before the next test) */
+            nmzp_val *j;
+            snprintf(id, sizeof id, "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
+            j = id[0] ? job_end(id) : NULL;
+            nmzp_val_free(j);
+        }
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_buf_free(&csv);
+    }
+    nmzp_error_clear(&e);
 }
 
 /* the server's files are its own: a tokens file and an audit log left readable by others were made
@@ -4511,7 +4673,7 @@ static int chat_turn(nmzp_client *c, const char *sid, const char *prime, nmzp_bu
                      long long *reused, long long *cached) {
     req r;
     nmzp_val *head = NULL, *end = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     int rc;
     begin(&r, "chat.turn");
     nmzp_mw_kstr(&r.w, "session", sid);
@@ -4522,12 +4684,13 @@ static int chat_turn(nmzp_client *c, const char *sid, const char *prime, nmzp_bu
     memset(&e, 0, sizeof e);
     rc = nmzp_call_download_end(c, &r.b, &head, nmzp_write_to_buf, got, &end, &e);
     nmzp_buf_free(&r.b);
-    CHECK(rc == 0, "chat.turn: %s", e.message);
+    CHECK(rc == 0, "chat.turn: %s", nmzp_error_message(&e));
     snprintf(dev, dn, "%s", head && nmzp_get_str(head, "device") ? nmzp_get_str(head, "device") : "");
     if (!nmzp_get_int(end, "reused", reused)) *reused = -1;
     if (!nmzp_get_int(end, "cached", cached)) *cached = -1;
     nmzp_val_free(head);
     nmzp_val_free(end);
+    nmzp_error_clear(&e);
     return rc;
 }
 
@@ -4565,7 +4728,7 @@ static void t_gpu_chat(void) {
     for (d = 0; d < 2; d++) {
         nmzp_client c;
         nmzp_val *v = NULL;
-        nmzp_error e;
+        nmzp_error e = {0};
         nmzp_buf got;
         char sid[40] = "", dev[8] = "";
         long long reused = -1, cached = -1, reused2 = -1, cached2 = -1;
@@ -4604,7 +4767,7 @@ static void t_gpu_chat(void) {
         }
         begin(&r, "chat.close");
         nmzp_mw_kstr(&r.w, "session", sid);
-        CHECK(chat_call(&c, &r, &v, &e) == 0, "chat.close: %s", e.message);
+        CHECK(chat_call(&c, &r, &v, &e) == 0, "chat.close: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
         CHECK(gpu_sessions() == 0, "holding.sessions %lld after chat.close", gpu_sessions());
         mb[3] = gpu_used_mb();
@@ -4617,24 +4780,26 @@ static void t_gpu_chat(void) {
                    "of %lld positions reused), %.3f after chat.close\n",
                    mb[0], mb[1], mb[2], reused2, cached2, mb[3]);
         }
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
+        nmzp_error_clear(&e);
     }
     { /* a session ends with its connection too, and gives the GPU back to the count */
         nmzp_client c;
         nmzp_val *v = NULL;
-        nmzp_error e;
+        nmzp_error e = {0};
         int k;
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
         snprintf(c.name, sizeof c.name, "server_it");
         begin(&r, "chat.open");
         nmzp_mw_kstr(&r.w, "name", "it-chat");
         nmzp_mw_kstr(&r.w, "device", "cuda");
-        CHECK(chat_call(&c, &r, &v, &e) == 0, "chat.open on cuda again: %s", e.message);
+        CHECK(chat_call(&c, &r, &v, &e) == 0, "chat.open on cuda again: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
         CHECK(gpu_sessions() == 1, "one session holds the GPU (%lld)", gpu_sessions());
-        nmzp_client_close(&c);
+        nmzp_client_free(&c);
         for (k = 0; k < 100 && gpu_sessions() != 0; k++) nmzp_sleep_ms(50);
         CHECK(gpu_sessions() == 0, "its connection closed: holding.sessions %lld", gpu_sessions());
+        nmzp_error_clear(&e);
     }
 }
 
@@ -4858,7 +5023,7 @@ static nmzp_val *step_xor(const char *token, const char *name, int trace, nmzp_b
     nmzp_mw_end_map(&r.w);
     nmzp_client_init(&c, "127.0.0.1", g_port, token);
     rc = nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, lines, e);
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     if (rc != 0) {
         nmzp_val_free(head);
@@ -4873,7 +5038,7 @@ static nmz_net *download_net(const char *name) {
     nmzp_client c;
     nmzp_val *head = NULL;
     nmzp_buf file;
-    nmzp_error e;
+    nmzp_error e = {0};
     char path[1100];
     nmz_net *net = NULL;
     begin(&r, "models.download");
@@ -4887,10 +5052,11 @@ static nmz_net *download_net(const char *name) {
         if (nmz_net_load(&net, path) != NMZ_OK) net = NULL;
         plat_remove(path);
     }
-    nmzp_client_close(&c);
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     nmzp_buf_free(&file);
     nmzp_val_free(head);
+    nmzp_error_clear(&e);
     return net;
 }
 
@@ -4919,7 +5085,7 @@ static const char *reinit(const char *name, long long seed) {
 static void t_model_ops(void) {
     nmzp_val *h, *v = NULL;
     nmzp_buf lines;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmz_net *net;
     long long ver, step = 0, events = -1, t = 0;
     double L = NAN, La = NAN;
@@ -4937,7 +5103,7 @@ static void t_model_ops(void) {
     /* step: one step, in place; the next goes on from the optimizer's state */
     nmzp_buf_init(&lines);
     h = step_xor(g_admin, "it-ops", 0, &lines, &e);
-    CHECK(h != NULL, "models.step: %s", h ? "" : e.message);
+    CHECK(h != NULL, "models.step: %s", h ? "" : nmzp_error_message(&e));
     nmzp_get_int(h, "step", &step);
     nmzp_get_int(h, "events", &events);
     nmzp_get_num(h, "loss", &L);
@@ -4971,7 +5137,7 @@ static void t_model_ops(void) {
     nmzp_mw_arr(&r.w);
     nmzp_mw_int(&r.w, 1);
     nmzp_mw_end_arr(&r.w);
-    CHECK(call(g_reader, &r, &v, &e) == 0, "models.gradcheck: %s", e.message);
+    CHECK(call(g_reader, &r, &v, &e) == 0, "models.gradcheck: %s", nmzp_error_message(&e));
     nmzp_get_int(v, "checked", &t);
     nmzp_get_bool(v, "passed", &b);
     CHECK(t > 0 && b, "gradcheck passed (%lld checked)", t);
@@ -4987,7 +5153,7 @@ static void t_model_ops(void) {
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-ops-xor", "csv", k_xor, strlen(k_xor), NULL), "ok"), "upload");
     submit("it-ops", "it-ops-xor", 10000, 1, NULL, id, sizeof id);
     nmzp_buf_init(&lines);
-    CHECK(step_xor(g_admin, "it-ops", 0, &lines, &e) == NULL && !strcmp(e.name, "conflict") && strstr(e.message, id),
+    CHECK(step_xor(g_admin, "it-ops", 0, &lines, &e) == NULL && !strcmp(e.name, "conflict") && strstr(nmzp_error_message(&e), id),
           "a step while job %s trains the model: %s", id, e.name);
     nmzp_buf_free(&lines);
     CHECK(!strcmp(set_args("it-ops", "--lr", "0.1", NULL, NULL), "conflict"), "set while it trains");
@@ -4998,9 +5164,10 @@ static void t_model_ops(void) {
     for (k = 0; k < 300 && not_ended(job_state(id, st, sizeof st)); k++) nmzp_sleep_ms(100);
     nmzp_buf_init(&lines);
     h = step_xor(g_admin, "it-ops", 0, &lines, &e);
-    CHECK(h != NULL, "a step after the job ended: %s", h ? "" : e.message);
+    CHECK(h != NULL, "a step after the job ended: %s", h ? "" : nmzp_error_message(&e));
     nmzp_val_free(h);
     nmzp_buf_free(&lines);
+    nmzp_error_clear(&e);
 }
 
 /* a model that reads BPE tokens (built here, uploaded): its text goes through its tokenizer in models.predict,
@@ -5013,7 +5180,7 @@ static void t_token_model(void) {
     nmz_model_env env;
     nmz_net *net = NULL;
     nmzp_val *v = NULL, *head = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     nmzp_buf lines;
     nmzp_client c;
     FILE *f;
@@ -5027,7 +5194,7 @@ static void t_token_model(void) {
     path_in(model_path, sizeof model_path, "it-bpe.nmz");
     f = fopen(text_path, "wb");
     CHECK(f != NULL, "write %s", text_path);
-    if (!f) return;
+    if (!f) { nmzp_error_clear(&e); return; }
     for (i = 0; i < 200; i++) fprintf(f, "%s while the bird sang.\n", sample);
     fclose(f);
     snprintf(vocab_arg, sizeof vocab_arg, "%s", text_path);
@@ -5044,7 +5211,7 @@ static void t_token_model(void) {
     begin(&r, "models.predict");
     nmzp_mw_kstr(&r.w, "name", "it-bpe");
     nmzp_mw_kstr(&r.w, "text", sample);
-    CHECK(call(g_admin, &r, &v, &e) == 0, "models.predict on a text: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.predict on a text: %s", nmzp_error_message(&e));
     {
         const nmzp_val *nx = nmzp_get(v, "next");
         const nmzp_val *first = nx && nx->type == NMZP_ARRAY && nx->n == 10 ? nx->items[0] : NULL;
@@ -5059,7 +5226,7 @@ static void t_token_model(void) {
     begin(&r, "models.attention");
     nmzp_mw_kstr(&r.w, "name", "it-bpe");
     nmzp_mw_kstr(&r.w, "text", sample);
-    CHECK(call(g_admin, &r, &v, &e) == 0, "models.attention on a text: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.attention on a text: %s", nmzp_error_message(&e));
     CHECK(nmzp_get_int(v, "tokens", &n) && n > 1 && n < (long long)strlen(sample) && !nmzp_get(v, "characters"),
           "its length in tokens (%lld)", n);
     nmzp_val_free(v);
@@ -5073,8 +5240,8 @@ static void t_token_model(void) {
     nmzp_buf_init(&lines);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
     CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &lines, &e) == 0, "models.step on a text: %s",
-          e.message);
-    nmzp_client_close(&c);
+          nmzp_error_message(&e));
+    nmzp_client_free(&c);
     nmzp_buf_free(&r.b);
     nmzp_get_int(head, "step", &step);
     CHECK(step == 1 && lines.len > 0, "step 1 with its trace (%lu bytes)", (unsigned long)lines.len);
@@ -5082,6 +5249,7 @@ static void t_token_model(void) {
     nmzp_buf_free(&lines);
     plat_remove(text_path);
     plat_remove(model_path);
+    nmzp_error_clear(&e);
 }
 
 /* a cancelled training job does not take the read-only jobs queued behind it; a running job asked to stop
@@ -5090,7 +5258,7 @@ static void t_cancel_readonly(void) {
     char a[24], b[24];
     req r;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     printf("cancel: read-only jobs behind a cancelled training job run\n");
     make_xor("it-b8", NULL);
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-b8", "csv", k_xor, strlen(k_xor), NULL), "ok"), "upload");
@@ -5099,14 +5267,14 @@ static void t_cancel_readonly(void) {
     nmzp_mw_kstr(&r.w, "model", "it-b8");
     nmzp_mw_kstr(&r.w, "dataset", "it-b8");
     b[0] = '\0';
-    CHECK(call(g_admin, &r, &v, &e) == 0, "a predict job behind it: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a predict job behind it: %s", nmzp_error_message(&e));
     if (nmzp_get_str(v, "id")) snprintf(b, sizeof b, "%.23s", nmzp_get_str(v, "id"));
     nmzp_val_free(v);
     v = NULL;
     running_wait(a, a);
     begin(&r, "jobs.cancel");
     nmzp_mw_kstr(&r.w, "id", a);
-    CHECK(call(g_admin, &r, &v, &e) == 0, "cancel %s: %s", a, e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "cancel %s: %s", a, nmzp_error_message(&e));
     CHECK(nmzp_get_str(v, "state") && !strcmp(nmzp_get_str(v, "state"), "cancelling"), "a running job asked to stop says "
           "cancelling: %s", nmzp_get_str(v, "state") ? nmzp_get_str(v, "state") : "?");
     nmzp_val_free(v);
@@ -5119,6 +5287,7 @@ static void t_cancel_readonly(void) {
     CHECK(v && !strcmp(nmzp_get_str(v, "state"), "succeeded"), "the predict job behind it still runs: %s",
           v && nmzp_get_str(v, "state") ? nmzp_get_str(v, "state") : "?");
     nmzp_val_free(v);
+    nmzp_error_clear(&e);
 }
 
 /* a text model trains on a csv dataset's input,output rows, each a sequence of its own */
@@ -5127,7 +5296,7 @@ static void t_text_rows(void) {
                                "3,hey,\" NeuroMZ is a tool_done_\"\n4,yo,\" C is fast_done_\"\n5,ok,\" bye_done_\"\n";
     req r;
     nmzp_val *v = NULL;
-    nmzp_error e;
+    nmzp_error e = {0};
     char id[24], st[24];
     long long n_train = 0, n_val = 0;
     int k, random = 0;
@@ -5146,7 +5315,7 @@ static void t_text_rows(void) {
     nmzp_mw_str(&r.w, "it-rows");
     nmzp_mw_end_arr(&r.w);
     nmzp_mw_kbool(&r.w, "overwrite", 1);
-    CHECK(call(g_admin, &r, &v, &e) == 0, "a text model from the rows' vocabulary: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a text model from the rows' vocabulary: %s", nmzp_error_message(&e));
     CHECK(v && nmzp_get_str(v, "line") && !strcmp(nmzp_get_str(v, "line"), "text 64 -> embed 8 -> block 8 -> out 26"),
           "its one line: %s", v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : "none");
     nmzp_val_free(v);
@@ -5159,8 +5328,8 @@ static void t_text_rows(void) {
         begin(&r, "models.generate");
         nmzp_mw_kstr(&r.w, "name", "it-rows");
         nmzp_mw_kstr(&r.w, "prime", "hi");
-        CHECK(call(g_admin, &r, &g, &e) != 0 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "no output length"),
-              "no length: refused (%s)", e.message);
+        CHECK(call(g_admin, &r, &g, &e) != 0 && !strcmp(e.name, "invalid_argument") && strstr(nmzp_error_message(&e), "no output length"),
+              "no length: refused (%s)", nmzp_error_message(&e));
         nmzp_val_free(g);
         g = NULL;
         begin(&r, "models.set");
@@ -5168,7 +5337,7 @@ static void t_text_rows(void) {
         nmzp_mw_kint(&r.w, "length", 12);
         nmzp_mw_kfloat(&r.w, "temperature", 0.5);
         nmzp_mw_kstr(&r.w, "end", "o");
-        CHECK(call(g_admin, &r, &g, &e) == 0, "models.set length, temperature, end: %s", e.message);
+        CHECK(call(g_admin, &r, &g, &e) == 0, "models.set length, temperature, end: %s", nmzp_error_message(&e));
         gs = nmzp_get(g, "generate");
         CHECK(nmzp_get_int(gs, "length", &gl) && gl == 12 && nmzp_get_num(gs, "temperature", &gt) && fabs(gt - 0.5) < 1e-6 &&
                   nmzp_get_str(gs, "end") && !strcmp(nmzp_get_str(gs, "end"), "o"),
@@ -5179,7 +5348,7 @@ static void t_text_rows(void) {
         nmzp_mw_kstr(&r.w, "name", "it-rows");
         nmzp_mw_kstr(&r.w, "prime", "hi");
         nmzp_mw_kint(&r.w, "seed", 3);
-        CHECK(call(g_admin, &r, &g, &e) == 0, "the model's length: %s", e.message);
+        CHECK(call(g_admin, &r, &g, &e) == 0, "the model's length: %s", nmzp_error_message(&e));
         tx = nmzp_get(g, "texts");
         CHECK(tx && tx->n == 1 && nmzp_str(tx->items[0]) && strlen(nmzp_str(tx->items[0])) <= 2 + 12 &&
                   !strchr(nmzp_str(tx->items[0]) + 2, 'o'),
@@ -5192,7 +5361,7 @@ static void t_text_rows(void) {
         nmzp_mw_kstr(&r.w, "prime", "hi");
         nmzp_mw_kint(&r.w, "length", 3);
         nmzp_mw_kstr(&r.w, "end", "");
-        CHECK(call(g_admin, &r, &g, &e) == 0, "a request's own length and no end: %s", e.message);
+        CHECK(call(g_admin, &r, &g, &e) == 0, "a request's own length and no end: %s", nmzp_error_message(&e));
         tx = nmzp_get(g, "texts");
         CHECK(tx && tx->n == 1 && nmzp_str(tx->items[0]) && strlen(nmzp_str(tx->items[0])) == 2 + 3, "3 characters: '%s'",
               tx && tx->n ? nmzp_str(tx->items[0]) : "");
@@ -5207,7 +5376,7 @@ static void t_text_rows(void) {
     nmzp_mw_kfloat(&r.w, "val", 0.4);
     nmzp_mw_end_map(&r.w);
     id[0] = '\0';
-    CHECK(call(g_admin, &r, &v, &e) == 0, "train on the rows: %s", e.message);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "train on the rows: %s", nmzp_error_message(&e));
     if (nmzp_get_str(v, "id")) snprintf(id, sizeof id, "%.23s", nmzp_get_str(v, "id"));
     nmzp_val_free(v);
     for (k = 0; k < 300 && not_ended(job_state(id, st, sizeof st)); k++) nmzp_sleep_ms(100);
@@ -5230,7 +5399,7 @@ static void t_text_rows(void) {
                 v = NULL;
                 CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_str(v, "line") &&
                           !strcmp(nmzp_get_str(v, "line"), "text 64 -> embed 8 -> block 8 x3 -> out 26"),
-                      "models.grow by 2: %s", v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : e.message);
+                      "models.grow by 2: %s", v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : nmzp_error_message(&e));
                 nmzp_val_free(v);
             }
             begin(&r, "models.test");
@@ -5285,7 +5454,7 @@ static void t_text_rows(void) {
             nmzp_mw_kbool(&r.w, "overwrite", 1);
             v = NULL;
             CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_str(v, "line") && !strcmp(nmzp_get_str(v, "line"), line[k]),
-                  "%s: %s", mode[k], v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : e.message);
+                  "%s: %s", mode[k], v && nmzp_get_str(v, "line") ? nmzp_get_str(v, "line") : nmzp_error_message(&e));
             nmzp_val_free(v);
             { /* read back from the store: the block's description has the mode */
                 const nmzp_val *ls;
@@ -5304,10 +5473,10 @@ static void t_text_rows(void) {
             nmzp_mw_kint(&r.w, "length", 4);
             v = NULL;
             if (k == 0)
-                CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "invalid_argument") && strstr(e.message, "attn=full"),
-                      "generate with a full block: refused (%s)", e.message);
+                CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "invalid_argument") && strstr(nmzp_error_message(&e), "attn=full"),
+                      "generate with a full block: refused (%s)", nmzp_error_message(&e));
             else
-                CHECK(call(g_admin, &r, &v, &e) == 0, "generate with a prefix block (no prefix: causal): %s", e.message);
+                CHECK(call(g_admin, &r, &v, &e) == 0, "generate with a prefix block (no prefix: causal): %s", nmzp_error_message(&e));
             nmzp_val_free(v);
             begin(&r, "jobs.train");
             nmzp_mw_kstr(&r.w, "model", "it-attn");
@@ -5363,7 +5532,7 @@ static void t_text_rows(void) {
             if (k == 0) {
                 const nmzp_val *m;
                 CHECK(nmzp_call(&c, &r.b, &v, &e) == 0 && (m = nmzp_get(v, "missing")) && m->n == 2,
-                      "images.missing: both (%s)", e.message);
+                      "images.missing: both (%s)", nmzp_error_message(&e));
             } else if (k == 1) {
                 CHECK(nmzp_call_upload_mem(&c, &r.b, both, sizeof both, &v, &e) != 0 && !strcmp(e.name, "integrity_error"),
                       "images.upload of files not of their hashes: integrity_error (%s)", e.name);
@@ -5371,9 +5540,9 @@ static void t_text_rows(void) {
                 long long stored = 0;
                 CHECK(nmzp_call_upload_mem(&c, &r.b, both, sizeof both, &v, &e) == 0 && nmzp_get_int(v, "stored", &stored) &&
                           stored == 2,
-                      "images.upload: %s", e.message);
+                      "images.upload: %s", nmzp_error_message(&e));
             }
-            nmzp_client_close(&c);
+            nmzp_client_free(&c);
             nmzp_buf_free(&r.b);
             nmzp_val_free(v);
         }
@@ -5395,7 +5564,7 @@ static void t_text_rows(void) {
         v = NULL;
         CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "line", ""), "join( image 3x4x4 + text 8 ) 16 -> block 16 "
                                                                               "attn=prefix -> out 96"),
-              "a join model: %s", v ? str_or(v, "line", "") : e.message);
+              "a join model: %s", v ? str_or(v, "line", "") : nmzp_error_message(&e));
         nmzp_val_free(v);
         v = get("models.describe", "name", "it-join");
         {
@@ -5426,17 +5595,17 @@ static void t_text_rows(void) {
             if (k == 3) nmzp_mw_kbool(&r.w, "resize", 1);
             v = NULL;
             if (k == 2) {
-                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "8x8") && strstr(e.message, "--resize"),
-                      "generate with an image of another size: %s", e.message);
+                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(nmzp_error_message(&e), "8x8") && strstr(nmzp_error_message(&e), "--resize"),
+                      "generate with an image of another size: %s", nmzp_error_message(&e));
             } else if (k != 1) {
                 const nmzp_val *t;
                 const char *s1;
                 CHECK(call(g_admin, &r, &v, &e) == 0 && (t = nmzp_get(v, "texts")) && t->n == 1 &&
                           (s1 = nmzp_str(t->items[0])) && !strcmp(s1, "blue"),
-                      "generate with the image%s: the text about it (%s)", k ? " resized" : "", e.message);
+                      "generate with the image%s: the text about it (%s)", k ? " resized" : "", nmzp_error_message(&e));
             } else {
-                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image"), "generate without the image: %s",
-                      e.message);
+                CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(nmzp_error_message(&e), "image"), "generate without the image: %s",
+                      nmzp_error_message(&e));
             }
             nmzp_val_free(v);
         }
@@ -5452,7 +5621,7 @@ static void t_text_rows(void) {
         nmzp_mw_end_arr(&r.w);
         nmzp_mw_kbool(&r.w, "overwrite", 1);
         v = NULL;
-        CHECK(call(g_admin, &r, &v, &e) == 0, "an image-output model: %s", e.message);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "an image-output model: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
         v = get("models.describe", "name", "it-den");
         {
@@ -5477,8 +5646,8 @@ static void t_text_rows(void) {
             nmzp_mw_end_map(&r.w);
             if (!k) {
                 CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT &&
-                          strstr(e.message, "trains on noisy copies of its images: give --noise N"),
-                      "train without noise: refused at submission (%s)", e.message);
+                          strstr(nmzp_error_message(&e), "trains on noisy copies of its images: give --noise N"),
+                      "train without noise: refused at submission (%s)", nmzp_error_message(&e));
                 nmzp_val_free(v);
                 continue;
             }
@@ -5503,7 +5672,7 @@ static void t_text_rows(void) {
             double ps = 0, ips = 0;
             CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "psnr", &ps) && nmzp_get_num(v, "input_psnr", &ips) &&
                       ips > 15 && ips < 30 && nmzp_is_nil(nmzp_get(v, "accuracy")),
-                  "models.test with noise: PSNR %.2f dB, the noisy input's %.2f dB (%s)", ps, ips, e.message);
+                  "models.test with noise: PSNR %.2f dB, the noisy input's %.2f dB (%s)", ps, ips, nmzp_error_message(&e));
         }
         nmzp_val_free(v);
         begin(&r, "models.generate");
@@ -5514,7 +5683,7 @@ static void t_text_rows(void) {
             const nmzp_val *png;
             CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "kind", ""), "image") && (png = nmzp_get(v, "image")) &&
                       png->type == NMZP_BIN && png->len > 8 && !memcmp(png->s, "\x89PNG", 4),
-                  "generate on the image-output model: a PNG (%s)", e.message);
+                  "generate on the image-output model: a PNG (%s)", nmzp_error_message(&e));
         }
         nmzp_val_free(v);
         begin(&r, "models.test"); /* noise for a model without an image output */
@@ -5522,7 +5691,7 @@ static void t_text_rows(void) {
         nmzp_mw_kstr(&r.w, "dataset", "it-caps");
         nmzp_mw_kfloat(&r.w, "noise", 25);
         v = NULL;
-        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "image-output"), "noise on a join model: %s", e.message);
+        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(nmzp_error_message(&e), "image-output"), "noise on a join model: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
         /* a diffusion model on the same CSV: text to image, its draws from noise_seed, generate's PNGs */
         begin(&r, "models.create");
@@ -5539,7 +5708,7 @@ static void t_text_rows(void) {
         v = NULL;
         CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "line", ""), "join( text 8 + image 3x4x4 + timestep ) 8 -> "
                                                                               "block 8 attn=full -> unpatch 3x4x4"),
-              "a diffusion model: %s", v ? str_or(v, "line", "") : e.message);
+              "a diffusion model: %s", v ? str_or(v, "line", "") : nmzp_error_message(&e));
         nmzp_val_free(v);
         v = get("models.describe", "name", "it-dif");
         {
@@ -5579,10 +5748,10 @@ static void t_text_rows(void) {
                 if (k < 2)
                     CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "loss", &l[k]) && l[k] > 0 &&
                               nmzp_is_nil(nmzp_get(v, "accuracy")),
-                          "models.test on the diffusion model: mse %g (%s)", l[k], e.message);
+                          "models.test on the diffusion model: mse %g (%s)", l[k], nmzp_error_message(&e));
                 else
-                    CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "draws its own"), "noise on a diffusion model: %s",
-                          e.message);
+                    CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(nmzp_error_message(&e), "draws its own"), "noise on a diffusion model: %s",
+                          nmzp_error_message(&e));
                 nmzp_val_free(v);
             }
             CHECK(l[0] == l[1], "models.test's draws are fixed: %g, %g", l[0], l[1]);
@@ -5602,7 +5771,7 @@ static void t_text_rows(void) {
                 CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "kind", ""), "images") && (im = nmzp_get(v, "images")) &&
                           im->type == NMZP_ARRAY && im->n == (size_t)(k ? 1 : 2) && im->items[0]->type == NMZP_BIN &&
                           !memcmp(im->items[0]->s, "\x89PNG", 4) && im->items[0]->len < sizeof first,
-                      "generate on the diffusion model: %d PNG(s) (%s)", k ? 1 : 2, e.message);
+                      "generate on the diffusion model: %d PNG(s) (%s)", k ? 1 : 2, nmzp_error_message(&e));
                 if (!k && v && (im = nmzp_get(v, "images")) && im->n && im->items[0]->len < sizeof first) {
                     n1 = im->items[0]->len;
                     memcpy(first, im->items[0]->s, n1);
@@ -5616,17 +5785,18 @@ static void t_text_rows(void) {
         nmzp_mw_kstr(&r.w, "name", "it-dif");
         nmzp_mw_kint(&r.w, "steps", 5000);
         v = NULL;
-        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(e.message, "steps"), "generate with 5000 steps: %s", e.message);
+        CHECK(call(g_admin, &r, &v, &e) != 0 && strstr(nmzp_error_message(&e), "steps"), "generate with 5000 steps: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
         begin(&r, "models.generate"); /* more images than max_generate_count (64): refused at once, saying the limit */
         nmzp_mw_kstr(&r.w, "name", "it-dif");
         nmzp_mw_kint(&r.w, "count", 65);
         v = NULL;
         CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_INVALID_ARGUMENT &&
-                  strstr(e.message, "max_generate_count 64") && strstr(e.message, "smaller --count"),
-              "generate of 65 images: %s", e.message);
+                  strstr(nmzp_error_message(&e), "max_generate_count 64") && strstr(nmzp_error_message(&e), "smaller --count"),
+              "generate of 65 images: %s", nmzp_error_message(&e));
         nmzp_val_free(v);
     }
+    nmzp_error_clear(&e);
 }
 
 /* ------------------------- training stages of one model, one after the other on the GPU */
@@ -5961,6 +6131,7 @@ int main(int argc, char **argv) {
     t_token_model();
     t_text_rows();
     t_cancel_readonly();
+    t_limits();
     t_private_files();
     CHECK(server_alive(), "the server is still up");
     proc_stop(&g_proc);

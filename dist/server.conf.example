@@ -28,22 +28,32 @@ port = 6769
 
 # Connections at once; more get too_many_connections at once (a client keeps one
 # connection for all its requests and subscriptions).
-# 1..100000
+# 1 or more
 max_connections = 64
 
 # Seconds a connection with nothing in flight may stay silent before it is closed (clients
 # that want to stay send PING).
-# 10..86400
+# 10 or more
 idle_timeout_s = 300
 
 # Seconds a client has to send its HELLO after the greeting.
-# 1..3600
+# 1 or more
 handshake_timeout_s = 10
+
+# Connections the system may hold that the server has not accepted yet (listen's backlog; the system may
+# use fewer: Linux's net.core.somaxconn).
+# 1 or more
+listen_backlog = 128
+
+# At a stop, the most seconds the connections get to send their last frames and close, before the
+# server goes on stopping.
+# 0 or more
+shutdown_wait_s = 15
 
 # Told to clients in WELCOME: the server answers a PING within this many seconds while the
 # connection lives, so a client that hears nothing for a few times as long knows the
 # connection is lost (TCP keepalive is on as well).
-# 1..300
+# 1 or more
 heartbeat_s = 5
 
 [auth]
@@ -72,16 +82,25 @@ mode = tokens
 password_iterations = 600000
 
 # Failed logins for one user name (existing or not) before it is locked for lockout_s.
-# 1..1000
+# 1 or more
 max_failures = 5
 
 # How long a user name, or an address, stays locked after too many failures (doubling
-# for each lockout in a row, at most a day). Locks live in memory: a restart clears them.
-# 1..86400
+# for each lockout in a row, at most max_lockout_s). Locks live in memory: a restart clears them.
+# 1 or more
 lockout_s = 300
 
+# The longest a lockout lasts, however many came before it in a row (seconds; 86400 = a day).
+# 1 or more
+max_lockout_s = 86400
+
+# User names and addresses whose failed logins and locks the server remembers at once (in memory,
+# about 128 bytes each); when all are taken, the one unused longest is forgotten.
+# 1 or more
+failure_records = 1024
+
 # Failed handshakes from one address (any user, any token) before it is locked too.
-# 1..100000
+# 1 or more
 ip_max_failures = 20
 
 # One token per line: NAME PERMISSIONS TOKEN, permissions read, train or admin (comma-
@@ -119,29 +138,29 @@ cudnn_path = ""
 cuda_module = ""
 
 # Which NVIDIA GPU (sets CUDA_VISIBLE_DEVICES before CUDA starts, unless already set).
-# 0..63
+# 0 or more
 cuda_device = 0
 
 # Threads for one CPU job (OpenMP builds: the library's nmz_threads_set); 0 = OpenMP's default
 # (OMP_NUM_THREADS when the server was started with it, else every core).
-# 0..1024
+# 0 or more
 cpu_threads = 0
 
 # Host memory the library may hold for all jobs together (tensors, work space), in MiB; 0 = what the
 # system has available. Work that needs more is refused with out_of_memory before it starts.
-# 0..100000000
+# 0 or more
 max_ram_mb = 0
 
 # GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.
 # A training job that does not fit waits for the others, then is paused if it still does not
 # (the jobs after it on its model wait; `jobs resume` runs it again).
-# 0..10000000
+# 0 or more
 max_vram_mb = 0
 
 # GPU memory left free whatever the cap, in MiB, so that the driver does not page GPU memory out
 # to the host: an allocation that would leave less fails, and the check before a job counts it as
 # taken. 0 = the library's default (64, or NMZ_CUDA_RESERVE_MB).
-# 0..1000000
+# 0 or more
 gpu_reserve_mb = 64
 
 # GPU memory the driver takes beyond what the library counts, at the least, in MiB (the CUDA
@@ -149,29 +168,35 @@ gpu_reserve_mb = 64
 # the check before a training job adds it, less what the GPU has lost so far. Once the GPU has
 # shown more (the most it lost since it started), that counts. The log's message=memory_used
 # lines give the device's uncounted_peak_mb to set it from. 0 = only what the GPU has shown.
-# 0..1000000
+# 0 or more
 gpu_uncounted_mb = 0
+
+# How often, in seconds, the server looks for what has been idle long enough to free: the GPU's memory
+# (gpu_idle_release_minutes), cached models (model_cache_idle_minutes) and chat sessions ([chat]
+# idle_minutes).
+# 1 or more
+idle_check_s = 10
 
 # After this many minutes without a GPU job or request, the server gives back all the GPU
 # memory it holds (cached memory, per-thread CUDA and cuBLAS state), as Ollama's keep_alive
 # does; a request's keep_alive keeps it longer. 0 = never (the memory stays until exit).
-# 0..100000
+# 0 or more
 gpu_idle_release_minutes = 5
 
 # The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may
 # lower it (settings max_keep_alive_minutes).
-# 0..100000
+# 0 or more
 max_keep_alive_minutes = 240
 
 # Models kept loaded for predict, test and generate, in MiB of host memory: a request
 # then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.
 # A model is read again after any write (upload, overwrite, training). 0 = no cache.
-# 0..10000000
+# 0 or more
 model_cache_mb = 2048
 
 # A cached model unused this many minutes is freed (a request's keep_alive keeps it longer);
 # its GPU copy goes earlier, with the GPU's idle release. 0 = only the MiB bound frees them.
-# 0..100000
+# 0 or more
 model_cache_idle_minutes = 30
 
 [storage]
@@ -191,7 +216,7 @@ cache_dir = ""
 
 # Parsed datasets kept in memory (least recently used first out), in MiB; 0 = none (each
 # job reads the parsed copy from cache_dir).
-# 0..10000000
+# 0 or more
 dataset_cache_mb = 1024
 
 # Each file the server writes (models, checkpoints, jobs, metadata) is flushed to the disk
@@ -215,7 +240,7 @@ allowed_save = server,client
 # with every version, client models, uploaded datasets, jobs' files, unfinished uploads and the
 # files kept for an import. 0 = no quota: the disk is the limit. A transfer that does not fit
 # is refused before it starts.
-# 0..100000000
+# 0 or more
 quota_per_user_mb = 0
 
 # When datasets are deleted: keep, or any of delete_after_training (once no job uses it and
@@ -231,64 +256,79 @@ model_retention = keep
 # both (whichever comes first). Client models survive restarts.
 client_model_retention = keep
 
+# How often, in seconds, the server deletes what the retention policies, partial_upload_hours and
+# [jobs] keep_finished_hours say is due.
+# 1 or more
+sweep_s = 60
+
+# The bytes of an unfinished resumable upload (a dataset's, an import's) are kept this many hours
+# after its last bytes, for the upload to go on from where it stopped; then they are deleted.
+# 1 or more
+partial_upload_hours = 24
+
 [jobs]
 
 # Jobs that train at the same time.
-# 1..256
+# 1 or more
 max_concurrent = 2
 
 # Jobs that may wait; more get queue_full.
-# 0..100000
+# 0 or more
 queue_size = 16
 
 # Jobs of batches held beyond the queue's limits (queue_size, max_queued_jobs), server-wide:
 # a batch is accepted whole, and its jobs past the limit join the queue in order as room
 # frees. 0 = none held: a job past the limit gets queue_full, batch or not.
-# 0..1000000
+# 0 or more
 max_held = 1000
 
 # Jobs of batches one user may have held. A user's held jobs also count against
 # their max_queued_jobs for jobs outside a batch. A batch created with its number of jobs
 # (`batch create --jobs N`) that would not fit is refused whole, saying how many fit.
-# 0..1000000
+# 0 or more
 max_held_per_user = 100
 
 # How long finished jobs (and their results) stay listed; 0 (default) = until `jobs.delete`.
 # Jobs survive restarts (jobs dir).
-# 0..100000
+# 0 or more
 keep_finished_hours = 0
 
 # A training job saves its model as MODEL@checkpoint every N epochs (a read-only version that
 # test and predict read while it trains), when the request does not say (checkpoint_every);
 # 0 = none unless asked.
-# 0..100000
+# 0 or more
 checkpoint_every = 0
 
 # A training job also saves MODEL@checkpoint every N minutes while it trains, within an epoch
 # too, so that a crash or a stop loses at most N minutes of work, when the request does not say
 # (checkpoint_minutes); 0 = never. The default, 30, costs one model write per half hour.
-# 0..100000
+# 0 or more
 checkpoint_minutes = 30
 
 # ... and every N mini-batches, when the request does not say (checkpoint_batches); 0 = never.
 # A checkpoint holds the job, its epoch and its mini-batch with the weights, in one file: after
 # a crash the job goes on from it as if it had not stopped.
-# 0..1000000000
+# 0 or more
 checkpoint_batches = 0
 
 # A training request that asks for it (split; `train` does for one large file or a folder) is cut
 # into parts of at most this many MiB, trained one after the other as the stages of a plan: data
 # too large for one job (a tensor too large) trains in parts. 0 = no limit by size.
-# 0..1000000
+# 0 or more
 split_mb = 10
 
 # ... and of at most this many rows of a CSV dataset (text is cut by size). 0 = no limit by rows.
-# 0..1000000000
+# 0 or more
 split_rows = 10000
 
 # Where jobs and batches are kept (one file each), so the queue survives a restart.
 # default (state): jobs
 # dir =
+
+# At a stop, the most seconds the subscriptions to jobs (jobs.subscribe) get to send the jobs' end and
+# close, before the jobs' records are freed.
+# 0 or more
+stop_wait_s = 10
 
 # After a restart, queue a job that was running again by itself when that is safe (its model
 # and data unchanged since it started: the result is the one it would have had). Otherwise
@@ -297,14 +337,15 @@ resume_interrupted = true
 
 # GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over
 # it, device auto runs on the CPU and device cuda waits for the next day.
-# 0..1440000
+# 0 or more
 gpu_minutes_per_day = 0
 
 [limits]
 
 # The largest frame a client may send, in MiB: a request larger than that travels as a
 # stream (max_message_mb); files and datasets travel in chunks, bounded by the storage quota.
-# 1..64
+# At most 4095: a frame's length is 32 bits (PROTOCOL.md §3).
+# 1..4095
 max_frame_mb = 4
 
 # A request or an answer larger than a frame travels as a stream of its map (a long text, a
@@ -315,23 +356,24 @@ max_frame_mb = 4
 max_message_mb = 256
 
 # Requests one connection may have in flight at once; one more gets too_many_requests.
-# 1..256
+# 1 or more
 max_inflight_per_connection = 8
 
 # Compressed dataset uploads (zstd): the largest window a stream may ask for, in MiB (a power
 # of 2 is used, rounded down); each compressed upload being received holds at most this much (or
 # its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take
-# uncompressed uploads only (the capability upload-zstd is not announced).
+# uncompressed uploads only (the capability upload-zstd is not announced). At most 2048: zstd's
+# largest window is 2^31 bytes.
 # 0..2048
 upload_zstd_window_mb = 128
 
 # The most epochs a job may run (its own options and the model's stored configuration).
-# 1..100000000
+# 1 or more
 max_epochs = 10000
 
 # The most texts or images one generate request may ask for (count): they are made while
 # the request waits, on one of the server's threads. A larger count is refused at once.
-# 1..10000
+# 1 or more
 max_generate_count = 64
 
 [chat]
@@ -339,12 +381,12 @@ max_generate_count = 64
 # Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its
 # attention cache between turns on its device (one on the GPU keeps the GPU until it ends).
 # 0 = no chat sessions (the capability chat is not announced).
-# 0..1000
+# 0 or more
 sessions_per_user = 4
 
 # A chat session unused this many minutes ends (its connection closing ends it too); 0 = only
 # chat.close or the connection's end.
-# 0..100000
+# 0 or more
 idle_minutes = 15
 
 [trace]
@@ -353,7 +395,7 @@ idle_minutes = 15
 enabled = true
 
 # Events per trace at most.
-# 1..10000000
+# 1 or more
 max_events = 2000
 
 [logging]

@@ -5,30 +5,40 @@
 #ifndef NMZS_CONFIG_H
 #define NMZS_CONFIG_H
 
+#include <stddef.h>
 #include <stdio.h>
 
-#define CFG_PATH 1024
+/* (2.3.0) the longest path the server keeps or builds, with its NUL: 4096, Linux's PATH_MAX, the longest path
+ * the system's file calls take there (it was 1024). A path that does not fit is refused, never cut. */
+#define CFG_PATH 4096
+/* a text key's value (CFG_TEXT: "" for none) */
+#define CFG_TEXT(s) ((s) ? (const char *)(s) : "")
 
 typedef struct server_config {
     /* [network] */
-    char bind[64];
+    char *bind; /* (2.3.0) any length: it was 63 bytes (a host name has up to 253) */
     int port, max_connections, idle_timeout_s, handshake_timeout_s, heartbeat_s;
+    int listen_backlog, shutdown_wait_s; /* (2.3.0) were 128 and 15 s, fixed */
     /* [auth] */
     int auth_enabled;
     char mode[8]; /* tokens | users | both */
     char tokens_file[CFG_PATH], accounts_file[CFG_PATH];
     int password_iterations, max_failures, lockout_s, ip_max_failures;
+    int max_lockout_s, failure_records; /* (2.3.0) were a day and 1024, fixed */
     /* [compute] */
     char backend[8], cpu_kernels[12], gpu_driver[8], cudnn_path[CFG_PATH], cuda_module[CFG_PATH];
     int cuda_device, cpu_threads, max_ram_mb, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes;
     int gpu_reserve_mb, gpu_uncounted_mb; /* (2.3.0) */
+    int idle_check_s; /* (2.3.0) was 10 s, fixed */
     /* [storage] */
-    char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH], dataset_roots[2048];
+    char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH];
+    char *dataset_roots; /* (2.3.0) any length: it was 2047 bytes */
+    int sweep_s, partial_upload_hours; /* (2.3.0) were 60 s and 24 hours, fixed */
     int dataset_cache_mb;
     int sync_writes; /* (2.3.0) a file is on the disk before it replaces the old one */
     char default_save[8];
     int allow_server, allow_client, quota_per_user_mb;
-    char dataset_retention[64], model_retention[64], client_model_retention[64];
+    char *dataset_retention, *model_retention, *client_model_retention; /* (2.3.0) any length, kept in their plain form */
     /* [jobs] */
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
@@ -36,6 +46,7 @@ typedef struct server_config {
     int checkpoint_batches; /* (2.3.0) ... and every N mini-batches; 0 = never */
     int split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
+    int stop_wait_s; /* (2.3.0) was 10 s, fixed */
     /* [limits] */
     int max_frame_mb, max_inflight, max_epochs, max_generate_count;
     int max_message_mb; /* a request or an answer larger than a frame, as a stream (§8.3): at most this; 0 = none */
@@ -62,9 +73,17 @@ typedef struct config_flag {
 
 /* Defaults, then the file(s) (explicit, or the default places), then
  * NEUROMZ_SERVER_<SECTION>_<KEY> variables, then the flags. 0 = ok; else
- * a message ("server.conf:12: [network] port: ...") in err. */
+ * a message ("server.conf:12: [network] port: ...") in err, and whole in config_error(). c is zeroed or loaded
+ * before (what it held is freed first, 2.3.0); config_free it after (its text keys have memory of their own). */
 int config_load(server_config *c, const char *explicit_path, const config_flag *flags, int n_flags, char *err,
                 size_t errn);
+void config_free(server_config *c); /* the text keys' memory (c zeroed) */
+/* (2.3.0) the last error of config_load and config_parse_text, whole (err holds what fits); "" = none */
+const char *config_error(void);
+/* one key, "section.key", set from text (as a flag would): 0 = ok */
+int config_set(server_config *c, const char *name, const char *value, char *err, size_t errn);
+/* MiB as bytes, at most SIZE_MAX (a key of MiB may be as large as an int) */
+size_t config_mib(int mb);
 /* The effective configuration with the source of every value. */
 void config_print(const server_config *c, FILE *f);
 /* A complete example file: every key, its default and what it does. */

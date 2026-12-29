@@ -11,6 +11,7 @@
  * the file's secret and the name (HMAC), the same at every attempt and
  * after a restart, so the challenge does not tell which names exist; its
  * check always fails, along the same code path. */
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,7 +266,7 @@ static int load(char *err, size_t errn) {
     nmzp_json *root;
     const nmzp_json *a;
     if (!plat_exists(g_srv.cfg.accounts_file)) return 1; /* none yet */
-    if (!(text = plat_read_file(g_srv.cfg.accounts_file, 64u << 20, &n))) {
+    if (!(text = plat_read_file(g_srv.cfg.accounts_file, SIZE_MAX, &n))) { /* (2.3.0: whole; it was at most 64 MiB) */
         snprintf(err, errn, "cannot read %s", g_srv.cfg.accounts_file);
         return -1;
     }
@@ -388,7 +389,7 @@ static int set_member(a_project *p, const char *who, int role) { /* lock held */
 static void free_project_name(const char *base, char *out, size_t n) {
     int k;
     snprintf(out, n, "%s", base);
-    for (k = 2; find_project(out) && k < 1000; k++) snprintf(out, n, "%.52s-%d", base, k);
+    for (k = 2; find_project(out) && k < INT_MAX; k++) snprintf(out, n, "%.52s-%d", base, k); /* (2.3.0: past 999 too) */
 }
 
 /* ------------------------------------------------------------ start */
@@ -496,6 +497,11 @@ int accounts_init(char *err, size_t errn) {
     return 0;
 }
 
+typedef struct fail_rec fail_rec;
+static fail_rec *g_fail; /* the failures, locks (below) */
+static int g_nfail;
+static plat_mutex g_fail_mu = PLAT_MUTEX_INIT;
+
 void accounts_shutdown(void) {
     int i;
     plat_lock(&g_mu);
@@ -511,6 +517,11 @@ void accounts_shutdown(void) {
     g_loaded = 0;
     memset(g_secret, 0, sizeof g_secret);
     plat_unlock(&g_mu);
+    plat_lock(&g_fail_mu);
+    free(g_fail);
+    g_fail = NULL;
+    g_nfail = 0;
+    plat_unlock(&g_fail_mu);
 }
 
 int accounts_create_admin(const char *name, const char *password, char *err, size_t errn) {
@@ -675,18 +686,20 @@ int accounts_check_token(const unsigned char key_id[8], const unsigned char ns[3
 
 /* --------------------------------------------------- failures, locks */
 
-#define N_FAIL 1024
-typedef struct fail_rec {
-    char key[96];
+struct fail_rec {
+    char key[96]; /* "u:" or "ip:" and a valid name (at most 64) or an address (at most 63) */
     int count, lockouts;
     long long first, until, last;
-} fail_rec;
-static fail_rec g_fail[N_FAIL];
-static plat_mutex g_fail_mu = PLAT_MUTEX_INIT;
+};
+/* (2.3.0) g_fail: [auth] failure_records of them (it was 1024, fixed): when all are taken, the oldest goes */
 
 static fail_rec *fail_find(const char *key, int create) { /* g_fail_mu held */
     int i, oldest = 0;
-    for (i = 0; i < N_FAIL; i++) {
+    if (!g_fail) {
+        if (!create || !(g_fail = calloc((size_t)g_srv.cfg.failure_records, sizeof *g_fail))) return NULL;
+        g_nfail = g_srv.cfg.failure_records;
+    }
+    for (i = 0; i < g_nfail; i++) {
         if (g_fail[i].key[0] && !strcmp(g_fail[i].key, key)) return &g_fail[i];
         if (g_fail[i].last < g_fail[oldest].last) oldest = i;
     }
@@ -716,13 +729,16 @@ static void fail_one(const char *key, int max) { /* g_fail_mu held */
     long long now = nmzp_now();
     fail_rec *f = fail_find(key, 1);
     long long window = (long long)g_srv.cfg.lockout_s * 2;
+    if (!f) return; /* out of memory: not counted */
     if (now - f->first > window) f->count = 0, f->first = now; /* the window: twice the lockout */
     if (!f->count) f->first = now;
     f->count++;
     f->last = now;
     if (f->count >= max) {
-        long long d = (long long)g_srv.cfg.lockout_s << (f->lockouts < 8 ? f->lockouts : 8);
-        if (d > 86400) d = 86400;
+        long long d = g_srv.cfg.lockout_s, cap = g_srv.cfg.max_lockout_s; /* (2.3.0: the cap was a day, fixed) */
+        int k;
+        for (k = 0; k < f->lockouts && d < cap; k++) d *= 2; /* doubling for each lockout in a row */
+        if (d > cap) d = cap;
         f->until = now + d;
         f->lockouts++;
         f->count = 0;
@@ -759,13 +775,24 @@ void accounts_succeeded(const char *name, const char *ip) {
 static plat_mutex g_audit_mu = PLAT_MUTEX_INIT;
 
 void audit_line(const char *event, const char *fmt, ...) {
-    char body[1200], ts[32];
+    char small[1200], *body = small, ts[32];
     va_list ap;
+    int len;
     va_start(ap, fmt);
-    vsnprintf(body, sizeof body, fmt, ap);
+    len = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
+    if (len >= (int)sizeof small && (body = malloc((size_t)len + 1)) != NULL) { /* (2.3.0) whole: it was cut */
+        va_start(ap, fmt);
+        vsnprintf(body, (size_t)len + 1, fmt, ap);
+        va_end(ap);
+    } else if (!body) {
+        body = small;
+    }
     log_line(LOG_INFO, "audit", "action=%s %s", event, body);
-    if (!g_srv.cfg.audit_file[0]) return;
+    if (!g_srv.cfg.audit_file[0]) {
+        if (body != small) free(body);
+        return;
+    }
     nmzp_time_rfc3339(nmzp_now(), ts);
     plat_lock(&g_audit_mu);
     {
@@ -776,6 +803,7 @@ void audit_line(const char *event, const char *fmt, ...) {
         }
     }
     plat_unlock(&g_audit_mu);
+    if (body != small) free(body);
 }
 
 /* ------------------------------------------------------------- roles */
@@ -973,7 +1001,7 @@ int op_users_create(request *rq, nmzp_mw *w, api_error *e) {
     if (need_users(e)) return -1;
     if (!is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "creating users is for admins");
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
-    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%.80s' is not a valid user name (PROTOCOL §1)", name);
+    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid user name (PROTOCOL §1)", name);
     memset(&a, 0, sizeof a);
     snprintf(a.name, sizeof a.name, "%s", name);
     nmzp_get_bool(rq->args, "admin", &admin);
@@ -1108,8 +1136,10 @@ int op_tokens_create(request *rq, nmzp_mw *w, api_error *e) {
     memset(&t, 0, sizeof t);
     if (auth_parse_perms(scope ? scope : "train", &t.perms))
         return api_fail(e, NMZP_E_BAD_REQUEST, "scope is read, train or admin");
-    if (nmzp_get(rq->args, "expires_hours") && (!nmzp_get_int(rq->args, "expires_hours", &hours) || hours < 1 || hours > 876000))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "expires_hours is 1 to 876000");
+    /* (2.3.0) any number of hours (it was at most 876000, 100 years) */
+    if (nmzp_get(rq->args, "expires_hours") &&
+        (!nmzp_get_int(rq->args, "expires_hours", &hours) || hours < 1 || hours > (LLONG_MAX - nmzp_now()) / 3600))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "expires_hours is a whole number of hours, at least 1");
     if ((t.perms & PERM_TRAIN) && !(rq->u.perms & PERM_TRAIN))
         return api_fail(e, NMZP_E_FORBIDDEN, "a session of scope read makes read tokens only");
     if (key && kn == 32) {
@@ -1262,13 +1292,13 @@ int op_projects_describe(request *rq, nmzp_mw *w, api_error *e) {
     a_project *p;
     long long usage;
     if (!name) name = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
-    if (!accounts_role(name, &rq->u)) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%.80s' (or not yours)", name);
+    if (!accounts_role(name, &rq->u)) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' (or not yours)", name);
     usage = store_project_usage(name);
     plat_lock(&g_mu);
     p = find_project(name);
     if (p) project_object(p, rq, usage, w);
     plat_unlock(&g_mu);
-    return p ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no project named '%.80s'", name);
+    return p ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s'", name);
 }
 
 int op_projects_create(request *rq, nmzp_mw *w, api_error *e) {
@@ -1277,7 +1307,7 @@ int op_projects_create(request *rq, nmzp_mw *w, api_error *e) {
     if (need_users(e)) return -1;
     if (!(rq->u.perms & PERM_TRAIN)) return api_fail(e, NMZP_E_FORBIDDEN, "a session of scope read creates no projects");
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
-    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%.80s' is not a valid project name (PROTOCOL §1)", name);
+    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid project name (PROTOCOL §1)", name);
     if (owner && strcmp(owner, rq->u.name) && !is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "only admins create projects for others");
     if (!owner) owner = rq->u.name;
     plat_lock(&g_mu);
@@ -1297,7 +1327,7 @@ int op_projects_delete(request *rq, nmzp_mw *w, api_error *e) {
     if (need_users(e)) return -1;
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
     nmzp_get_bool(rq->args, "force", &force);
-    if (accounts_role(name, &rq->u) < ROLE_OWNER) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%.80s' that you own", name);
+    if (accounts_role(name, &rq->u) < ROLE_OWNER) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' that you own", name);
     if (!strcmp(name, DEFAULT_PROJECT)) return api_fail(e, NMZP_E_FORBIDDEN, "the project default stays");
     if (jobs_active_in(name)) return api_fail(e, NMZP_E_CONFLICT, "jobs of project '%s' are queued or running: cancel them first", name);
     if (store_project_usage(name) > 0 || store_project_count(name) > 0) {
@@ -1330,7 +1360,7 @@ int op_projects_grant(request *rq, nmzp_mw *w, api_error *e) {
     a_project *p;
     if (need_users(e)) return -1;
     if (!name || !who || !role) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\", \"user\" and \"role\" (owner, trainer, reader) are required");
-    if (accounts_role(name, &rq->u) < ROLE_OWNER) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%.80s' that you own", name);
+    if (accounts_role(name, &rq->u) < ROLE_OWNER) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' that you own", name);
     plat_lock(&g_mu);
     p = find_project(name);
     if (!find_user(who)) r = api_fail(e, NMZP_E_NOT_FOUND, "no user named '%s'", who);
@@ -1350,7 +1380,7 @@ int op_projects_revoke(request *rq, nmzp_mw *w, api_error *e) {
     a_project *p;
     if (need_users(e)) return -1;
     if (!name || !who) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" and \"user\" are required");
-    if (accounts_role(name, &rq->u) < ROLE_OWNER) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%.80s' that you own", name);
+    if (accounts_role(name, &rq->u) < ROLE_OWNER) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' that you own", name);
     plat_lock(&g_mu);
     p = find_project(name);
     if (p && !strcmp(p->owner, who)) r = api_fail(e, NMZP_E_CONFLICT, "'%s' owns project '%s' and stays its member", who, name);
@@ -1391,7 +1421,7 @@ static int settings_target(request *rq, char *target, size_t n, int writing, api
     if (!proj) proj = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
     {
         int role = accounts_role(proj, &rq->u);
-        if (!role) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%.80s' (or not yours)", proj), -2;
+        if (!role) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' (or not yours)", proj), -2;
         if (writing && role < ROLE_OWNER) return api_fail(e, NMZP_E_FORBIDDEN, "a project's settings are set by its owner or an admin"), -2;
     }
     snprintf(target, n, "%s", proj);
@@ -1420,20 +1450,42 @@ int op_settings_show(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 int op_settings_set(request *rq, nmzp_mw *w, api_error *e) {
-    char target[96], value[64], msg[300];
-    const char *key = nmzp_get_str(rq->args, "key");
+    char target[96], value[64], num[32];
+    const char *key = nmzp_get_str(rq->args, "key"), *sv = NULL;
     const nmzp_val *v = nmzp_get(rq->args, "value");
     int level, k = settings_key(key);
     long long iv;
     /* the request first (what it asks is the same for everyone), then who may ask it */
-    if (k < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "\"key\" names a setting (quota_mb, max_concurrent_jobs, ...), got '%.40s'", key ? key : "");
+    if (k < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "\"key\" names a setting (quota_mb, max_concurrent_jobs, ...), got '%s'", key ? key : "");
     level = settings_target(rq, target, sizeof target, 1, e);
     if (level == -2) return -1;
-    if (nmzp_is_nil(v)) value[0] = '\0'; /* nil: inherit again */
-    else if (nmzp_str(v)) snprintf(value, sizeof value, "%.63s", nmzp_str(v));
-    else if (nmzp_int(v, &iv)) snprintf(value, sizeof value, "%lld", iv);
+    if (nmzp_is_nil(v)) sv = ""; /* nil: inherit again */
+    else if (nmzp_str(v)) sv = nmzp_str(v);
+    else if (nmzp_int(v, &iv)) snprintf(num, sizeof num, "%lld", iv), sv = num;
     else return api_fail(e, NMZP_E_BAD_REQUEST, "\"value\" is an int, a str (retention) or nil (inherit)");
-    if (value[0] && settings_set_allowed(level, target, k, value, msg, sizeof msg)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", msg);
+    if (sv[0]) { /* checked whole, then kept as its plain form (2.3.0: a longer text was cut to 63 bytes first) */
+        size_t mn = strlen(sv) + 400;
+        char *msg = malloc(mn);
+        int bad;
+        if (!msg) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        bad = settings_set_allowed(level, target, k, sv, msg, mn);
+        if (bad) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", msg);
+            free(msg);
+            return -1;
+        }
+        free(msg);
+        if (settings_is_retention(k)) {
+            retention r;
+            char re[8];
+            if (retention_parse(sv, &r, re, sizeof re)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "a bad retention");
+            retention_text(&r, value, sizeof value); /* keep, or each condition once: within 64 */
+        } else {
+            snprintf(value, sizeof value, "%ld", strtol(sv, NULL, 10)); /* (checked: a whole number an int holds) */
+        }
+    } else {
+        value[0] = '\0';
+    }
     plat_lock(&g_mu);
     if (level == 1) {
         a_project *p = find_project(target);

@@ -18,6 +18,8 @@
  * A project's chain is system → its owner → the project; a user's, system
  * → the user. What is enforced on a request is the stricter of the
  * project's value and the acting user's. */
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,20 +69,18 @@ int retention_parse(const char *s, retention *r, char *err, size_t errn) {
             r->conds |= RET_AFTER_TRAINING;
         } else if (l == 10 && !strncmp(p, "downloaded", 10)) {
             r->conds |= RET_DOWNLOADED;
-        } else if (l > 4 && !strncmp(p, "ttl:", 4)) {
-            char num[16], *end;
+        } else if (l > 4 && !strncmp(p, "ttl:", 4) && p[4] >= '0' && p[4] <= '9') {
+            char *end;
             long h;
-            if (l - 4 >= sizeof num) goto bad;
-            memcpy(num, p + 4, l - 4);
-            num[l - 4] = '\0';
-            h = strtol(num, &end, 10);
-            if (*end || h < 1 || h > 1000000) goto bad;
+            errno = 0; /* (2.3.0) any number of hours an int holds (it was at most 1000000) */
+            h = strtol(p + 4, &end, 10);
+            if (end != p + l || errno || h < 1 || h > INT_MAX) goto bad;
             if (!(r->conds & RET_TTL) || h < r->ttl_hours) r->ttl_hours = (int)h;
             r->conds |= RET_TTL;
         } else {
         bad:
             snprintf(err, errn, "'%.*s' is not a retention condition (keep, delete_after_training, downloaded, ttl:HOURS)",
-                     (int)(l > 40 ? 40 : l), p);
+                     (int)(l < INT_MAX ? l : INT_MAX), p);
             return -1;
         }
         if (!comma) break;
@@ -119,9 +119,10 @@ static void system_value(int k, char *out, size_t n) {
     case SET_MAX_EPOCHS: snprintf(out, n, "%d", c->max_epochs); break;
     case SET_GPU_MINUTES: snprintf(out, n, "%d", c->gpu_minutes_per_day); break;
     case SET_KEEP_ALIVE: snprintf(out, n, "%d", c->max_keep_alive_minutes); break;
-    case SET_DATASET_RETENTION: snprintf(out, n, "%s", c->dataset_retention); break;
-    case SET_MODEL_RETENTION: snprintf(out, n, "%s", c->model_retention); break;
-    case SET_CLIENT_RETENTION: snprintf(out, n, "%s", c->client_model_retention); break;
+    /* (their plain form, config_load's: within 64) */
+    case SET_DATASET_RETENTION: snprintf(out, n, "%s", CFG_TEXT(c->dataset_retention)); break;
+    case SET_MODEL_RETENTION: snprintf(out, n, "%s", CFG_TEXT(c->model_retention)); break;
+    case SET_CLIENT_RETENTION: snprintf(out, n, "%s", CFG_TEXT(c->client_model_retention)); break;
     default: snprintf(out, n, "?");
     }
 }
@@ -129,9 +130,11 @@ static void system_value(int k, char *out, size_t n) {
 /* parse v for key k into an int (kinds 0, 1): 0 = ok */
 static int int_value(int k, const char *v, long *out, char *err, size_t errn) {
     char *end;
-    long n = strtol(v, &end, 10);
-    if (!*v || *end || n < (k_set[k].kind == 1 ? 1 : 0) || n > 100000000L) {
-        snprintf(err, errn, "%s is %s, got '%.40s'", k_set[k].name,
+    long n;
+    errno = 0;
+    n = strtol(v, &end, 10); /* (2.3.0) up to what an int holds, as the configuration's keys (it was 100000000) */
+    if (!*v || *end || errno || n < (k_set[k].kind == 1 ? 1 : 0) || n > INT_MAX) {
+        snprintf(err, errn, "%s is %s, got '%s'", k_set[k].name,
                  k_set[k].kind == 1 ? "a whole number of at least 1" : "a whole number (0 = unlimited)", v);
         return -1;
     }

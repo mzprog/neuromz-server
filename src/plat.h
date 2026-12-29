@@ -6,6 +6,7 @@
 #define NMZS_PLAT_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #if defined(_WIN32)
@@ -81,8 +82,11 @@ long long plat_file_mtime(const char *path);      /* seconds since 1970, -1 if a
 int plat_fseek64(FILE *f, long long offset);      /* from the start, past 2 GiB too; 0 = ok */
 long long plat_disk_free(const char *path);       /* bytes free for this process on path's file system, -1 if unknown */
 int plat_ftruncate(FILE *f, long long n);          /* an open file cut to n bytes; 0 = ok */
-/* read a whole file (max bytes at most): malloc'd, NUL-terminated; NULL on error */
+/* read a whole file (max bytes at most; SIZE_MAX: any size): malloc'd, NUL-terminated; NULL on error */
 char *plat_read_file(const char *path, size_t max, size_t *n);
+/* (2.3.0) the next line of f, whole, without its end ("\n", "\r\n"), into *buf (grown as needed: free it after):
+ * its length, -1 at the end of the file (or out of memory) */
+long long plat_read_line(FILE *f, char **buf, size_t *cap);
 /* write a whole file atomically (temp file + replace); 0 = ok */
 int plat_write_file(const char *path, const void *p, size_t n); /* whole, then renamed into place (synced: below) */
 /* (2.3.0) a file and the directory of a path on the disk before it counts as written; off with set_sync(0)
@@ -117,14 +121,15 @@ const char *plat_home(void);
 int plat_is_root(void); /* POSIX: euid 0; Windows: 0 */
 int plat_stderr_is_terminal(void); /* a person can read what goes to stderr (not a log, a journal or a pipe) */
 int plat_stdin_is_terminal(void);
-/* a line from standard input, without echo when it is a terminal (prompt on stderr); 0 = ok */
-int plat_read_password(const char *prompt, char *out, size_t n);
+/* a line from standard input, whole, without echo when it is a terminal (prompt on stderr): malloc'd (clear it, then
+ * free it), NULL when there is none (2.3.0: it was read into the caller's buffer, and a longer line cut) */
+char *plat_read_password(const char *prompt);
 /* SIGINT/SIGTERM (POSIX), Ctrl+C/close (Windows console) set *flag */
 void plat_on_stop(volatile int *flag);
 
 /* ------------------------------------------- the server's default places */
 
-#define PLAT_CONFIG_PATH 1024
+#define PLAT_CONFIG_PATH 4096 /* a path: config.h's CFG_PATH (the system's PATH_MAX; 1024 before 2.3.0) */
 /* where state lives by default: %ProgramData%\NeuroMZ; systemd's
  * StateDirectory, /var/lib/neuromz (root), $XDG_DATA_HOME/neuromz or
  * ~/.local/share/neuromz */
