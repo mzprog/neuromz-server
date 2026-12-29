@@ -94,6 +94,7 @@ int plat_sync_parent(const char *path);
  * NMZS_TEST_STOP=POINT:N asks there for a clean stop, as SIGTERM would */
 void plat_test_crash(const char *point, const char *file);
 int plat_test_fail(const char *point); /* (2.3.0) tests only: NMZS_TEST_FAIL=POINT:N, 1 the Nth time at POINT */
+void plat_test_pause(const char *point); /* (2.3.0) tests only: NMZS_TEST_PAUSE=POINT:MS waits MS each time at POINT */
 /* (2.3.0) the temporary files of writes cut short (a crash): removed from dir at start-up; the count */
 int plat_remove_stale_tmp(const char *dir);
 /* the names of the regular files in dir ending in suffix: calls fn(name) for each */

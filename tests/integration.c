@@ -3154,6 +3154,59 @@ static void t_train_updates(void) {
     CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-upd again");
 }
 
+/* a rename writes every record of the model with one time: a second that ends meanwhile (here: a pause at each record)
+ * leaves its newest version the newest, which `models delete --latest` restores (Lab's tests saw the older one, now
+ * and then) */
+static void t_rename_newest(void) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e;
+    char id[2][40], label[16];
+    int k;
+    proc_stop(&g_proc);
+    plat_setenv("NMZS_TEST_PAUSE", "rename_record:700");
+    CHECK(start_server(NULL, NULL) == 0, "the server starts (a pause at each record a rename writes)");
+    plat_setenv("NMZS_TEST_PAUSE", "");
+    { /* (its own data: it runs alone with --only too) */
+        static const char csv[] = "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-ren-xor", "csv", csv, sizeof csv - 1, NULL), "ok"),
+              "upload it-ren-xor");
+    }
+    mc_create("it-ren", "2", "4", "1", NULL);
+    for (k = 0; k < 2; k++) { /* two versions, it-ren@v1 and the newer it-ren@v2 */
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-ren");
+        nmzp_mw_kstr(&r.w, "dataset", "it-ren-xor");
+        snprintf(label, sizeof label, "v%d", k + 1);
+        nmzp_mw_kstr(&r.w, "as", label);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id[k], sizeof id[k], label);
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "version %s (%s)", label, id[k]);
+        nmzp_val_free(v);
+    }
+    begin(&r, "models.rename");
+    nmzp_mw_kstr(&r.w, "name", "it-ren");
+    nmzp_mw_kstr(&r.w, "new_name", "it-ren2");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "rename it-ren to it-ren2 (over a second: 3 records, 0.7 s each)");
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-ren2");
+    nmzp_mw_kbool(&r.w, "latest", 1);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "restored_from", ""), "it-ren2@v2"),
+          "the latest state deleted: it-ren2 goes on from its newest version, it-ren2@v2 (%s)",
+          v ? str_or(v, "restored_from", "?") : e.message);
+    nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-ren2");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-ren2");
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again (no pauses)");
+}
+
 static const char *str_or(const nmzp_val *v, const char *key, const char *dflt) {
     const char *s = v ? nmzp_get_str(v, key) : NULL;
     return s ? s : dflt;
@@ -5818,7 +5871,8 @@ int main(int argc, char **argv) {
     printf("server on port %d\n", g_port);
     if (only) { /* (2.3.0) one test that needs nothing before it */
         if (!strcmp(only, "crash_resume")) t_crash_resume();
-        else fprintf(stderr, "--only: crash_resume (no other)\n"), g_fails++;
+        else if (!strcmp(only, "rename_newest")) t_rename_newest();
+        else fprintf(stderr, "--only: crash_resume or rename_newest (no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
         return g_fails ? 1 : 0;
@@ -5898,6 +5952,7 @@ int main(int argc, char **argv) {
     t_fuzz();
     t_structure();
     t_train_updates();
+    t_rename_newest();
     t_plans();
     t_one_epoch();
     t_train_resume();

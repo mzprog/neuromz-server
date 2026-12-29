@@ -126,6 +126,19 @@ speaks has its own number (protocol 1,
   as it is.
 - `models.grow` takes any `add` of 1 or more (it stopped at 1000): the
   memory the new blocks take is the only bound.
+- `models.rename` gave each record of the model its own time, one after the
+  other. When a second ended meanwhile, an older saved version could come
+  out newer than the newest, and `models.delete` with `latest` then went on
+  from it. All the records of a rename get one time now. (Seen in NeuroMZ
+  Lab's tests about 1 run in 10.)
+- The server is built with the same commit of neuromz-protocol (f28f91f) as
+  the program and the layer.
+
+### Tests
+
+- `NMZS_TEST_PAUSE=POINT:MS` waits MS milliseconds each time the server
+  reaches POINT (tests only, as `NMZS_TEST_CRASH`, `NMZS_TEST_FAIL` and
+  `NMZS_TEST_STOP`); the rename test pauses at each record it writes.
 
 ## 2.2.0 — 2026-12-21
 

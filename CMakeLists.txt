@@ -28,7 +28,7 @@ set(NMZ_LIBRARY_REF "09d51cb25b23baa2c21b7a0e57bde8eb8b4e8480" CACHE STRING
     "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "9401bf210d526d0abd87d0750517b451ff4eedbd" CACHE STRING
+set(NMZP_REF "f28f91fe52ee2430a56c8d621809007986f7025c" CACHE STRING
     "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")
@@ -151,5 +151,9 @@ if(NMZS_BUILD_TESTS)
            --conformance $<TARGET_FILE:nmz-conformance> --dir ${CMAKE_BINARY_DIR}/it-accounts)
   add_test(NAME gpu COMMAND server_it --server $<TARGET_FILE:neuromz-server> --dir ${CMAKE_BINARY_DIR}/it-gpu --gpu)
   set_tests_properties(gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+  if(NMZP_LOCAL_PATH) # the pin is the commit of the protocol this is built and tested with
+    add_test(NAME protocol_pin COMMAND ${CMAKE_COMMAND} -DREF=${NMZP_REF} -DCHECKOUT=${_proto}
+             -P ${PROJECT_SOURCE_DIR}/cmake/protocol_pin.cmake)
+  endif()
   add_test(NAME example_config COMMAND neuromz-server --print-config --config ${PROJECT_SOURCE_DIR}/dist/server.conf.example)
 endif()

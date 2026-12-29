@@ -1082,6 +1082,7 @@ int store_rename_model(const char *project, const char *name, const char *to, co
     char (*from_path)[CFG_PATH] = NULL, (*to_path)[CFG_PATH] = NULL;
     size_t len = strlen(name);
     int r = 0, n = 0, k, moved = 0;
+    long long now;
     plat_lock(&g_mu);
     for (m = g_models; m; m = m->next)
         if (!strcmp(m->project, project) && (!strcmp(m->name, name) || version_of(m->name, name))) n++;
@@ -1126,15 +1127,18 @@ int store_rename_model(const char *project, const char *name, const char *to, co
         goto out;
     }
     if (w) nmzp_mw_arr(w);
+    now = nmzp_now(); /* (one time for all of them: a second that ends meanwhile would make an older version the
+                       * newest, which `models delete --latest` then restores) */
     for (k = 0; k < n; k++) {
         char dir[CFG_PATH], meta[CFG_PATH], old_name[65];
+        plat_test_pause("rename_record");
         m = list[k];
         snprintf(old_name, sizeof old_name, "%s", m->name);
         if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, meta, sizeof meta)) plat_remove(meta);
         mcache_forget(project, old_name); /* a loaded copy under the old name is never served again */
         snprintf(m->name, sizeof m->name, "%s%s", to, old_name + len);
         snprintf(m->storage, sizeof m->storage, "%s", storage);
-        m->updated = nmzp_now();
+        m->updated = now;
         m->stamp = ++g_stamp;
         write_model_meta(m);
         if (w) {

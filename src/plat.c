@@ -797,6 +797,34 @@ int plat_test_fail(const char *point) {
     return test_point_hit(&t, "NMZS_TEST_FAIL", point);
 }
 
+/* tests only (NMZS_TEST_PAUSE=POINT:MS): each time at POINT the server waits MS milliseconds there (what happens
+ * meanwhile, as the clock's next second, comes in the middle). Never set in use */
+void plat_test_pause(const char *point) {
+    static int read_env;
+    static long ms;
+    static char want[64];
+    if (!read_env) {
+        const char *e = getenv("NMZS_TEST_PAUSE"), *colon = e ? strrchr(e, ':') : NULL;
+        read_env = 1;
+        if (e && colon && (size_t)(colon - e) < sizeof want) {
+            memcpy(want, e, (size_t)(colon - e));
+            want[colon - e] = '\0';
+            ms = atol(colon + 1);
+        }
+    }
+    if (!want[0] || strcmp(point, want) || ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    {
+        struct timespec t;
+        t.tv_sec = ms / 1000;
+        t.tv_nsec = (ms % 1000) * 1000000L;
+        nanosleep(&t, NULL);
+    }
+#endif
+}
+
 static volatile int *g_stop_flag;
 
 void plat_test_crash(const char *point, const char *file) {
