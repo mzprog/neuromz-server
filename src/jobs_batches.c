@@ -48,8 +48,8 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     for (i = 0; i < N_STATES; i++) nmzp_mw_kint(w, k_state[i], counts[i]);
     nmzp_mw_end_map(w);
-    nmzp_mw_kint(w, "done", done);
-    nmzp_mw_kint(w, "total", total);
+    api_size(w, "done", done);
+    api_size(w, "total", total);
     nmzp_mw_kint(w, "total_unknown", unknown); /* jobs that have not started: their batches are not known yet */
     nmzp_mw_kstr(w, "unit", "batches");
     nmzp_mw_end_map(w);
@@ -369,12 +369,12 @@ static int batch_payload(nmzp_buf *b, const job *j) { /* lock held */
     nmzp_mw_init(&w, &d);
     nmzp_mw_map(&w);
     nmzp_mw_kint(&w, "epoch", j->epoch + 1);
-    nmzp_mw_kint(&w, "batch", j->batch);
-    nmzp_mw_kint(&w, "batches", j->batches);
+    api_size(&w, "batch", j->batch);
+    api_size(&w, "batches", j->batches);
     num_or_null(&w, "loss", j->loss, 1);
     nmzp_mw_kfloat(&w, "learning_rate", j->lr);
-    nmzp_mw_kint(&w, "done", j->batches_done);
-    nmzp_mw_kint(&w, "total", steps_total(j));
+    api_size(&w, "done", j->batches_done);
+    api_size(&w, "total", steps_total(j));
     if (j->phase[0]) job_phase(j, &w);
     nmzp_mw_end_map(&w);
     r = nmzp_mw_done(&w) || event_payload(b, "batch", 0, d.data, d.len);
@@ -390,6 +390,15 @@ static int is_last(const job *j, int k) { /* lock held */
     return k == j->n_ev - 1 && j->state == J_INTERRUPTED;
 }
 
+/* (2.3.0) what a client without wide_sizes cannot read (§4.5): the subscription's head, an event's data or a live
+ * batch event carries a size past 2^31-1, noted on this thread since the last take (or found in ev). 1: *note says
+ * which */
+static int too_wide(const sub_sink *s, const jevent *ev, size_note *note) {
+    if (ev && !s->wide) api_size_scan(ev->data, ev->n, k_not_sizes);
+    api_size_take(note);
+    return note->key[0] && !s->wide;
+}
+
 int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, api_error *e) {
     job *j;
     nmzp_buf b, head;
@@ -397,6 +406,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     long sent_seq = -1;
     int sent = 0, r = 0;
     double last_send, last_batch = 0;
+    size_note wide;
     plat_lock(&g_mu);
     j = find(id);
     if (!j || !visible(j, u)) {
@@ -411,10 +421,20 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     nmzp_mw_init(&w, &head);
     nmzp_mw_map(&w);
     nmzp_mw_key(&w, "job");
+    api_size_take(NULL);
     job_object(j, &w);
     nmzp_mw_end_map(&w);
     while (sent < j->n_ev && j->ev[sent].id <= after) sent++;
     sent_seq = j->batch_seq; /* live batch events from now on */
+    if (too_wide(s, NULL, &wide)) { /* refused before its head: the request's ERROR (§4.5) */
+        j->watchers--;
+        plat_cond_broadcast(&g_events);
+        plat_unlock(&g_mu);
+        nmzp_buf_free(&head);
+        nmzp_buf_free(&b);
+        snprintf(e->job, sizeof e->job, "%.23s", id);
+        return api_size_refuse(&wide, e), 1;
+    }
     plat_unlock(&g_mu);
     if (nmzp_mw_done(&w) || s->send(s->user, NMZP_RESPONSE, NMZP_MORE, head.data, head.len)) r = -1;
     nmzp_buf_free(&head);
@@ -428,7 +448,12 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
         }
         if (sent < j->n_ev) { /* the numbered events, in order; the payload is built under the lock */
             int last = is_last(j, sent);
-            int bad = event_payload(&b, j->ev[sent].type, j->ev[sent].id, j->ev[sent].data, j->ev[sent].n);
+            int bad;
+            if (too_wide(s, &j->ev[sent], &wide)) { /* this one and the rest are not for this client: it ends here */
+                r = 3;
+                break;
+            }
+            bad = event_payload(&b, j->ev[sent].type, j->ev[sent].id, j->ev[sent].data, j->ev[sent].n);
             sent++;
             plat_unlock(&g_mu);
             if (bad || s->send(s->user, NMZP_EVENT, last ? 0 : NMZP_MORE, b.data, b.len)) r = -1;
@@ -443,7 +468,13 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
         }
         now = nmzp_clock();
         if (j->state == J_RUNNING && j->batch_seq != sent_seq && now - last_batch >= 0.25) { /* live: at most 4 a second */
-            int bad = batch_payload(&b, j);
+            int bad;
+            api_size_take(NULL);
+            bad = batch_payload(&b, j);
+            if (too_wide(s, NULL, &wide)) {
+                r = 3;
+                break;
+            }
             sent_seq = j->batch_seq;
             last_batch = now;
             plat_unlock(&g_mu);
@@ -473,6 +504,11 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
         snprintf(e->job, sizeof e->job, "%.23s", id);
         if (g_stopping) api_fail(e, NMZP_E_SHUTTING_DOWN, "the server is stopping: job %s continues after the restart", id);
         else api_fail(e, NMZP_E_SHUTTING_DOWN, "job %s was interrupted by a restart: jobs.retry runs it again", id);
+        return 1;
+    }
+    if (r == 3) { /* the subscription ends with the refusal (§4.5) */
+        snprintf(e->job, sizeof e->job, "%.23s", id);
+        api_size_refuse(&wide, e);
         return 1;
     }
     if (r == 1) api_fail(e, NMZP_E_CANCELLED, "unsubscribed");

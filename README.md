@@ -707,6 +707,31 @@ requests — `health`, `server.info`, `server.capabilities`, `server.release`;
 answered in any order, files in DATA frames closed by END with their
 SHA-256, errors with stable numeric codes.
 
+Sizes of data are 64-bit (2.3.0, capability `wide-sizes`, PROTOCOL.md
+§4.5): a shape, a count of rows, samples, parameters or mini-batches, an
+index, in a request or in what the server keeps, is read and kept whole.
+A NeuroMZ 2.2 program (or an older 2.3.0-dev one) keeps some of them in 32
+bits, so the server sends such a size past 2^31 − 1 only to a client whose
+HELLO says `"wide_sizes": true`; to any other, the request that would carry
+one is refused with `payload_too_large` ("the answer's "batch" is
+4294967301, past 2^31-1 (2147483647), which this client cannot read …: it
+needs a newer NeuroMZ (2.3 or later)"), and a subscription or a stream ends
+with it. A request that changes something is refused before it changes
+anything ("… nothing was changed; …"), when it carries such a size itself
+or when its answer would: the server is left as it was. That covers a model's description (`models.list`, `describe`,
+`create`, `set`, …: its parameters, input shape, outputs, image sizes,
+training steps, a layer's parameters, the mini-batch and sequence length),
+predictions' shapes and classes, a test's samples and confusion counts, a
+generation's window, attempts, a chat turn's `reused` and `cached`, the
+counts of `models.gates`, `attention` and `survival`, a trace's events and
+its lines' steps and shapes, `models.parameters`' shapes, a step's and a
+gradient check's counts, and a job's mini-batches, rows, samples and
+warnings (its status, a list, a batch's progress, its events and live
+progress). Byte sizes of files and streams and times are not sizes in this
+sense: every 2.x reads them in 64 bits. `models.parameters`' stream and `models.survival`'s
+`n_keep` keep their 32-bit layout while every number fits; past that they
+carry 64-bit numbers and say `"wide": true`, for a client with `wide_sizes`.
+
 ## Tests
 
 * `unit` — the configuration parser and its precedence, the HTTP stage's

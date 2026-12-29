@@ -41,8 +41,9 @@ typedef struct job {
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
     int ckpt_every, ckpt_epoch; /* MODEL@checkpoint every ckpt_every epochs; the epoch of the last one (0 = none) */
-    int ckpt_minutes, ckpt_batch; /* ... and every ckpt_minutes during an epoch; the last one's batch of its epoch */
-    int ckpt_batches;   /* (2.3.0) ... and every ckpt_batches mini-batches (0: never) */
+    int ckpt_minutes;   /* ... and every ckpt_minutes during an epoch */
+    int64_t ckpt_batch; /* the last one's batch of its epoch (2.3.0: 64-bit, as every count of mini-batches) */
+    int64_t ckpt_batches; /* (2.3.0) ... and every ckpt_batches mini-batches (0: never) */
     long long ckpt_at;  /* batches_done at the last checkpoint (or the training's start) */
     int restarted;      /* (2.3.0) found running at a restart: its model's file may already hold its result */
     int test_failed;    /* (2.3.0, tests only: NMZS_TEST_FAIL=train_batch:N) the run stopped to fail */
@@ -56,7 +57,7 @@ typedef struct job {
     /* resumed after a restart from its checkpoint: the epoch it went on in and the batches of it done before (0 = a
      * run from the start); resumes = how many times */
     int resume_epoch, resumes;
-    long resume_batch;
+    int64_t resume_batch;
     /* --sample: a short text generated from the model after each epoch (each stage: at its end), the last ones kept */
     char *sample_prime;
     int sample_length;
@@ -65,16 +66,19 @@ typedef struct job {
         char *text;
     } samples[JOB_SAMPLES];
     int n_samples;
-    int run_batch, run_accumulate; /* the run's mini-batch and the mini-batches an update (the result says them) */
+    int64_t run_batch;  /* the run's mini-batch (rows) and the mini-batches an update (the result says them) */
+    int run_accumulate;
     long long ph_done, ph_total;  /* evaluating, validating: the samples measured of the pass's                */
     double ph_t0, eval_s, val_s;  /* the measuring pass under way since ph_t0; the passes' seconds (the log's)  */
     nmz_net *run_net;           /* the net a training job trains (while it runs; not kept) */
     const nmz_dataset *run_ds;  /* the rows the health checks run on (while it runs; not kept) */
     struct prefetch *run_pf;    /* the model's next training job's datasets, parsed meanwhile (while it runs) */
-    int health_rows, health_every;
+    int64_t health_rows;
+    int health_every;
     /* the collapse warnings found, each once (bits 1 dead units, 2 a constant output, 4 a huge
      * pre-activation), with their numbers; kept in the job's file */
-    int warned, wd_units, wd_relu, wd_layer, wd_epoch, wc_epoch, wp_layer, wp_epoch;
+    int warned, wd_layer, wd_epoch, wc_epoch, wp_layer, wp_epoch;
+    int64_t wd_units, wd_relu;
     double wp_value;
     const user *run_owner;
     char device_req[8], device[8], save[8], output_model[80], dataset_sha[65], validation_sha[65];
@@ -99,7 +103,8 @@ typedef struct job {
     unsigned char *groups_mp; /* a running importance job: the groups finished so far ("partial"), an encoded map */
     size_t groups_n;
     /* progress */
-    int epoch, epochs, batch, batches;
+    int epoch, epochs;
+    int64_t batch, batches; /* (2.3.0: 64-bit) */
     long long batches_done; /* long long: epochs x batches overflows a 32-bit long (Windows) on big jobs */
     long long prog_done, prog_total; /* predict: rows, importance: passes; train counts batches */
     double loss, acc, vloss, vacc, lr, t0, elapsed, setup_s, target_loss; /* setup_s: preparing, until computing */
@@ -172,6 +177,8 @@ long long steps_total(const job *j);
 void job_object(const job *j, nmzp_mw *w);
 void job_phase(const job *j, nmzp_mw *w);
 void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] of those bits */
+/* (2.3.0) the members of a job's stored maps (its result, its events' data) that are no sizes of data (§4.5) */
+extern const char *const k_not_sizes[];
 void push_event(job *j, const char *type, const void *data, size_t n);
 void push_state(job *j, const char *type);
 int model_train_after(const job *j); /* (lock held) */

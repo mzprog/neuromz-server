@@ -6,6 +6,7 @@
 #include "server.h" /* retention_parse */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -15,16 +16,18 @@
 #include "plat.h"
 
 /* T_STR: a path or a word, in its fixed field (a path: at most CFG_PATH - 1 bytes, the system's limit); T_TEXT
- * (2.3.0): any length, in memory of its own (char *) */
-typedef enum { T_STR, T_INT, T_BOOL, T_ENUM, T_LIST, T_TEXT } ktype;
+ * (2.3.0): any length, in memory of its own (char *); T_I64 (2.3.0): a size (MiB, rows, mini-batches, events), an
+ * int64_t field */
+typedef enum { T_STR, T_INT, T_BOOL, T_ENUM, T_LIST, T_TEXT, T_I64 } ktype;
 /* (2.3.0) a key with no upper bound but its type's: an int (the bounds that stay are the protocol's or a format's) */
 #define NO_MAX INT_MAX
+#define NO_MAX64 INT64_MAX /* (2.3.0) a size's: an int64_t's */
 
 typedef struct key {
     const char *section, *name;
     ktype type;
     const char *def;     /* default; "@models" etc. = computed from the state directory */
-    long lo, hi;         /* T_INT */
+    long long lo, hi;    /* T_INT, T_I64 */
     const char *choices; /* T_ENUM, T_LIST: "a|b|c" */
     size_t off, size;    /* the field in server_config */
     const char *help;
@@ -111,18 +114,18 @@ static const key k_keys[] = {
     {"compute", "cpu_threads", T_INT, "0", 0, NO_MAX, NULL, F(cpu_threads),
      "Threads for one CPU job (OpenMP builds: the library's nmz_threads_set); 0 = OpenMP's default\n"
      "(OMP_NUM_THREADS when the server was started with it, else every core)."},
-    {"compute", "max_ram_mb", T_INT, "0", 0, NO_MAX, NULL, F(max_ram_mb),
+    {"compute", "max_ram_mb", T_I64, "0", 0, NO_MAX64, NULL, F(max_ram_mb),
      "Host memory the library may hold for all jobs together (tensors, work space), in MiB; 0 = what the\n"
      "system has available. Work that needs more is refused with out_of_memory before it starts."},
-    {"compute", "max_vram_mb", T_INT, "0", 0, NO_MAX, NULL, F(max_vram_mb),
+    {"compute", "max_vram_mb", T_I64, "0", 0, NO_MAX64, NULL, F(max_vram_mb),
      "GPU memory all jobs together may hold, in MiB; 0 = what was free when the GPU started.\n"
      "A training job that does not fit waits for the others, then is paused if it still does not\n"
      "(the jobs after it on its model wait; `jobs resume` runs it again)."},
-    {"compute", "gpu_reserve_mb", T_INT, "64", 0, NO_MAX, NULL, F(gpu_reserve_mb),
+    {"compute", "gpu_reserve_mb", T_I64, "64", 0, NO_MAX64, NULL, F(gpu_reserve_mb),
      "GPU memory left free whatever the cap, in MiB, so that the driver does not page GPU memory out\n"
      "to the host: an allocation that would leave less fails, and the check before a job counts it as\n"
      "taken. 0 = the library's default (64, or NMZ_CUDA_RESERVE_MB)."},
-    {"compute", "gpu_uncounted_mb", T_INT, "0", 0, NO_MAX, NULL, F(gpu_uncounted_mb),
+    {"compute", "gpu_uncounted_mb", T_I64, "0", 0, NO_MAX64, NULL, F(gpu_uncounted_mb),
      "GPU memory the driver takes beyond what the library counts, at the least, in MiB (the CUDA\n"
      "context's code as it loads, cuBLAS's and cuDNN's handles, the graphs, the allocator's rounding):\n"
      "the check before a training job adds it, less what the GPU has lost so far. Once the GPU has\n"
@@ -139,7 +142,7 @@ static const key k_keys[] = {
     {"compute", "max_keep_alive_minutes", T_INT, "240", 0, NO_MAX, NULL, F(max_keep_alive_minutes),
      "The longest keep_alive a request may ask (minutes; 0 = unlimited). Users and projects may\n"
      "lower it (settings max_keep_alive_minutes)."},
-    {"compute", "model_cache_mb", T_INT, "2048", 0, NO_MAX, NULL, F(model_cache_mb),
+    {"compute", "model_cache_mb", T_I64, "2048", 0, NO_MAX64, NULL, F(model_cache_mb),
      "Models kept loaded for predict, test and generate, in MiB of host memory: a request\n"
      "then skips reading the file (GPT-2 small: about 5 s). The least recently used go first.\n"
      "A model is read again after any write (upload, overwrite, training). 0 = no cache."},
@@ -152,7 +155,7 @@ static const key k_keys[] = {
      "Where parsed datasets are kept, as .nmzd files named by their SHA-256: a dataset is\n"
      "parsed once, then read in binary (also after a restart). Derived data, not counted in\n"
      "quotas. Empty = datasets_dir/.cache."},
-    {"storage", "dataset_cache_mb", T_INT, "1024", 0, NO_MAX, NULL, F(dataset_cache_mb),
+    {"storage", "dataset_cache_mb", T_I64, "1024", 0, NO_MAX64, NULL, F(dataset_cache_mb),
      "Parsed datasets kept in memory (least recently used first out), in MiB; 0 = none (each\n"
      "job reads the parsed copy from cache_dir)."},
     {"storage", "sync_writes", T_BOOL, "true", 0, 0, NULL, F(sync_writes),
@@ -167,7 +170,7 @@ static const key k_keys[] = {
      "for the client to download, then forgotten."},
     {"storage", "allowed_save", T_LIST, "server,client", 0, 0, "server|client", F(allow_server),
      "The save choices clients may make (one or both)."},
-    {"storage", "quota_per_user_mb", T_INT, "0", 0, NO_MAX, NULL, F(quota_per_user_mb),
+    {"storage", "quota_per_user_mb", T_I64, "0", 0, NO_MAX64, NULL, F(quota_per_user_mb),
      "Storage per user, in MiB: the only limit on what a user stores. Everything counts: models\n"
      "with every version, client models, uploaded datasets, jobs' files, unfinished uploads and the\n"
      "files kept for an import. 0 = no quota: the disk is the limit. A transfer that does not fit\n"
@@ -210,15 +213,15 @@ static const key k_keys[] = {
      "A training job also saves MODEL@checkpoint every N minutes while it trains, within an epoch\n"
      "too, so that a crash or a stop loses at most N minutes of work, when the request does not say\n"
      "(checkpoint_minutes); 0 = never. The default, 30, costs one model write per half hour."},
-    {"jobs", "checkpoint_batches", T_INT, "0", 0, NO_MAX, NULL, F(checkpoint_batches),
+    {"jobs", "checkpoint_batches", T_I64, "0", 0, NO_MAX64, NULL, F(checkpoint_batches),
      "... and every N mini-batches, when the request does not say (checkpoint_batches); 0 = never.\n"
      "A checkpoint holds the job, its epoch and its mini-batch with the weights, in one file: after\n"
      "a crash the job goes on from it as if it had not stopped."},
-    {"jobs", "split_mb", T_INT, "10", 0, NO_MAX, NULL, F(split_mb),
+    {"jobs", "split_mb", T_I64, "10", 0, NO_MAX64, NULL, F(split_mb),
      "A training request that asks for it (split; `train` does for one large file or a folder) is cut\n"
      "into parts of at most this many MiB, trained one after the other as the stages of a plan: data\n"
      "too large for one job (a tensor too large) trains in parts. 0 = no limit by size."},
-    {"jobs", "split_rows", T_INT, "10000", 0, NO_MAX, NULL, F(split_rows),
+    {"jobs", "split_rows", T_I64, "10000", 0, NO_MAX64, NULL, F(split_rows),
      "... and of at most this many rows of a CSV dataset (text is cut by size). 0 = no limit by rows."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
@@ -236,7 +239,7 @@ static const key k_keys[] = {
      "The largest frame a client may send, in MiB: a request larger than that travels as a\n"
      "stream (max_message_mb); files and datasets travel in chunks, bounded by the storage quota.\n"
      "At most 4095: a frame's length is 32 bits (PROTOCOL.md §3)."},
-    {"limits", "max_message_mb", T_INT, "256", 0, 4096, NULL, F(max_message_mb),
+    {"limits", "max_message_mb", T_I64, "256", 0, NO_MAX64, NULL, F(max_message_mb),
      "A request or an answer larger than a frame travels as a stream of its map (a long text, a\n"
      "large sample or answer): the largest one, in MiB, each way. One being received is held in\n"
      "memory, and checked against the memory available before its first byte. 0 = every request\n"
@@ -262,7 +265,7 @@ static const key k_keys[] = {
      "A chat session unused this many minutes ends (its connection closing ends it too); 0 = only\n"
      "chat.close or the connection's end."},
     {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow models.trace (one sample forward and backward, every value)."},
-    {"trace", "max_events", T_INT, "2000", 1, NO_MAX, NULL, F(trace_max_events), "Events per trace at most."},
+    {"trace", "max_events", T_I64, "2000", 1, NO_MAX64, NULL, F(trace_max_events), "Events per trace at most."},
     {"logging", "level", T_ENUM, "info", 0, 0, "debug|info|warn|error", F(log_level),
      "info logs one line per request and per job event."},
     {"logging", "file", T_STR, "", 0, 0, NULL, F(log_file),
@@ -416,18 +419,20 @@ static int set_value(server_config *c, size_t k, const char *v, char **msg) {
                         (unsigned long)strlen(v), (unsigned long)K->size - 1));
         memcpy(field, v, strlen(v) + 1);
         return 0;
-    case T_INT: {
+    case T_INT:
+    case T_I64: {
         char *end;
-        long n;
+        long long n;
         errno = 0;
-        n = strtol(v, &end, 10);
+        n = strtoll(v, &end, 10);
         if (!*v || *end || errno || n < K->lo || n > K->hi) {
-            if (K->hi == NO_MAX)
-                return BAD(text("[%s] %s: must be an integer of at least %ld (at most %d), got '%s'", K->section, K->name,
-                            K->lo, INT_MAX, v));
-            return BAD(text("[%s] %s: must be an integer in %ld..%ld, got '%s'", K->section, K->name, K->lo, K->hi, v));
+            if (K->hi == NO_MAX || K->hi == NO_MAX64)
+                return BAD(text("[%s] %s: must be an integer of at least %lld (at most %lld), got '%s'", K->section,
+                            K->name, K->lo, K->hi, v));
+            return BAD(text("[%s] %s: must be an integer in %lld..%lld, got '%s'", K->section, K->name, K->lo, K->hi, v));
         }
-        *(int *)field = (int)n;
+        if (K->type == T_I64) *(int64_t *)(void *)field = (int64_t)n;
+        else *(int *)field = (int)n; /* (within lo..hi, an int's) */
         return 0;
     }
     case T_BOOL:
@@ -608,7 +613,7 @@ void config_free(server_config *c) {
     memset(c, 0, sizeof *c);
 }
 
-size_t config_mib(int mb) {
+size_t config_mib(int64_t mb) {
     if (mb <= 0) return 0;
     return (size_t)mb > SIZE_MAX >> 20 ? SIZE_MAX : (size_t)mb << 20;
 }
@@ -736,6 +741,7 @@ static char *value_text(const server_config *c, size_t k) {
     case T_STR:
     case T_ENUM: return text("%s", field);
     case T_INT: return text("%d", *(const int *)field);
+    case T_I64: return text("%" PRId64, *(const int64_t *)(const void *)field);
     case T_BOOL: return text("%s", *(const int *)field ? "true" : "false");
     case T_LIST:
         return text("%s%s%s", c->allow_server ? "server" : "", c->allow_server && c->allow_client ? "," : "",
@@ -802,8 +808,10 @@ void config_example(FILE *f) {
             h = nl ? nl + 1 : h + l;
         }
         if (k_keys[k].type == T_ENUM) fprintf(f, "# one of: %s\n", k_keys[k].choices);
-        if (k_keys[k].type == T_INT && k_keys[k].hi == NO_MAX) fprintf(f, "# %ld or more\n", k_keys[k].lo);
-        else if (k_keys[k].type == T_INT) fprintf(f, "# %ld..%ld\n", k_keys[k].lo, k_keys[k].hi);
+        if ((k_keys[k].type == T_INT || k_keys[k].type == T_I64) && (k_keys[k].hi == NO_MAX || k_keys[k].hi == NO_MAX64))
+            fprintf(f, "# %lld or more\n", k_keys[k].lo);
+        else if (k_keys[k].type == T_INT || k_keys[k].type == T_I64)
+            fprintf(f, "# %lld..%lld\n", k_keys[k].lo, k_keys[k].hi);
         if (k_keys[k].def[0] == '@')
             fprintf(f, "# default (state): %s\n# %s =\n", k_keys[k].def + 1, k_keys[k].name);
         else

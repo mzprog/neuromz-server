@@ -488,7 +488,10 @@ static void t_malformed(void) {
         nmzp_mw_str(&r.w, "100000000:relu");
         nmzp_mw_str(&r.w, "1");
         nmzp_mw_end_arr(&r.w);
-        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(nmzp_error_message(&e), "100000000"),
+        /* (2.3.0) measured as any model, never wrapped: sizes are 64-bit, the memory check is the only guard (it was
+         * invalid_argument, past the library's 2^31 elements) */
+        CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "out_of_memory") &&
+                  strstr(nmzp_error_message(&e), "GiB of memory;") && strstr(nmzp_error_message(&e), "is available"),
               "an absurd model: %s %s", e.name, nmzp_error_message(&e));
         nmzp_val_free(v);
         begin(&r, "models.describe");
@@ -1714,6 +1717,250 @@ static void make_old_meta(void) {
     CHECK(j != NULL, "it-xor's metadata to rewrite");
     nmzp_json_free(j);
     free(text);
+}
+
+/* ------------------------------------------- sizes past 2^31-1 (§4.5) */
+
+/* one request as a client that reads sizes past 2^31-1 whole (wide: its HELLO says wide_sizes) or not (an older
+ * program): 0 = answered (*v), 1 = an ERROR (e) */
+static int call_sized(int wide, req *r, nmzp_val **v, nmzp_error *e) {
+    nmzp_client c;
+    int rc;
+    nmzp_mw_end_map(&r->w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    snprintf(c.name, sizeof c.name, "server_it");
+    c.timeout_ms = 120000;
+    c.wide_sizes_in = wide;
+    rc = nmzp_call(&c, &r->b, v, e);
+    nmzp_client_free(&c);
+    nmzp_buf_free(&r->b);
+    return rc;
+}
+
+/* a refusal of §4.5: payload_too_large naming the size and wide_sizes */
+static int wide_refusal(const nmzp_error *e, const char *key, const char *value) {
+    const char *m = nmzp_error_message(e);
+    char want[80];
+    snprintf(want, sizeof want, "\"%s\" is %s", key, value);
+    return e->code == NMZP_E_PAYLOAD_TOO_LARGE && m && strstr(m, want) && strstr(m, "wide_sizes") && strstr(m, "2.3");
+}
+
+/* the subscription's head (as nmzp_call_events gives it), then it is left */
+static int leave_at_once(void *user, const char *event, long long seq, const nmzp_val *data) {
+    (void)user, (void)event, (void)seq, (void)data;
+    return 1;
+}
+
+/* the number after "KEY": in a job's file set to value (the file as the server wrote it) */
+static int set_json_number(char **text, const char *key, const char *value) {
+    char want[80], *at, *end, *out;
+    size_t n;
+    snprintf(want, sizeof want, "\"%s\":", key);
+    if (!(at = strstr(*text, want))) return -1;
+    at += strlen(want);
+    while (*at == ' ') at++;
+    for (end = at; *end == '-' || (*end >= '0' && *end <= '9'); end++) {
+    }
+    n = strlen(*text) - (size_t)(end - at) + strlen(value) + 1;
+    if (!(out = malloc(n))) return -1;
+    snprintf(out, n, "%.*s%s%s", (int)(at - *text), *text, value, end);
+    free(*text);
+    *text = out;
+    return 0;
+}
+
+static void t_wide_sizes(void) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    long long x = 0;
+    char id[24], st[24];
+    int k;
+    long long before = 0, version0 = 0, version1 = -1, jobs0 = -1;
+    make_xor("it-wide", NULL);
+    begin(&r, "models.describe");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get_int(nmzp_get(v, "config"), "batch", &before) &&
+              nmzp_get_int(v, "version", &version0),
+          "the model before (batch %lld, version %lld): %s", before, version0, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* a change whose answer would carry a size past 2^31-1, from a client without wide_sizes: refused before
+     * anything is changed (payload_too_large), the model as it was */
+    begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    nmzp_mw_key(&r.w, "settings");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kstr(&r.w, "batch", "4294967301");
+    nmzp_mw_end_map(&r.w);
+    CHECK(call_sized(0, &r, &v, &e) == 1 && wide_refusal(&e, "batch", "4294967301") &&
+              strstr(nmzp_error_message(&e), "nothing was changed"),
+          "a change with a size past 2^31-1 in its answer, from a client without wide_sizes: payload_too_large (%s)",
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "models.describe");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    x = 0;
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get_int(nmzp_get(v, "config"), "batch", &x) && x == before &&
+              nmzp_get_int(v, "version", &version1) && version1 == version0,
+          "the refused models.set left the model as it was (batch %lld, version %lld): %s", x, version1,
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* a request that carries a size past 2^31-1 itself, from such a client: refused, nothing made */
+    begin(&r, "jobs.list");
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get_int(v, "total", &jobs0), "the jobs before (%lld): %s", jobs0,
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-wide");
+    nmzp_mw_kstr(&r.w, "dataset", "it-xor");
+    nmzp_mw_kint(&r.w, "limit", 4294967297LL);
+    CHECK(call_sized(0, &r, &v, &e) == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE &&
+              strstr(nmzp_error_message(&e), "\"limit\" is 4294967297") &&
+              strstr(nmzp_error_message(&e), "nothing was changed"),
+          "a change whose request has a size past 2^31-1, from a client without wide_sizes: refused (%s)",
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.list");
+    x = -1;
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get_int(v, "total", &x) && x == jobs0,
+          "and no job was made (%lld jobs, %lld before): %s", x, jobs0, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* a size past 2^32 in a request is read whole: a mini-batch of 2^32+5 rows is what the model keeps */
+    begin(&r, "models.set");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    nmzp_mw_key(&r.w, "settings");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kstr(&r.w, "batch", "4294967301");
+    nmzp_mw_end_map(&r.w);
+    CHECK(call_sized(1, &r, &v, &e) == 0, "the same change from a client with wide_sizes: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "models.describe");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get_int(nmzp_get(v, "config"), "batch", &x) && x == 4294967301LL,
+          "the size read whole and kept (%lld), answered to a client with wide_sizes: %s", x, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "models.describe");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    CHECK(call_sized(0, &r, &v, &e) == 1 && wide_refusal(&e, "batch", "4294967301"),
+          "and refused to one without (a stored description): %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "models.list"); /* its short descriptions have no training settings: nothing past 2^31-1 */
+    CHECK(call_sized(0, &r, &v, &e) == 0, "models.list is answered: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "models.describe");
+    nmzp_mw_kstr(&r.w, "name", "it-xor");
+    CHECK(call_sized(0, &r, &v, &e) == 0, "the connection stays, and what fits in 32 bits is answered: %s",
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "models.set"); /* 2^31-1: the most an older program reads */
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    nmzp_mw_key(&r.w, "settings");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kstr(&r.w, "batch", "2147483647");
+    nmzp_mw_end_map(&r.w);
+    CHECK(call_sized(0, &r, &v, &e) == 0 && nmzp_get_int(nmzp_get(nmzp_get(v, "model"), "config"), "batch", &x) &&
+              x == 2147483647LL,
+          "2^31-1 is answered to a client without wide_sizes (%lld): %s", x, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* the sample's index past 2^32 is read whole, never cut to the row 1 it would be in 32 bits */
+    for (k = 0; k < 2; k++) {
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "it-xor");
+        nmzp_mw_kstr(&r.w, "dataset", "it-xor");
+        nmzp_mw_kint(&r.w, "sample", k ? 4294967297LL : 2147483649LL);
+        CHECK(call_sized(1, &r, &v, &e) == 1 && e.code == NMZP_E_INVALID_ARGUMENT &&
+                  strstr(nmzp_error_message(&e), k ? "sample 4294967297 is out of range" : "sample 2147483649 is out"),
+              "a sample past 2^%d: %s", k ? 32 : 31, nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+    }
+    /* a job's sizes in its file are read whole after a restart (a run of 3 x 10^9 mini-batches an epoch), and its
+     * status and subscription go to a client with wide_sizes, refused to one without */
+    submit("it-xor", "it-xor", 2, 0, NULL, id, sizeof id);
+    v = job_end(id);
+    CHECK(v && !strcmp(job_state(id, st, sizeof st), "succeeded"), "the job %s ends (%s)", id, st);
+    nmzp_val_free(v);
+    v = NULL;
+    proc_stop(&g_proc);
+    {
+        char jobs[1100], path[1200], name[40], *text;
+        size_t n;
+        path_in(jobs, sizeof jobs, "jobs");
+        snprintf(name, sizeof name, "%s.json", id);
+        plat_join(path, sizeof path, jobs, name);
+        text = plat_read_file(path, 1 << 20, &n);
+        CHECK(text && !set_json_number(&text, "batches", "3000000000") && !set_json_number(&text, "batches_done", "6000000000"),
+              "the job's file %s to change", path);
+        if (text) plat_write_file(path, text, strlen(text));
+        free(text);
+    }
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    x = 0;
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get_int(v, "done", &x) && x == 6000000000LL,
+          "the job's mini-batches done, whole after a restart (%lld): %s", x, nmzp_error_message(&e));
+    CHECK(nmzp_get_int(nmzp_get(v, "progress"), "batches", &x) && x == 3000000000LL, "and an epoch's (%lld)", x);
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(call_sized(0, &r, &v, &e) == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE && strstr(nmzp_error_message(&e), "wide_sizes"),
+          "refused to a client without wide_sizes: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    for (k = 0; k < 2; k++) { /* jobs.subscribe: its head is the job */
+        nmzp_client c;
+        nmzp_val *head = NULL;
+        int rc;
+        begin(&r, "jobs.subscribe");
+        nmzp_mw_kstr(&r.w, "id", id);
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        c.timeout_ms = 120000;
+        c.wide_sizes_in = k;
+        rc = nmzp_call_events(&c, &r.b, &head, leave_at_once, NULL, &e);
+        if (k) CHECK(rc == 0 || (rc == 1 && e.code == NMZP_E_CANCELLED), "a subscription with wide_sizes: %s", nmzp_error_message(&e));
+        else CHECK(rc == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE, "a subscription without: payload_too_large (%s)",
+                   nmzp_error_message(&e));
+        nmzp_val_free(head);
+        nmzp_client_free(&c);
+        nmzp_buf_free(&r.b);
+        nmzp_error_clear(&e);
+    }
+    begin(&r, "jobs.delete");
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete the job %s", id);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "it-wide");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete it-wide");
 }
 
 static void t_restart(void) {
@@ -4022,6 +4269,8 @@ static void t_structure(void) {
             CHECK(nmzp_call_download(&c, &r.b, &head, nmzp_write_to_buf, &vals, &e) == 0, "models.parameters: %s", nmzp_error_message(&e));
             nmzp_client_free(&c);
             nmzp_buf_free(&r.b);
+            /* (2.3.0) every number fits u32: today's layout, no "wide", also to a client that said wide_sizes */
+            CHECK(nmzp_is_nil(nmzp_get(head, "wide")), "models.parameters: sizes that fit u32 keep the u32 layout");
             nmzp_val_free(head);
             head = NULL;
             p = (const unsigned char *)vals.data;
@@ -5856,7 +6105,7 @@ static double param_diff(nmz_net *a, nmz_net *b) {
             const nmz_tensor *ta = nmz_layer_param_value(nmz_net_layer(a, i), j);
             const nmz_tensor *tb = nmz_layer_param_value(nmz_net_layer(b, i), j);
             if (ta->size != tb->size) return -1;
-            for (k = 0; k < ta->size; k++) {
+            for (k = 0; k < (size_t)ta->size; k++) {
                 double x = fabs((double)ta->data[k] - (double)tb->data[k]);
                 if (x > d) d = x;
             }
@@ -6111,6 +6360,7 @@ int main(int argc, char **argv) {
     t_model_cache();
     t_cancel_queued();
     t_restart();
+    t_wide_sizes();
     t_held();
     t_held_restart();
     t_hold_limits();

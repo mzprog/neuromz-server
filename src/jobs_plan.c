@@ -275,10 +275,16 @@ done:
     return r;
 }
 
+/* split_mb in bytes (2.3.0: any; past what a long long holds, as much as it holds) */
+static long long split_bytes(void) {
+    int64_t mb = g_srv.cfg.split_mb;
+    return mb <= 0 ? 0 : mb > (LLONG_MAX >> 20) ? LLONG_MAX : (long long)mb << 20;
+}
+
 /* each dataset: whole, or (split) cut into the parts the limits ask for */
 static int pieces(const char *project, const user *u, char (*sets)[65], int n_sets, int split, int header, plan *pl,
                   api_error *e) {
-    long long lb = (long long)g_srv.cfg.split_mb * 1048576, lr = g_srv.cfg.split_rows;
+    long long lb = split_bytes(), lr = g_srv.cfg.split_rows;
     int k;
     if (!(pl->s = calloc((size_t)n_sets, sizeof *pl->s))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     pl->n_s = n_sets;
@@ -323,7 +329,7 @@ static int pieces(const char *project, const user *u, char (*sets)[65], int n_se
 
 /* the stages: a new one at each dataset (stages) and where the limits would be passed (split); each piece's stage */
 static int stage_of(const plan *pl, int stages, int split, int *of) {
-    long long lb = (long long)g_srv.cfg.split_mb * 1048576, lr = g_srv.cfg.split_rows, b = 0, r = 0;
+    long long lb = split_bytes(), lr = g_srv.cfg.split_rows, b = 0, r = 0;
     int k, n = 0;
     for (k = 0; k < pl->n; k++) {
         const piece *p = &pl->p[k];
@@ -474,6 +480,19 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
             }
         }
     }
+    { /* (2.3.0) the answer's rows, for a client without wide_sizes: checked before any job or batch is made */
+        int p;
+        api_size_seen("split_rows", split ? g_srv.cfg.split_rows : 0);
+        for (k = 0; k < pl.n_s; k++)
+            if (!strcmp(pl.s[k].format, "csv") && split) api_size_seen("rows", pl.s[k].rows);
+        for (k = 0; k < n; k++) {
+            long long rows = 0;
+            for (p = 0; p < pl.n; p++)
+                if (of[p] == k) rows += pl.p[p].rows;
+            api_size_seen("rows", rows);
+        }
+        if (api_commit_check(NULL, e)) goto out;
+    }
     if (n > 1) { /* its numbers (a label each), and the batch the stages are (unless the caller's) */
         char lab[160];
         nmzp_buf sb;
@@ -563,14 +582,14 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
     nmzp_mw_kint(w, "stages", n);
     nmzp_mw_kstr(w, "batch", bid[0] ? bid : NULL);
     nmzp_mw_kint(w, "split_mb", split ? g_srv.cfg.split_mb : 0);
-    nmzp_mw_kint(w, "split_rows", split ? g_srv.cfg.split_rows : 0);
+    api_size(w, "split_rows", split ? g_srv.cfg.split_rows : 0);
     nmzp_mw_key(w, "datasets");
     nmzp_mw_arr(w);
     for (k = 0; k < pl.n_s; k++) {
         nmzp_mw_map(w);
         nmzp_mw_kstr(w, "dataset", pl.s[k].name);
         nmzp_mw_kint(w, "bytes", pl.s[k].bytes);
-        if (!strcmp(pl.s[k].format, "csv") && split) nmzp_mw_kint(w, "rows", pl.s[k].rows);
+        if (!strcmp(pl.s[k].format, "csv") && split) api_size(w, "rows", pl.s[k].rows);
         nmzp_mw_kint(w, "parts", pl.s[k].parts);
         nmzp_mw_end_map(w);
     }
@@ -594,7 +613,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
             }
         nmzp_mw_end_arr(w);
         nmzp_mw_kint(w, "bytes", b);
-        if (rows) nmzp_mw_kint(w, "rows", rows);
+        if (rows) api_size(w, "rows", rows);
         nmzp_mw_kfloat(w, "schedule_from", n > 1 ? from[k] : 0);
         nmzp_mw_kfloat(w, "schedule_span", n > 1 ? span[k] : 1);
         nmzp_mw_end_map(w);

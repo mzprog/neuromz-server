@@ -6,6 +6,7 @@
 #define NMZS_CONFIG_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 /* (2.3.0) the longest path the server keeps or builds, with its NUL: 4096, Linux's PATH_MAX, the longest path
@@ -27,34 +28,40 @@ typedef struct server_config {
     int max_lockout_s, failure_records; /* (2.3.0) were a day and 1024, fixed */
     /* [compute] */
     char backend[8], cpu_kernels[12], gpu_driver[8], cudnn_path[CFG_PATH], cuda_module[CFG_PATH];
-    int cuda_device, cpu_threads, max_ram_mb, max_vram_mb, gpu_idle_release_minutes, max_keep_alive_minutes;
-    int gpu_reserve_mb, gpu_uncounted_mb; /* (2.3.0) */
+    int cuda_device, cpu_threads, gpu_idle_release_minutes, max_keep_alive_minutes;
+    /* (2.3.0) the sizes of the configuration (MiB, rows, mini-batches, events) are int64_t: they were int */
+    int64_t max_ram_mb, max_vram_mb;
+    int64_t gpu_reserve_mb, gpu_uncounted_mb; /* (2.3.0) */
     int idle_check_s; /* (2.3.0) was 10 s, fixed */
     /* [storage] */
     char models_dir[CFG_PATH], datasets_dir[CFG_PATH], cache_dir[CFG_PATH];
     char *dataset_roots; /* (2.3.0) any length: it was 2047 bytes */
     int sweep_s, partial_upload_hours; /* (2.3.0) were 60 s and 24 hours, fixed */
-    int dataset_cache_mb;
+    int64_t dataset_cache_mb;
     int sync_writes; /* (2.3.0) a file is on the disk before it replaces the old one */
     char default_save[8];
-    int allow_server, allow_client, quota_per_user_mb;
+    int allow_server, allow_client;
+    int64_t quota_per_user_mb;
     char *dataset_retention, *model_retention, *client_model_retention; /* (2.3.0) any length, kept in their plain form */
     /* [jobs] */
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
     int checkpoint_minutes; /* ... and every N minutes during an epoch; 0 = never */
-    int checkpoint_batches; /* (2.3.0) ... and every N mini-batches; 0 = never */
-    int split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
+    int64_t checkpoint_batches; /* (2.3.0) ... and every N mini-batches; 0 = never */
+    int64_t split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
     int stop_wait_s; /* (2.3.0) was 10 s, fixed */
     /* [limits] */
     int max_frame_mb, max_inflight, max_epochs, max_generate_count;
-    int max_message_mb; /* a request or an answer larger than a frame, as a stream (§8.3): at most this; 0 = none */
+    int64_t max_message_mb; /* a request or an answer larger than a frame, as a stream (§8.3): at most this; 0 = none
+                             * (2.3.0: any size, a stream's is 64-bit; it was at most 4096) */
     int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
     /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
-    int model_cache_mb, model_cache_idle_minutes;
+    int64_t model_cache_mb;
+    int model_cache_idle_minutes;
     /* [trace] */
-    int trace_enabled, trace_max_events;
+    int trace_enabled;
+    int64_t trace_max_events;
     /* [chat] sessions one user may hold (0: none), minutes unused before one ends (0: never) */
     int chat_sessions_per_user, chat_idle_minutes;
     /* [logging] */
@@ -82,8 +89,8 @@ void config_free(server_config *c); /* the text keys' memory (c zeroed) */
 const char *config_error(void);
 /* one key, "section.key", set from text (as a flag would): 0 = ok */
 int config_set(server_config *c, const char *name, const char *value, char *err, size_t errn);
-/* MiB as bytes, at most SIZE_MAX (a key of MiB may be as large as an int) */
-size_t config_mib(int mb);
+/* MiB as bytes, at most SIZE_MAX (a key of MiB may be as large as an int64_t) */
+size_t config_mib(int64_t mb);
 /* The effective configuration with the source of every value. */
 void config_print(const server_config *c, FILE *f);
 /* A complete example file: every key, its default and what it does. */

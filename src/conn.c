@@ -61,6 +61,7 @@ typedef struct conn {
     double held_since; /* the reader handling a frame (an upload's bytes to the disk) since then; 0 = reading */
     int watched, ending; /* a thread tells the client the server lives while the reader is held; the end */
     int welcomed;        /* WELCOME went out: the handshake's 65 536 bytes a frame no longer hold (§3) */
+    int wide_sizes;      /* (2.3.0) the HELLO said "wide_sizes": true: sizes of data past 2^31-1 may go to it (§4.5) */
 } conn;
 
 /* --------------------------------------------------------------- sending */
@@ -165,6 +166,8 @@ uint32_t conn_max_out(void *cv) { return ((conn *)cv)->max_out; }
 const char *conn_protocol(void *cv) { return ((conn *)cv)->protocol; }
 
 uint64_t conn_max_message_out(void *cv) { return ((conn *)cv)->msg_out; }
+
+int conn_wide_sizes(void *cv) { return ((conn *)cv)->wide_sizes; }
 
 /* an error about the connection: it closes (§11, codes 100-199) */
 static int fatal(conn *c, int code, const char *msg) {
@@ -418,6 +421,10 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         c->max_out = (uint32_t)mf;
     if (c->msg_in && nmzp_get_int(v, "max_message", &mf) && mf > (long long)c->max_out) /* the smaller of both */
         c->msg_out = (uint64_t)mf < c->msg_in ? (uint64_t)mf : c->msg_in;
+    { /* (2.3.0, §4.5) the client reads sizes of data past 2^31-1 whole; an older one says nothing */
+        int ws = 0;
+        c->wide_sizes = nmzp_get_bool(v, "wide_sizes", &ws) && ws;
+    }
     nmzp_val_free(v);
     /* WELCOME (§5.3) */
     {
@@ -1058,7 +1065,9 @@ static conn *new_conn(nmzp_socket s, const char *peer) {
     plat_mutex_init(&c->mu);
     plat_cond_init(&c->cv);
     c->max_in = (uint32_t)g_srv.cfg.max_frame_mb << 20;
-    c->msg_in = (uint64_t)g_srv.cfg.max_message_mb << 20;
+    /* (any size: a stream's is 64-bit; past an int64, as much as the WELCOME's int carries) */
+    c->msg_in = (uint64_t)config_mib(g_srv.cfg.max_message_mb);
+    if (c->msg_in > (uint64_t)INT64_MAX) c->msg_in = (uint64_t)INT64_MAX;
     c->max_out = c->max_in;
     plat_lock(&g_mu);
     snprintf(c->session, sizeof c->session, "c%ld", ++g_seq);

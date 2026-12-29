@@ -19,6 +19,7 @@
  * → the user. What is enforced on a request is the stricter of the
  * project's value and the acting user's. */
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,7 +114,7 @@ static int retention_within(const retention *lower, const retention *upper) {
 static void system_value(int k, char *out, size_t n) {
     const server_config *c = &g_srv.cfg;
     switch (k) {
-    case SET_QUOTA_MB: snprintf(out, n, "%d", c->quota_per_user_mb); break;
+    case SET_QUOTA_MB: snprintf(out, n, "%" PRId64, c->quota_per_user_mb); break;
     case SET_MAX_CONCURRENT: snprintf(out, n, "%d", c->max_concurrent); break;
     case SET_MAX_QUEUED: snprintf(out, n, "%d", c->queue_size > 0 ? c->queue_size : 1); break;
     case SET_MAX_EPOCHS: snprintf(out, n, "%d", c->max_epochs); break;
@@ -128,12 +129,14 @@ static void system_value(int k, char *out, size_t n) {
 }
 
 /* parse v for key k into an int (kinds 0, 1): 0 = ok */
-static int int_value(int k, const char *v, long *out, char *err, size_t errn) {
+static int int_value(int k, const char *v, long long *out, char *err, size_t errn) {
     char *end;
-    long n;
+    long long n;
     errno = 0;
-    n = strtol(v, &end, 10); /* (2.3.0) up to what an int holds, as the configuration's keys (it was 100000000) */
-    if (!*v || *end || errno || n < (k_set[k].kind == 1 ? 1 : 0) || n > INT_MAX) {
+    /* (2.3.0) up to what an int holds, as the configuration's keys (it was 100000000); quota_mb, a size, to what an
+     * int64_t holds (as [storage] quota_per_user_mb) */
+    n = strtoll(v, &end, 10);
+    if (!*v || *end || errno || n < (k_set[k].kind == 1 ? 1 : 0) || (k != SET_QUOTA_MB && n > INT_MAX)) {
         snprintf(err, errn, "%s is %s, got '%s'", k_set[k].name,
                  k_set[k].kind == 1 ? "a whole number of at least 1" : "a whole number (0 = unlimited)", v);
         return -1;
@@ -149,7 +152,7 @@ static int within(int k, const char *v, const char *u) {
         char e[8];
         return !retention_parse(v, &a, e, sizeof e) && !retention_parse(u, &b, e, sizeof e) && retention_within(&a, &b);
     } else {
-        long a = atol(v), b = atol(u);
+        long long a = atoll(v), b = atoll(u);
         if (b == 0 && k_set[k].kind == 0) return 1; /* above: unlimited */
         if (a == 0 && k_set[k].kind == 0) return 0; /* unlimited under a limit */
         return a <= b;
@@ -176,7 +179,7 @@ int settings_check(int k, const char *v, char *err, size_t errn) {
         }
         return 0;
     } else {
-        long n;
+        long long n;
         return int_value(k, v, &n, err, errn);
     }
 }
@@ -260,12 +263,12 @@ int settings_set_allowed(int level, const char *target, int k, const char *v, ch
     return 0;
 }
 
-long settings_int(const char *project, const char *who, int k) {
+long long settings_int(const char *project, const char *who, int k) {
     setting_value a, b;
-    long x, y;
+    long long x, y;
     settings_of_project(project, k, &a);
     settings_of_user(who, k, &b);
-    x = atol(a.value), y = atol(b.value);
+    x = atoll(a.value), y = atoll(b.value);
     if (k_set[k].kind == 0) { /* 0 = unlimited */
         if (!x) return y;
         if (!y) return x;
@@ -291,11 +294,11 @@ void settings_json(int level, const char *target, nmzp_mw *w) {
         nmzp_mw_key(w, k_set[k].name);
         nmzp_mw_map(w);
         if (k_set[k].kind == 2) nmzp_mw_kstr(w, "value", v.value);
-        else nmzp_mw_kint(w, "value", atol(v.value));
+        else nmzp_mw_kint(w, "value", atoll(v.value));
         nmzp_mw_kstr(w, "source", v.source);
         if (level >= 0 && v.here[0]) {
             if (k_set[k].kind == 2) nmzp_mw_kstr(w, "set", v.here);
-            else nmzp_mw_kint(w, "set", atol(v.here));
+            else nmzp_mw_kint(w, "set", atoll(v.here));
         } else {
             nmzp_mw_knil(w, "set");
         }

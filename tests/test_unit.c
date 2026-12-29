@@ -911,9 +911,134 @@ static void test_limits(void) {
     }
 }
 
+/* (2.3.0) sizes past 2^31-1: the configuration's sizes are 64-bit, an answer's sizes are noted (PROTOCOL §4.5) */
+static void test_sizes(void) {
+    server_config c = {0};
+    char err[300];
+    size_note n;
+    nmzp_buf b;
+    nmzp_mw w;
+    api_error e = {0};
+    static const char *const skip[] = {"created", "seeds", NULL};
+    /* max_message_mb: any size (a stream's length is 64-bit; it was at most 4096), the sizes of rows and MiB past
+     * 2^31 and 2^32 kept whole */
+    CHECK(config_parse_text(&c, "[limits]\nmax_message_mb = 8192\n", "t.conf", err, sizeof err) == 0 &&
+          c.max_message_mb == 8192);
+    CHECK(config_parse_text(&c, "[limits]\nmax_message_mb = 1099511627776\n", "t.conf", err, sizeof err) == 0 &&
+          c.max_message_mb == 1099511627776LL && config_mib(c.max_message_mb) > ((size_t)1 << 40));
+    CHECK(config_parse_text(&c, "[limits]\nmax_message_mb = -1\n", "t.conf", err, sizeof err) != 0 &&
+          strstr(err, "max_message_mb: must be an integer of at least 0"));
+    CHECK(config_parse_text(&c, "[jobs]\nsplit_rows = 5000000000\nsplit_mb = 3000000000\ncheckpoint_batches = 4294967297\n"
+                                "[storage]\nquota_per_user_mb = 2147483648\n[compute]\nmax_ram_mb = 4294967296\n"
+                                "[trace]\nmax_events = 2147483648\n",
+                            "t.conf", err, sizeof err) == 0 &&
+          c.split_rows == 5000000000LL && c.split_mb == 3000000000LL && c.checkpoint_batches == 4294967297LL &&
+          c.quota_per_user_mb == 2147483648LL && c.max_ram_mb == 4294967296LL && c.trace_max_events == 2147483648LL);
+    /* past an int64: refused, not wrapped */
+    CHECK(config_parse_text(&c, "[jobs]\nsplit_rows = 9223372036854775808\n", "t.conf", err, sizeof err) != 0);
+    CHECK(config_mib(9223372036854775807LL) == SIZE_MAX && config_mib(0) == 0 && config_mib(-5) == 0 &&
+          config_mib(3) == ((size_t)3 << 20));
+    /* the first size past 2^31-1 (or below -2^31) written on the thread since the last take */
+    api_size_take(NULL);
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    api_size(&w, "rows", 2147483647LL);
+    api_size(&w, "cols", -2147483648LL);
+    api_size_take(&n);
+    CHECK(!n.key[0]); /* 2^31-1 and -2^31 fit */
+    api_size(&w, "rows", 2147483648LL);
+    api_size(&w, "cols", 4294967298LL);
+    api_size_take(&n);
+    CHECK(!strcmp(n.key, "rows") && n.v == 2147483648LL);
+    api_size_take(&n);
+    CHECK(!n.key[0]); /* (taken) */
+    nmzp_mw_key(&w, "shape");
+    nmzp_mw_arr(&w);
+    api_size_item(&w, "shape", 1);
+    api_size_item(&w, "shape", -2147483649LL);
+    nmzp_mw_end_arr(&w);
+    api_size_take(&n);
+    CHECK(!strcmp(n.key, "shape") && n.v == -2147483649LL);
+    api_size_again(&n);
+    api_size_take(&n);
+    CHECK(!strcmp(n.key, "shape") && n.v == -2147483649LL);
+    nmzp_mw_end_map(&w);
+    nmzp_buf_free(&b);
+    /* a stored map: its ints are sizes, but for the members skipped (times, seeds) and what they hold */
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_kint(&w, "created", 5000000000LL);
+    nmzp_mw_key(&w, "seeds");
+    nmzp_mw_arr(&w);
+    nmzp_mw_int(&w, 9000000000000LL);
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_kint(&w, "rows", 7);
+    nmzp_mw_end_map(&w);
+    api_size_scan(b.data, b.len, skip);
+    api_size_take(&n);
+    CHECK(!n.key[0]); /* times and seeds are no sizes */
+    api_size_scan(b.data, b.len, NULL);
+    api_size_take(&n);
+    CHECK(!strcmp(n.key, "created") && n.v == 5000000000LL);
+    nmzp_buf_free(&b);
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    nmzp_mw_map(&w);
+    nmzp_mw_key(&w, "groups");
+    nmzp_mw_arr(&w);
+    nmzp_mw_map(&w);
+    nmzp_mw_kstr(&w, "name", "a");
+    nmzp_mw_kint(&w, "inputs", 4294967296LL);
+    nmzp_mw_end_map(&w);
+    nmzp_mw_end_arr(&w);
+    nmzp_mw_end_map(&w);
+    api_size_scan(b.data, b.len, skip);
+    api_size_take(&n);
+    CHECK(!strcmp(n.key, "inputs") && n.v == 4294967296LL); /* a size inside a list of maps */
+    nmzp_buf_free(&b);
+    /* the refusal: payload_too_large, which size, and what the client needs */
+    CHECK(api_size_refuse(&n, &e) != 0 && e.code == NMZP_E_PAYLOAD_TOO_LARGE && e.message &&
+          strstr(e.message, "\"inputs\" is 4294967296") && strstr(e.message, "wide_sizes") &&
+          strstr(e.message, "2.3 or later"));
+    api_error_clear(&e);
+    {
+        /* models.parameters: a tensor's head, today's u32 layout when it fits and u64 rank, shape and columns kept
+         * when wide (PROTOCOL §12.2) */
+        static const unsigned char narrow[] = {2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+                                               5, 0, 0, 0};
+        static const unsigned char wide[] = {2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+                                             0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0};
+        int64_t s1[2] = {3, 4294967295LL}, s2[2] = {3, 4294967296LL}, k1[3] = {1, 2147483647, 3},
+                k2[2] = {-1, 2147483648LL};
+        unsigned char *kb;
+        int wd = -1;
+        nmzp_buf_init(&b);
+        api_param_head(&b, 0, 2, 1, 2, s1, 5);
+        CHECK(b.len == sizeof narrow && !memcmp(b.data, narrow, sizeof narrow));
+        nmzp_buf_clear(&b);
+        api_param_head(&b, 1, 2, 1, 2, s2, 5);
+        CHECK(b.len == sizeof wide && !memcmp(b.data, wide, sizeof wide));
+        nmzp_buf_free(&b);
+        /* models.survival's n_keep: int32 while every number fits, int64 ("wide") once one does not */
+        api_size_take(NULL);
+        kb = api_keep_bin(k1, 3, &wd);
+        api_size_take(&n);
+        CHECK(kb && wd == 0 && kb[4] == 0xff && kb[7] == 0x7f && kb[8] == 3 && !n.key[0]);
+        free(kb);
+        kb = api_keep_bin(k2, 2, &wd);
+        CHECK(kb && wd == 1 && kb[0] == 0xff && kb[7] == 0xff && kb[8] == 0 && kb[11] == 0x80 && kb[12] == 0);
+        api_size_take(&n);
+        CHECK(!strcmp(n.key, "n_keep") && n.v == 2147483648LL);
+        free(kb);
+    }
+}
+
 int main(void) {
     test_chat_sessions();
     test_limits();
+    test_sizes();
     test_config();
     test_auth();
     test_paths();

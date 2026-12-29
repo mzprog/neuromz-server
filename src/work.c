@@ -112,7 +112,8 @@ int work_load(const char *path, nmz_net **out, api_error *e) {
 
 /* ------------------------------------------------------------- data */
 
-int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out, api_error *e) {
+int work_data(nmz_net *net, const char *dataset, int64_t limit, int header, int64_t seq_len, nmz_dataset **out,
+              api_error *e) {
     return work_data_ex(net, dataset, limit, header, seq_len, NULL, 0, out, e);
 }
 
@@ -136,17 +137,17 @@ static int selection(const nmzp_val *req, nmz_select *sel, nmz_window_opts *w, i
         long long n;
         const char *sc;
         if (win->type != NMZP_MAP) return api_fail(e, NMZP_E_BAD_REQUEST, "\"window\" is a map (size, stride, ...)"), -1;
-        /* (2.3.0) up to an int's range, as PROTOCOL.md §12.3 sets no bound: they were at most 1 000 000 */
-        if (!nmzp_get_int(win, "size", &n) || n < 1 || n > INT_MAX)
-            return api_fail(e, NMZP_E_BAD_REQUEST, "window.size is the rows per window, 1..%d", INT_MAX), -1;
-        w->window = (int)n;
+        /* (2.3.0) whole, as PROTOCOL.md §12.3 sets no bound: they were at most 1 000 000, then an int's range */
+        if (!nmzp_get_int(win, "size", &n) || n < 1)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "window.size is the rows per window, 1 or more"), -1;
+        w->window = n;
         if (nmzp_get_int(win, "stride", &n)) {
-            if (n < 1 || n > INT_MAX) return api_fail(e, NMZP_E_BAD_REQUEST, "window.stride is 1..%d", INT_MAX), -1;
-            w->stride = (int)n;
+            if (n < 1) return api_fail(e, NMZP_E_BAD_REQUEST, "window.stride is 1 or more"), -1;
+            w->stride = n;
         }
         if (nmzp_get_int(win, "horizon", &n)) {
-            if (n < 0 || n > INT_MAX) return api_fail(e, NMZP_E_BAD_REQUEST, "window.horizon is 0..%d", INT_MAX), -1;
-            w->horizon = (int)n;
+            if (n < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "window.horizon is 0 or more"), -1;
+            w->horizon = n;
         }
         if ((sc = nmzp_get_str(win, "scale")) && nmz_wscale_parse(sc, &w->scale) != NMZ_OK)
             return api_fail(e, NMZP_E_BAD_REQUEST, "window.scale: %s", nmz_last_error()), -1;
@@ -247,8 +248,8 @@ static int data_selection(const nmzp_val *req, int flags, nmz_select *sel, nmz_w
 
 /* a csv or nmzd dataset from its parsed table (kept in the dataset cache): the request's rows or windows, a lazy
  * dataset's series (one copy; each batch's windows cut when needed) */
-static int table_data(const char *dataset, const char *path, int binary, const char *sha, int n_inputs, int chosen,
-                      nmz_select *sel, nmz_window_opts *win, int windowed, int limit, int header, int inputs_only,
+static int table_data(const char *dataset, const char *path, int binary, const char *sha, int64_t n_inputs, int chosen,
+                      nmz_select *sel, nmz_window_opts *win, int windowed, int64_t limit, int header, int inputs_only,
                       nmz_dataset **out, api_error *e) {
     const nmz_table *t = NULL;
     dcache_ref ref;
@@ -273,15 +274,16 @@ static int table_data(const char *dataset, const char *path, int binary, const c
  * limit, the header and the flags (the request is the job's own). Those not taken go after the job's setup. */
 struct work_prepared {
     char dataset[65], sha[65];
-    int limit, header, flags;
+    int64_t limit;
+    int header, flags;
     nmz_dataset *ds;
     struct work_prepared *next;
 };
 static NMZS_TLS work_prepared *t_prep;
 static NMZS_TLS char t_prep_for[24];
 
-int work_data_prepare(work_prepared **list, const char *project, int n_inputs,
-                      const char *dataset, int limit, int header, const nmzp_val *req, int inputs_only) {
+int work_data_prepare(work_prepared **list, const char *project, int64_t n_inputs,
+                      const char *dataset, int64_t limit, int header, const nmzp_val *req, int inputs_only) {
     char path[CFG_PATH], labels[CFG_PATH], format[16], sha[65] = "";
     nmz_select sel = nmz_select_defaults();
     nmz_window_opts win = nmz_window_defaults();
@@ -342,7 +344,7 @@ void work_prepared_start(const char *job_id) {
 }
 
 /* the dataset made ahead for this, taken (and still held): 1; none: 0 */
-static int prepared_take(const char *dataset, const char *sha, int limit, int header, int flags, nmz_dataset **out) {
+static int prepared_take(const char *dataset, const char *sha, int64_t limit, int header, int flags, nmz_dataset **out) {
     work_prepared **pp;
     for (pp = &t_prep; *pp; pp = &(*pp)->next) {
         work_prepared *p = *pp;
@@ -372,7 +374,7 @@ static int image_file(const char *value, char *path, size_t n, char *err, size_t
 }
 
 /* an image-output model's input C x H x W */
-static void image_in(nmz_net *net, int *shape) {
+static void image_in(nmz_net *net, int64_t *shape) {
     const nmz_layer *l0 = nmz_net_layer(net, 0);
     shape[0] = l0->in_shape[0];
     shape[1] = l0->in_shape[1];
@@ -381,12 +383,12 @@ static void image_in(nmz_net *net, int *shape) {
 
 /* an image-output model's data: a csv with an image column, its images the inputs and the targets, the inputs with
  * Gaussian noise of sigma "noise" (0..255) drawn from "noise_seed" (the validation dataset's its own draws) */
-static int image_data(nmz_net *net, const char *dataset, const char *path, const char *format, int limit,
+static int image_data(nmz_net *net, const char *dataset, const char *path, const char *format, int64_t limit,
                       const nmzp_val *req, int flags, int resize, nmz_dataset **out, api_error *e) {
     nmz_text_opts to = nmz_text_defaults();
     double noise = 0;
     long long seed = 0;
-    int c, h, w;
+    int64_t c, h, w;
     nmz_status s;
     if (strcmp(format, "csv"))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "an image-output model reads a csv with an image column; '%s' is %s",
@@ -417,7 +419,7 @@ static int image_data(nmz_net *net, const char *dataset, const char *path, const
 
 /* a diffusion model's data: a csv with a text and an image column; each read of a row draws its timestep and noise
  * from "noise_seed" (the validation dataset's its own draws) */
-static int diffusion_data(nmz_net *net, const char *dataset, const char *path, const char *format, int limit,
+static int diffusion_data(nmz_net *net, const char *dataset, const char *path, const char *format, int64_t limit,
                           const nmzp_val *req, int flags, int resize, nmz_dataset **out, api_error *e) {
     nmz_text_opts to = nmz_text_defaults();
     long long seed = 0;
@@ -434,7 +436,7 @@ static int diffusion_data(nmz_net *net, const char *dataset, const char *path, c
     return 0;
 }
 
-int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *req,
+int work_data_ex(nmz_net *net, const char *dataset, int64_t limit, int header, int64_t seq_len, const nmzp_val *req,
                  int inputs_only, nmz_dataset **out, api_error *e) {
     char path[CFG_PATH], labels[CFG_PATH], format[16];
     nmz_status s;
@@ -515,7 +517,8 @@ int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int s
     /* a prediction reads inputs only: the other columns are not targets to check, unless targets are named */
     if ((*out)->n_inputs != nmz_net_input_size(net) || (!targets_ignored && (*out)->n_outputs != nmz_net_target_size(net))) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT,
-                 "%s has %d input(s) and %d target value(s) per sample%s, but the model has %d input(s) and %d output(s)%s",
+                 "%s has %" PRId64 " input(s) and %" PRId64 " target value(s) per sample%s, but the model has %" PRId64
+                 " input(s) and %" PRId64 " output(s)%s",
                  dataset, (*out)->n_inputs, (*out)->n_outputs, (*out)->n_classes ? " (one-hot classes)" : "",
                  nmz_net_input_size(net), nmz_net_output_size(net),
                  nmz_net_target_size(net) != nmz_net_output_size(net) ? " (its loss reads fewer targets: see the model)" : "");
@@ -533,26 +536,27 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
     const nmz_layer *l0 = nl ? nmz_net_layer(net, 0) : NULL;
     const nmz_vocab *v = nmz_net_vocab(net);
     const nmz_train_opts *o = nmz_net_train_config(net);
-    nmzp_mw_kint(w, "params", (long long)nmz_net_param_count(net));
+    api_size(w, "params", nmz_net_param_count(net));
     nmzp_mw_kbool(w, "sequence", nmz_net_is_sequence(net));
     nmzp_mw_key(w, "input_shape");
     nmzp_mw_arr(w);
-    for (i = 0; l0 && i < l0->in_rank; i++) nmzp_mw_int(w, l0->in_shape[i] == NMZ_ANY_LENGTH ? -1 : l0->in_shape[i]);
+    for (i = 0; l0 && i < l0->in_rank; i++)
+        api_size_item(w, "input_shape", l0->in_shape[i] == NMZ_ANY_LENGTH ? -1 : l0->in_shape[i]);
     nmzp_mw_end_arr(w);
-    nmzp_mw_kint(w, "outputs", nmz_net_output_size(net));
+    api_size(w, "outputs", nmz_net_output_size(net));
     { /* a join model's image, an image-output model's input and output: channels, height, width */
-        int s[3];
+        int64_t s[3];
         if (nmz_net_image_input(net, &s[0], &s[1], &s[2], NULL) || nmz_net_image_output(net, NULL, NULL, NULL)) {
             if (!nmz_net_image_input(net, NULL, NULL, NULL, NULL)) image_in(net, s); /* (the join's, else the input) */
             nmzp_mw_key(w, "image");
             nmzp_mw_arr(w);
-            for (i = 0; i < 3; i++) nmzp_mw_int(w, s[i]);
+            for (i = 0; i < 3; i++) api_size_item(w, "image", s[i]);
             nmzp_mw_end_arr(w);
         }
         if (nmz_net_image_output(net, &s[0], &s[1], &s[2])) {
             nmzp_mw_key(w, "image_output");
             nmzp_mw_arr(w);
-            for (i = 0; i < 3; i++) nmzp_mw_int(w, s[i]);
+            for (i = 0; i < 3; i++) api_size_item(w, "image_output", s[i]);
             nmzp_mw_end_arr(w);
         }
     }
@@ -572,7 +576,7 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
     nmzp_mw_kstr(w, "normalization", nmz_norm_name(nmz_net_normalization(net, NULL, NULL, NULL, NULL)));
     if (v) nmzp_mw_kint(w, "vocab_size", v->size);
     else nmzp_mw_knil(w, "vocab_size");
-    nmzp_mw_kint(w, "train_steps", nmz_net_step(net));
+    api_size(w, "train_steps", nmz_net_step(net)); /* (mini-batches trained) */
     if (nc > 0) {
         nmzp_mw_key(w, "classes");
         nmzp_mw_arr(w);
@@ -585,16 +589,16 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
     for (i = 0; i < nl; i++) {
         nmz_layer *l = nmz_net_layer(net, i);
         char d[200], *big = NULL; /* (2.3.0) the description whole: it was cut at 199 bytes */
-        long long p = 0;
+        int64_t p = 0;
         int k, dn;
-        for (k = 0; k < nmz_layer_param_count(l); k++) p += (long long)nmz_layer_param_value(l, k)->size;
+        for (k = 0; k < nmz_layer_param_count(l); k++) p += nmz_layer_param_value(l, k)->size;
         dn = nmz_layer_describe(l, d, sizeof d);
         if (dn >= (int)sizeof d && (big = malloc((size_t)dn + 1)) != NULL) nmz_layer_describe(l, big, (size_t)dn + 1);
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "index", i);
         nmzp_mw_kstr(w, "type", nmz_layer_type(l));
         nmzp_mw_kstr(w, "description", big ? big : d);
-        nmzp_mw_kint(w, "params", p);
+        api_size(w, "params", p);
         nmzp_mw_end_map(w);
         free(big);
     }
@@ -609,13 +613,13 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
     nmzp_mw_kstr(w, "optimizer", nmz_optimizer_name(o->optimizer));
     nmzp_mw_kfloat(w, "lr", o->learning_rate);
     nmzp_mw_kfloat(w, "momentum", o->momentum);
-    nmzp_mw_kint(w, "batch", o->batch_size);
+    api_size(w, "batch", o->batch_size);
     nmzp_mw_kint(w, "epochs", o->max_epochs);
     nmzp_mw_kfloat(w, "target_loss", o->target_loss);
     nmzp_mw_kstr(w, "schedule", nmz_schedule_name(o->schedule));
     nmzp_mw_kbool(w, "shuffle", o->shuffle);
     if (o->optimizer == NMZ_OPT_ADAMW) nmzp_mw_kfloat(w, "weight_decay", o->weight_decay);
-    if (o->seq_len > 0) nmzp_mw_kint(w, "seq_len", o->seq_len);
+    if (o->seq_len > 0) api_size(w, "seq_len", o->seq_len);
     if (o->val_fraction > 0) nmzp_mw_kfloat(w, "val", o->val_fraction);
     if (o->clip_norm > 0) nmzp_mw_kfloat(w, "clip", o->clip_norm);
     if (o->patience > 0) nmzp_mw_kint(w, "patience", o->patience);
@@ -927,33 +931,34 @@ int work_gpu_state(nmzp_mw *w, nmz_device_info *snap) {
 
 /* -------------------------------------------------------- inference */
 
-static int argmax(const float *v, int n) {
-    int i, b = 0;
+static int64_t argmax(const float *v, int64_t n) {
+    int64_t i, b = 0;
     for (i = 1; i < n; i++)
         if (v[i] > v[b]) b = i;
     return b;
 }
 
-/* an int argument: 1 = given */
-static int get_int(const nmzp_val *req, const char *key, long lo, long hi, long *out, api_error *e, int *bad) {
+/* an int argument, read whole (2.3.0: a size is an int64_t; hi INT64_MAX = no bound but its type's): 1 = given */
+static int get_int(const nmzp_val *req, const char *key, int64_t lo, int64_t hi, int64_t *out, api_error *e, int *bad) {
     long long v;
     const nmzp_val *j = nmzp_get(req, key);
     if (nmzp_is_nil(j)) return 0;
-    if (!nmzp_int(j, &v) || v < (long long)lo || v > (long long)hi) {
-        api_fail(e, NMZP_E_BAD_REQUEST, "%s must be an integer in %ld..%ld", key, lo, hi);
+    if (!nmzp_int(j, &v) || v < lo || v > hi) {
+        if (hi == INT64_MAX) api_fail(e, NMZP_E_BAD_REQUEST, "%s must be an integer of at least %" PRId64, key, lo);
+        else api_fail(e, NMZP_E_BAD_REQUEST, "%s must be an integer in %" PRId64 "..%" PRId64, key, lo, hi);
         *bad = 1;
         return 0;
     }
-    *out = (long)v;
+    *out = v;
     return 1;
 }
 
 /* a generate request's "count" (texts or images), at most the server's max_generate_count: refused before any work */
-static int get_count(const nmzp_val *req, long hi, long *out, api_error *e, int *bad) {
+static int get_count(const nmzp_val *req, int64_t hi, int64_t *out, api_error *e, int *bad) {
     if (!get_int(req, "count", 1, hi, out, e, bad)) return 0;
     if (*out > g_srv.cfg.max_generate_count) {
-        api_fail(e, NMZP_E_INVALID_ARGUMENT, "count %ld is more than this server allows (max_generate_count %d): use a "
-                                             "smaller --count", *out, g_srv.cfg.max_generate_count);
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "count %" PRId64 " is more than this server allows (max_generate_count %d): "
+                                             "use a smaller --count", *out, g_srv.cfg.max_generate_count);
         *bad = 1;
         return 0;
     }
@@ -963,36 +968,43 @@ static int get_count(const nmzp_val *req, long hi, long *out, api_error *e, int 
 /* Numbers for a tensor: a bin (f32) of rows x width values (rows = 0: any
  * whole number of rows), an array of numbers (one row), or an array of
  * arrays (rows). *rows gets the count; the values go to out (allocated). */
-static int numbers(const nmzp_val *v, const char *what, int width, int max_rows, float **out, int *rows, api_error *e) {
+static int numbers(const nmzp_val *v, const char *what, int64_t width, int64_t max_rows, float **out, int64_t *rows,
+                   api_error *e) {
     size_t n;
     const unsigned char *bin = nmzp_bin(v, &n);
     *out = NULL;
     *rows = 0;
+    if (width < 1) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"%s\": the model takes no input values", what);
     if (bin) { /* PROTOCOL §4.4: little-endian float32, as they are */
         size_t count = n / 4;
         if (n % 4 || !count || count % (size_t)width)
-            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"%s\": %lu bytes are not whole samples of %d float32 value(s)", what,
-                            (unsigned long)n, width);
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"%s\": %zu bytes are not whole samples of %" PRId64 " float32 value(s)",
+                            what, n, width);
         if (count / (size_t)width > (size_t)max_rows)
-            return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "\"%s\": at most %d samples per request", what, max_rows);
+            return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "\"%s\": at most %" PRId64 " samples per request", what, max_rows);
         if (!(*out = malloc(count * sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
         nmzp_f32_read(bin, count, *out);
-        *rows = (int)(count / (size_t)width);
+        *rows = (int64_t)(count / (size_t)width);
         return 0;
     }
     if (!v || v->type != NMZP_ARRAY || v->n == 0)
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": numbers, arrays of numbers, or a bin of float32", what);
     {
-        int many = v->items[0]->type == NMZP_ARRAY, r, k, nr = many ? (int)v->n : 1;
-        if (nr > max_rows) return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "\"%s\": at most %d samples per request", what, max_rows);
-        if (!(*out = malloc((size_t)nr * (size_t)width * sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        int many = v->items[0]->type == NMZP_ARRAY;
+        int64_t r, k, nr = many ? (int64_t)v->n : 1;
+        if (nr > max_rows)
+            return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "\"%s\": at most %" PRId64 " samples per request", what, max_rows);
+        if ((uint64_t)width > SIZE_MAX / sizeof **out / (size_t)nr ||
+            !(*out = malloc((size_t)nr * (size_t)width * sizeof **out)))
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
         for (r = 0; r < nr; r++) {
             const nmzp_val *row = many ? v->items[r] : v;
-            if (row->type != NMZP_ARRAY || (int)row->n != width) {
+            if (row->type != NMZP_ARRAY || (int64_t)row->n != width) {
                 free(*out);
                 *out = NULL;
-                return api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %d has %d number(s); the model takes %d", r,
-                                row->type == NMZP_ARRAY ? (int)row->n : 1, width);
+                return api_fail(e, NMZP_E_INVALID_ARGUMENT,
+                                "sample %" PRId64 " has %" PRId64 " number(s); the model takes %" PRId64, r,
+                                row->type == NMZP_ARRAY ? (int64_t)row->n : 1, width);
             }
             for (k = 0; k < width; k++) {
                 double d;
@@ -1011,7 +1023,7 @@ static int numbers(const nmzp_val *v, const char *what, int width, int max_rows,
 
 /* the ids of a text in the model's units: its vocabulary's characters (read as a text file is, normalised as the
  * model does) or its tokenizer's tokens; `least` to `most` of them */
-static int encode_text(nmz_net *net, const char *text, int least, int most, int **ids, int *n, api_error *e) {
+static int encode_text(nmz_net *net, const char *text, int64_t least, int64_t most, int **ids, int64_t *n, api_error *e) {
     uint32_t bad = 0;
     nmz_status s;
     *ids = NULL;
@@ -1029,24 +1041,26 @@ static int encode_text(nmz_net *net, const char *text, int least, int most, int 
     if (*n < least || *n > most) {
         free(*ids);
         *ids = NULL;
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text needs %d to %d %s", least, most, nmz_net_unit_name(net, 1));
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text needs %" PRId64 " to %" PRId64 " %s", least, most,
+                        nmz_net_unit_name(net, 1));
     }
     return 0;
 }
 
 /* outputs as float32 (PROTOCOL §12.5), their shape, the predicted classes */
-static void outputs_mp(nmzp_mw *w, nmz_net *net, const float *y, int rows, int nout) {
-    int r, k, nc = nmz_net_class_count(net);
+static void outputs_mp(nmzp_mw *w, nmz_net *net, const float *y, int64_t rows, int64_t nout) {
+    int64_t r;
+    int k, nc = nmz_net_class_count(net);
     nmzp_mw_key(w, "outputs");
     nmzp_mw_f32(w, y, (size_t)rows * (size_t)nout);
     nmzp_mw_key(w, "shape");
     nmzp_mw_arr(w);
-    nmzp_mw_int(w, rows);
-    nmzp_mw_int(w, nout);
+    api_size_item(w, "shape", rows);
+    api_size_item(w, "shape", nout);
     nmzp_mw_end_arr(w);
     nmzp_mw_key(w, "predicted");
     nmzp_mw_arr(w);
-    for (r = 0; r < rows; r++) nmzp_mw_int(w, argmax(y + (size_t)r * nout, nout));
+    for (r = 0; r < rows; r++) api_size_item(w, "predicted", argmax(y + (size_t)r * (size_t)nout, nout));
     nmzp_mw_end_arr(w);
     nmzp_mw_key(w, "classes");
     if (nc == nout) {
@@ -1063,16 +1077,18 @@ static void outputs_mp(nmzp_mw *w, nmz_net *net, const float *y, int rows, int n
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const nmzp_val *in = nmzp_get(req, "inputs");
     const char *text = nmzp_get_str(req, "text"), *dataset = nmzp_get_str(req, "dataset");
-    int nin = nmz_net_input_size(net), nout = nmz_net_output_size(net), bad = 0;
+    int64_t nin = nmz_net_input_size(net), nout = nmz_net_output_size(net);
+    int bad = 0;
     nmz_status s;
     if (text) { /* the next unit of a text (character or token) */
-        int *ids = NULL, n = 0, i, V, order[10], k;
+        int *ids = NULL, k;
+        int64_t n = 0, i, V, order[10];
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
-        int shape[2];
+        int64_t shape[2];
         if (!nmz_net_is_sequence(net))
             return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"text\" is for text models; this one takes \"inputs\"");
-        if (encode_text(net, text, 1, INT_MAX, &ids, &n, e)) return -1; /* (2.3.0: any length; it was 100 000) */
+        if (encode_text(net, text, 1, INT64_MAX, &ids, &n, e)) return -1; /* (2.3.0: any length; it was 100 000) */
         shape[0] = 1;
         shape[1] = n;
         if (nmz_tensor_init(&x, 2, shape) != NMZ_OK) {
@@ -1086,10 +1102,11 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         if (s != NMZ_OK) return api_lib_fail(e, s, "predict");
         V = nout;
         { /* the 10 most likely next units at the last position */
-            const float *p = y->data + (size_t)(n - 1) * V;
-            int m = V < 10 ? V : 10, j;
+            const float *p = y->data + (size_t)(n - 1) * (size_t)V;
+            int m = V < 10 ? (int)V : 10;
+            int64_t j;
             for (k = 0; k < m; k++) {
-                int best = -1;
+                int64_t best = -1;
                 for (j = 0; j < V; j++) {
                     int used = 0, q;
                     for (q = 0; q < k; q++) used |= order[q] == j;
@@ -1113,13 +1130,13 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
                         char *nt = realloc(t, cn);
                         if (!nt) break;
                         t = nt;
-                        nmz_net_unit_label(net, order[k], 0, t, cn);
+                        nmz_net_unit_label(net, (int)order[k], 0, t, cn); /* (a unit's id: an int, < the vocabulary) */
                         if (strlen(t) + 1 < cn || cn > SIZE_MAX / 4) break;
                         cn *= 2;
                     }
-                    nmzp_mw_kstr(w, "token", t ? t : nmz_net_unit_label(net, order[k], 0, u, sizeof u));
+                    nmzp_mw_kstr(w, "token", t ? t : nmz_net_unit_label(net, (int)order[k], 0, u, sizeof u));
                     free(t);
-                    nmzp_mw_kint(w, "id", order[k]);
+                    api_size(w, "id", order[k]);
                 }
                 nmzp_mw_kfloat(w, "p", p[order[k]]);
                 nmzp_mw_end_map(w);
@@ -1131,16 +1148,16 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     if (nmz_net_is_sequence(net) && in)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "a text model takes \"text\" (the characters so far)");
     if (dataset) { /* one sample of a dataset */
-        long sample = 0;
+        int64_t sample = 0;
         nmz_dataset *ds = NULL;
         float *y;
-        get_int(req, "sample", 0, INT_MAX - 1L, &sample, e, &bad); /* (an int: it was at most 100 000 000) */
+        get_int(req, "sample", 0, INT64_MAX - 1, &sample, e, &bad); /* (2.3.0: whole; it was an int) */
         if (bad) return -1;
-        if (work_data(net, dataset, (int)sample + 1, -1, 0, &ds, e)) return -1;
+        if (work_data(net, dataset, sample + 1, -1, 0, &ds, e)) return -1;
         if (sample >= ds->n_samples) {
-            int n = ds->n_samples;
+            int64_t n = ds->n_samples;
             work_dataset_free(ds);
-            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %ld is out of range (0..%d)", sample, n - 1);
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %" PRId64 " is out of range (0..%" PRId64 ")", sample, n - 1);
         }
         if (!(y = malloc((size_t)nout * sizeof *y))) {
             work_dataset_free(ds);
@@ -1148,7 +1165,7 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         }
         { /* the sample's inputs (cut now from a lazy series) */
             float *xs = malloc((size_t)ds->n_inputs * sizeof *xs + 1);
-            s = xs ? nmz_dataset_inputs(ds, NULL, (int)sample, 1, xs) : NMZ_ERR_NOMEM;
+            s = xs ? nmz_dataset_inputs(ds, NULL, sample, 1, xs) : NMZ_ERR_NOMEM;
             if (s == NMZ_OK) s = nmz_net_predict(net, xs, y);
             free(xs);
         }
@@ -1159,7 +1176,7 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         }
         outputs_mp(w, net, y, 1, nout);
         nmzp_mw_key(w, "targets");
-        nmzp_mw_f32(w, ds->y + (size_t)sample * ds->n_outputs, (size_t)ds->n_outputs);
+        nmzp_mw_f32(w, ds->y + (size_t)sample * (size_t)ds->n_outputs, (size_t)ds->n_outputs);
         free(y);
         work_dataset_free(ds);
         return 0;
@@ -1168,7 +1185,8 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         return api_fail(e, NMZP_E_BAD_REQUEST,
                         "send \"inputs\" (numbers, arrays of numbers, or a bin of float32), \"dataset\" + \"sample\", or \"text\"");
     {
-        int rows = 0, k, shape[NMZ_MAX_RANK + 1], rank = 1;
+        int64_t rows = 0, shape[NMZ_MAX_RANK + 1];
+        int k, rank = 1;
         const nmz_layer *l0 = nmz_net_layer(net, 0);
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
@@ -1193,23 +1211,23 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
 
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const char *dataset = nmzp_get_str(req, "dataset");
-    long limit = 0, batch = 0;
-    int bad = 0, header = -1, hb, nout = nmz_net_output_size(net), r, c;
+    int64_t limit = 0, batch = 0, nout = nmz_net_output_size(net), r, c;
+    int bad = 0, header = -1, hb;
     double loss = 0, acc = 0;
     nmz_dataset *ds = NULL;
     nmz_status s;
-    get_int(req, "limit", 0, (long)INT_MAX, &limit, e, &bad); /* (an int: it was at most 1 000 000 000) */
-    get_int(req, "batch", 1, 1000000L, &batch, e, &bad); /* the rows (sequences) of a pass; 0 = the library's */
+    get_int(req, "limit", 0, INT64_MAX, &limit, e, &bad); /* (2.3.0: whole; it was an int) */
+    get_int(req, "batch", 1, 1000000, &batch, e, &bad); /* the rows (sequences) of a pass; 0 = the library's */
     if (bad) return -1;
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
     if (!dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" is required");
-    if (work_data_ex(net, dataset, (int)limit, header, 0, req, 0, &ds, e)) return -1; /* columns, windows */
+    if (work_data_ex(net, dataset, limit, header, 0, req, 0, &ds, e)) return -1; /* columns, windows */
     if (nmz_net_image_output(net, NULL, NULL, NULL) && !nmz_net_diffusion(net, NULL)) { /* the noisy images in: L1 and PSNR, the noisy inputs' PSNR */
         double psnr, in_psnr;
-        s = nmz_net_evaluate_image(net, ds, (int)batch, &loss, &psnr, &in_psnr);
+        s = nmz_net_evaluate_image(net, ds, batch, &loss, &psnr, &in_psnr);
         if (s == NMZ_OK) {
             nmzp_mw_kstr(w, "dataset", dataset);
-            nmzp_mw_kint(w, "samples", ds->n_samples);
+            api_size(w, "samples", ds->n_samples);
             nmzp_mw_kfloat(w, "loss", loss);
             nmzp_mw_knil(w, "accuracy");
             nmzp_mw_kfloat(w, "psnr", psnr);
@@ -1218,12 +1236,12 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         work_dataset_free(ds);
         return s == NMZ_OK ? 0 : api_lib_fail(e, s, "test");
     }
-    if ((s = nmz_net_evaluate_batch(net, ds, (int)batch, &loss, &acc, NULL, NULL)) != NMZ_OK) {
+    if ((s = nmz_net_evaluate_batch(net, ds, batch, &loss, &acc, NULL, NULL)) != NMZ_OK) {
         work_dataset_free(ds);
         return api_lib_fail(e, s, "test");
     }
     nmzp_mw_kstr(w, "dataset", dataset);
-    nmzp_mw_kint(w, "samples", ds->n_samples);
+    api_size(w, "samples", ds->n_samples);
     nmzp_mw_kfloat(w, "loss", loss);
     nmzp_mw_kfloat(w, "accuracy", acc);
     if (ds->time_steps && nmz_net_loss_kind(net) == NMZ_LOSS_CROSS_ENTROPY) nmzp_mw_kfloat(w, "perplexity", exp(loss));
@@ -1231,7 +1249,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     { /* several bce outputs: each one's accuracy (p >= 0.5; accuracy is their mean) */
         /* (2.3.0) every output: past 256, they were left out */
         double *oa = nout > 0 ? malloc((size_t)nout * sizeof *oa) : NULL;
-        int no = oa ? nmz_net_output_accuracy(net, ds, oa, nout) : 0, k;
+        int64_t no = oa ? nmz_net_output_accuracy(net, ds, oa, nout) : 0, k;
         if (no > 0) {
             nmzp_mw_key(w, "output_accuracy");
             nmzp_mw_arr(w);
@@ -1243,10 +1261,12 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a);
      * not for heads (bce outputs decide one by one: output_accuracy) */
     if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc) && nmz_net_loss_kind(net) != NMZ_LOSS_HEADS) {
-        int *cm = calloc((size_t)nout * nout, sizeof *cm), nc = nmz_net_class_count(net);
-        int bsz = batch > 0 ? (int)batch : nmz_net_fitting_rows(net, 256, 1), first; /* (as many as fit) */
+        int64_t *cm = calloc((size_t)nout * (size_t)nout, sizeof *cm); /* (counts of rows: 64-bit, 2.3.0) */
+        int nc = nmz_net_class_count(net);
+        int64_t bsz = batch > 0 ? batch : nmz_net_fitting_rows(net, 256, 1), first; /* (as many as fit) */
         for (first = 0; cm && first < ds->n_samples; first += bsz) {
-            int rows = ds->n_samples - first < bsz ? ds->n_samples - first : bsz, k, shape[NMZ_MAX_RANK + 1], rank = 1;
+            int64_t rows = ds->n_samples - first < bsz ? ds->n_samples - first : bsz, shape[NMZ_MAX_RANK + 1];
+            int k, rank = 1;
             const nmz_layer *l0 = nmz_net_layer(net, 0);
             nmz_tensor x = NMZ_TENSOR_EMPTY;
             const nmz_tensor *y = NULL; /* (MSVC C4701: set only by a forward pass that succeeded) */
@@ -1257,14 +1277,15 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
             if (s == NMZ_OK) s = nmz_net_forward(net, &x, &y);
             if (s == NMZ_OK)
                 for (r = 0; r < rows; r++)
-                    cm[argmax(ds->y + (size_t)(first + r) * nout, nout) * nout + argmax(y->data + (size_t)r * nout, nout)]++;
+                    cm[argmax(ds->y + (size_t)(first + r) * (size_t)nout, nout) * nout +
+                       argmax(y->data + (size_t)r * (size_t)nout, nout)]++;
             nmz_tensor_free(&x);
             if (s != NMZ_OK) break;
         }
         nmzp_mw_key(w, "classes");
         if (nc == nout) {
             nmzp_mw_arr(w);
-            for (c = 0; c < nc; c++) nmzp_mw_str(w, nmz_net_class_name(net, c));
+            for (c = 0; c < nc; c++) nmzp_mw_str(w, nmz_net_class_name(net, (int)c)); /* (nc: an int) */
             nmzp_mw_end_arr(w);
         } else {
             nmzp_mw_nil(w);
@@ -1274,7 +1295,7 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
             nmzp_mw_arr(w);
             for (r = 0; r < nout; r++) {
                 nmzp_mw_arr(w);
-                for (c = 0; c < nout; c++) nmzp_mw_int(w, cm[r * nout + c]);
+                for (c = 0; c < nout; c++) api_size_item(w, "confusion", cm[r * nout + c]);
                 nmzp_mw_end_arr(w);
             }
             nmzp_mw_end_arr(w);
@@ -1307,11 +1328,11 @@ static int line_in_file(const char *path, const char *full) {
 
 /* the options of models.generate and models.generate_stream (top_p, stop as a str or a list,
  * repetition_penalty, end); stops[] points into req */
-static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const char **stops, long *count,
+static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const char **stops, int64_t *count,
                        uint64_t *seed, int *length_set, float **image, api_error *e) {
-    long n;
+    int64_t n, c = 0, h = 0, wd = 0; /* c, h, wd: set when img (MSVC C4701 cannot see it) */
     double d;
-    int bad = 0, b, c = 0, h = 0, wd = 0; /* c, h, wd: set when img (MSVC C4701 cannot see it) */
+    int bad = 0, b;
     size_t ib = 0;
     *image = NULL;
     const unsigned char *img = nmzp_bin(nmzp_get(req, "image"), &ib);
@@ -1325,12 +1346,13 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "generate needs a text model (a vocabulary or a BPE tokenizer)");
     if (nmz_net_generate_check(net) != NMZ_OK) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
     if (nmzp_get_str(req, "prime")) g->prime = nmzp_get_str(req, "prime");
-    /* (2.3.0) an int's range, as PROTOCOL.md §12.6 sets no bound: length and top_k were at most 1 000 000, count
-     * 10 000 (max_generate_count is its limit) and context 100 000 */
-    if (get_int(req, "length", 1, (long)INT_MAX, &n, e, &bad)) g->length = (int)n, *length_set = 1;
-    if (get_int(req, "top_k", 0, (long)INT_MAX, &n, e, &bad)) g->top_k = (int)n;
-    if (get_count(req, (long)INT_MAX, &n, e, &bad)) *count = n;
-    if (get_int(req, "context", 1, (long)INT_MAX, &n, e, &bad)) g->context = (int)n;
+    /* (2.3.0) whole, as PROTOCOL.md §12.6 sets no bound: length and top_k were at most 1 000 000, count 10 000
+     * (max_generate_count is its limit) and context 100 000, then an int's range. top_k is the library's int (a
+     * vocabulary's ids are ints) */
+    if (get_int(req, "length", 1, INT64_MAX, &n, e, &bad)) g->length = n, *length_set = 1;
+    if (get_int(req, "top_k", 0, INT_MAX, &n, e, &bad)) g->top_k = (int)n;
+    if (get_count(req, INT64_MAX, &n, e, &bad)) *count = n;
+    if (get_int(req, "context", 1, INT64_MAX, &n, e, &bad)) g->context = n;
     if (!nmzp_is_nil(nmzp_get(req, "seed"))) {
         long long s;
         if (!nmzp_get_int(req, "seed", &s) || s < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "seed must be a non-negative integer");
@@ -1378,7 +1400,8 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
     if (img) { /* a join model's: the file's bytes (PNG); "resize": of another size, fitted */
         int resize = 0;
         nmzp_get_bool(req, "resize", &resize);
-        if (!(*image = malloc((size_t)c * h * wd * sizeof **image))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        if (!(*image = malloc((size_t)c * (size_t)h * (size_t)wd * sizeof **image)))
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
         if (nmz_image_decode(img, ib, c, h, wd, resize, *image) != NMZ_OK) {
             free(*image);
             *image = NULL;
@@ -1392,11 +1415,11 @@ static int gen_options(nmz_net *net, const nmzp_val *req, nmz_gen_opts *g, const
 
 /* models.generate_stream: one running text, each piece to on_text as it is produced */
 static int work_generate_stream_with(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         int *window, api_error *e, float **image) {
+                         int64_t *window, api_error *e, float **image) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];
     const nmz_vocab *v = nmz_net_vocab(net);
-    long count;
+    int64_t count;
     uint64_t seed;
     int length_set;
     char *out = NULL;
@@ -1414,7 +1437,7 @@ static int work_generate_stream_with(nmz_net *net, const nmzp_val *req, int (*on
 }
 
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         int *window, api_error *e) {
+                         int64_t *window, api_error *e) {
     float *image = NULL; /* "image": a join model's, decoded */
     int r = work_generate_stream_with(net, req, on_text, arg, window, e, &image);
     free(image);
@@ -1424,10 +1447,10 @@ int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void 
 /* chat.turn: the prime is the conversation so far (the program builds it); the session's cache keeps what it
  * shares with the last turn's, so only the new text is encoded. A chat ends at the end of a text too. */
 static int work_chat_turn_with(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
-                   void *arg, int *reused, int *cached, api_error *e, float **image) {
+                   void *arg, int64_t *reused, int64_t *cached, api_error *e, float **image) {
     nmz_gen_opts g;
     const char *stops[NMZ_GEN_MAX_STOPS];
-    long count;
+    int64_t count;
     uint64_t seed;
     int length_set;
     char *out = NULL;
@@ -1463,7 +1486,7 @@ static int work_chat_turn_with(nmz_net *net, nmz_gen_session *gen, const nmzp_va
 }
 
 int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
-                   void *arg, int *reused, int *cached, api_error *e) {
+                   void *arg, int64_t *reused, int64_t *cached, api_error *e) {
     float *image = NULL; /* "image": a join model's, decoded */
     int r = work_chat_turn_with(net, gen, req, on_text, arg, reused, cached, e, &image);
     free(image);
@@ -1476,12 +1499,12 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
     const nmz_vocab *v = nmz_net_vocab(net);
     const char *dataset = nmzp_get_str(req, "dataset");
     char data_file[CFG_PATH] = "";
-    long count = 0;
-    int length_set = 0, new_only = 0, b, i;
+    int64_t count = 0, i;
+    int length_set = 0, new_only = 0, b;
     uint64_t seed = 1;
     if (gen_options(net, req, &g, stops, &count, &seed, &length_set, image, e)) return -1;
     if (nmzp_get_bool(req, "new_only", &b)) new_only = b;
-    if (nmz_gen_window(net, &g)) nmzp_mw_kint(w, "window", nmz_gen_window(net, &g)); /* the text slides past it */
+    if (nmz_gen_window(net, &g)) api_size(w, "window", nmz_gen_window(net, &g)); /* the text slides past it */
     if (dataset) {
         char format[16];
         if (store_dataset_files(t_project, dataset, data_file, sizeof data_file, format, sizeof format, NULL, 0, e)) return -1;
@@ -1518,7 +1541,7 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
         free(outs);
     } else { /* items: distinct ones, judged in seed order (the program's generate) */
         char **seen;
-        int made = 0, attempts = 0;
+        int64_t made = 0, attempts = 0, k;
         if (!count) count = 10;
         g.stop_at_end = 1;
         if (!(seen = calloc((size_t)count, sizeof *seen))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
@@ -1526,11 +1549,11 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
         nmzp_mw_key(w, "items");
         nmzp_mw_arr(w);
         while (made < count && attempts < count * 50) {
-            int rows = (int)count - made, r, k;
+            int64_t left = count * 50 - attempts;
+            int rows = count - made < 1024 ? (int)(count - made) : 1024, r; /* (at most 1024 a pass) */
             char **outs;
             nmz_status s;
-            if (rows > 1024) rows = 1024;
-            if (rows > count * 50 - attempts) rows = (int)count * 50 - attempts;
+            if (rows > left) rows = (int)left;
             g.seed = seed + (uint64_t)attempts;
             if (gen_aborted(NULL) || !(outs = calloc((size_t)rows, sizeof *outs))) break;
             if ((s = nmz_net_generate_batch(net, &g, rows, outs, NULL)) != NMZ_OK) {
@@ -1574,7 +1597,7 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
             free(outs);
         }
         nmzp_mw_end_arr(w);
-        nmzp_mw_kint(w, "attempts", attempts);
+        api_size(w, "attempts", attempts);
         for (i = 0; i < made; i++) free(seen[i]);
         free(seen);
     }
@@ -1586,7 +1609,8 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
 static int work_generate_image(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     size_t ib = 0, n = 0;
     const unsigned char *img = nmzp_bin(nmzp_get(req, "image"), &ib);
-    int in[3], c, h, wd, resize = 0, rc;
+    int64_t in[3], c, h, wd;
+    int resize = 0, rc;
     float *x = NULL, *y = NULL;
     unsigned char *png = NULL;
     nmz_status s;
@@ -1594,7 +1618,8 @@ static int work_generate_image(nmz_net *net, const nmzp_val *req, nmzp_mw *w, ap
     image_in(net, in);
     nmz_net_image_output(net, &c, &h, &wd);
     nmzp_get_bool(req, "resize", &resize);
-    if (!(x = malloc((size_t)in[0] * in[1] * in[2] * sizeof *x)) || !(y = malloc((size_t)c * h * wd * sizeof *y))) {
+    if (!(x = malloc((size_t)in[0] * (size_t)in[1] * (size_t)in[2] * sizeof *x)) ||
+        !(y = malloc((size_t)c * (size_t)h * (size_t)wd * sizeof *y))) {
         free(x);
         return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
     }
@@ -1617,14 +1642,15 @@ static int work_generate_image(nmz_net *net, const nmzp_val *req, nmzp_mw *w, ap
  * "guidance", "seed"), each a PNG file's bytes */
 static int work_generate_diffusion(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     nmz_diffuse_opts o = nmz_diffuse_defaults();
-    long steps = o.steps, count = 1;
+    int64_t steps = o.steps, count = 1, c, h, wd, k;
     long long seed = (long long)o.seed;
     double g = o.guidance;
-    int c, h, wd, bad = 0, k, rc = 0;
+    int bad = 0, rc = 0;
     float *y = NULL;
     nmz_status s;
-    get_int(req, "steps", 1, (long)INT_MAX, &steps, e, &bad); /* (1..its timesteps, PROTOCOL.md: it was 100 000) */
-    get_count(req, 1024L, &count, e, &bad);
+    /* (1..its timesteps, an int in the library; PROTOCOL.md: it was 100 000) */
+    get_int(req, "steps", 1, INT_MAX, &steps, e, &bad);
+    get_count(req, 1024, &count, e, &bad);
     if (bad) return -1;
     if (!nmzp_is_nil(nmzp_get(req, "seed")) && (!nmzp_get_int(req, "seed", &seed) || seed < 0))
         return api_fail(e, NMZP_E_BAD_REQUEST, "seed is a non-negative integer");
@@ -1634,8 +1660,9 @@ static int work_generate_diffusion(nmz_net *net, const nmzp_val *req, nmzp_mw *w
     o.guidance = g;
     o.seed = (uint64_t)seed;
     nmz_net_image_output(net, &c, &h, &wd);
-    if (!(y = malloc((size_t)count * c * h * wd * sizeof *y))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
-    if ((s = nmz_net_diffuse(net, nmzp_get_str(req, "prime"), (int)count, &o, y)) != NMZ_OK) {
+    if (!(y = malloc((size_t)count * (size_t)c * (size_t)h * (size_t)wd * sizeof *y)))
+        return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    if ((s = nmz_net_diffuse(net, nmzp_get_str(req, "prime"), count, &o, y)) != NMZ_OK) {
         free(y);
         return api_lib_fail(e, s, "generate");
     }
@@ -1646,7 +1673,8 @@ static int work_generate_diffusion(nmz_net *net, const nmzp_val *req, nmzp_mw *w
     for (k = 0; k < count && !rc; k++) {
         unsigned char *png = NULL;
         size_t n = 0;
-        if ((s = nmz_image_encode(y + (size_t)k * c * h * wd, c, h, wd, &png, &n)) != NMZ_OK) rc = api_lib_fail(e, s, "generate");
+        if ((s = nmz_image_encode(y + (size_t)k * (size_t)c * (size_t)h * (size_t)wd, c, h, wd, &png, &n)) != NMZ_OK)
+            rc = api_lib_fail(e, s, "generate");
         else nmzp_mw_bin(w, png, n);
         free(png);
     }
@@ -1671,14 +1699,15 @@ int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
  * the last position's target only, the view compare shows), else "inputs" and "target", or "dataset" and "sample" */
 static int request_sample(nmz_net *net, const nmzp_val *req, int last_only, nmz_tensor *x, nmz_tensor *t, api_error *e) {
     const nmz_layer *l0 = nmz_net_layer_count(net) ? nmz_net_layer(net, 0) : NULL;
-    int nin = nmz_net_input_size(net), nout = nmz_net_output_size(net), k, rank = 1, shape[NMZ_MAX_RANK + 1];
-    if (!l0) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model has no layers");
+    int64_t nin = nmz_net_input_size(net), nout = nmz_net_output_size(net), k, shape[NMZ_MAX_RANK + 1];
+    int rank = 1;
     if (!l0) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model has no layers");
     if (nmz_net_is_sequence(net)) { /* the text: inputs = all but its last unit, targets = the next ones */
         const char *text = nmzp_get_str(req, "text");
-        int *ids = NULL, m = 0, V = nout, s2[3];
+        int *ids = NULL;
+        int64_t m = 0, V = nout, s2[3];
         if (!text) return api_fail(e, NMZP_E_BAD_REQUEST, "a text model takes \"text\"");
-        if (encode_text(net, text, 2, INT_MAX, &ids, &m, e)) return -1; /* each predicts the next (2.3.0: any; it was 10 000) */
+        if (encode_text(net, text, 2, INT64_MAX, &ids, &m, e)) return -1; /* each predicts the next (2.3.0: any; it was 10 000) */
         shape[0] = 1;
         shape[1] = m - 1;
         s2[0] = 1;
@@ -1691,7 +1720,7 @@ static int request_sample(nmz_net *net, const nmzp_val *req, int last_only, nmz_
         }
         for (k = 0; k < m - 1; k++) {
             x->data[k] = (float)ids[k];
-            if (!last_only || k == m - 2) t->data[(size_t)k * V + ids[k + 1]] = 1.0f; /* last_only: compare's view */
+            if (!last_only || k == m - 2) t->data[(size_t)k * (size_t)V + (size_t)ids[k + 1]] = 1.0f; /* last_only: compare's view */
         }
         free(ids);
     } else {
@@ -1701,7 +1730,7 @@ static int request_sample(nmz_net *net, const nmzp_val *req, int last_only, nmz_
         for (k = 0; k < l0->in_rank; k++) shape[rank++] = l0->in_shape[k];
         if (nmz_tensor_init(x, rank, shape) != NMZ_OK) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
         {
-            int ts[2];
+            int64_t ts[2];
             ts[0] = 1;
             ts[1] = nout;
             if (nmz_tensor_init(t, 2, ts) != NMZ_OK) {
@@ -1710,30 +1739,32 @@ static int request_sample(nmz_net *net, const nmzp_val *req, int last_only, nmz_
             }
         }
         if (dataset) {
-            long sample = 0;
+            int64_t sample = 0;
             int bad = 0;
             nmz_dataset *ds = NULL;
-            get_int(req, "sample", 0, INT_MAX - 1L, &sample, e, &bad); /* (an int: it was at most 100 000 000) */
-            if (bad || work_data(net, dataset, (int)sample + 1, -1, 0, &ds, e)) return -1;
+            get_int(req, "sample", 0, INT64_MAX - 1, &sample, e, &bad); /* (2.3.0: whole; it was an int) */
+            if (bad || work_data(net, dataset, sample + 1, -1, 0, &ds, e)) return -1;
             if (sample >= ds->n_samples) {
-                api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %ld is out of range (0..%d)", sample, ds->n_samples - 1);
+                api_fail(e, NMZP_E_INVALID_ARGUMENT, "sample %" PRId64 " is out of range (0..%" PRId64 ")", sample,
+                         ds->n_samples - 1);
                 work_dataset_free(ds);
                 return -1;
             }
-            nmz_dataset_inputs(ds, NULL, (int)sample, 1, x->data); /* cut now from a lazy series */
-            memcpy(t->data, ds->y + (size_t)sample * nout, (size_t)nout * sizeof(float));
+            nmz_dataset_inputs(ds, NULL, sample, 1, x->data); /* cut now from a lazy series */
+            memcpy(t->data, ds->y + (size_t)sample * (size_t)nout, (size_t)nout * sizeof(float));
             work_dataset_free(ds);
         } else {
             float *xv = NULL, *tv = NULL;
-            int rx = 0, rt = 0;
+            int64_t rx = 0, rt = 0;
             if (!in || numbers(in, "inputs", nin, 1, &xv, &rx, e) || rx != 1) {
-                if (in && !e->message) api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"inputs\": one sample of %d number(s)", nin);
-                if (!in) api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"inputs\": %d number(s) for this model", nin);
+                if (in && !e->message)
+                    api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"inputs\": one sample of %" PRId64 " number(s)", nin);
+                if (!in) api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"inputs\": %" PRId64 " number(s) for this model", nin);
                 free(xv);
                 return -1;
             }
             if (!tg || numbers(tg, "target", nout, 1, &tv, &rt, e) || rt != 1) {
-                if (!tg) api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"target\": %d number(s) for this model", nout);
+                if (!tg) api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"target\": %" PRId64 " number(s) for this model", nout);
                 free(xv);
                 free(tv);
                 return -1;
@@ -1747,8 +1778,9 @@ static int request_sample(nmz_net *net, const nmzp_val *req, int last_only, nmz_
     return 0;
 }
 
-/* a recording as the library's JSON lines (through a scratch file), at most the server's max_events */
-static int trace_lines(nmz_trace_recorder *rec, nmzp_buf *out, int *events, int *truncated, api_error *e) {
+/* a recording as the library's JSON lines (through a scratch file), at most the server's max_events; the sizes the
+ * lines carry (a pass's step, a time step, the items' shapes) noted (§4.5) */
+static int trace_lines(nmz_trace_recorder *rec, nmzp_buf *out, int64_t *events, int *truncated, api_error *e) {
     char path[CFG_PATH], tname[64], hex[13];
     unsigned char rnd[6];
     size_t i, n;
@@ -1763,7 +1795,15 @@ static int trace_lines(nmz_trace_recorder *rec, nmzp_buf *out, int *events, int 
         n = (size_t)g_srv.cfg.trace_max_events;
         *truncated = 1;
     }
-    for (i = 0; i < n; i++) nmz_trace_event_write_json(nmz_trace_recorder_get(rec, i), f);
+    for (i = 0; i < n; i++) {
+        const nmz_trace_event *ev = nmz_trace_recorder_get(rec, i);
+        int k, d;
+        api_size_seen("step", ev->step);
+        api_size_seen("time_step", ev->time_step);
+        for (k = 0; k < ev->n_items; k++)
+            for (d = 0; ev->items[k].t && d < ev->items[k].t->rank; d++) api_size_seen("shape", ev->items[k].t->shape[d]);
+        nmz_trace_event_write_json(ev, f);
+    }
     fclose(f);
     {
         size_t len;
@@ -1773,11 +1813,11 @@ static int trace_lines(nmz_trace_recorder *rec, nmzp_buf *out, int *events, int 
         nmzp_buf_add(out, text, len);
         free(text);
     }
-    *events = (int)n;
+    *events = (int64_t)n;
     return 0;
 }
 
-int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, api_error *e) {
+int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int64_t *events, int *truncated, api_error *e) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_trace_pass p;
     nmz_status s;
@@ -1802,29 +1842,30 @@ out:
 
 /* every parameter after the other (a host copy): the size of a step's update */
 static float *params_copy(nmz_net *net) {
-    size_t n = nmz_net_param_count(net), at = 0;
-    float *p = malloc((n ? n : 1) * sizeof *p);
+    size_t n = (size_t)nmz_net_param_count(net), at = 0;
+    float *p = n <= SIZE_MAX / sizeof *p ? malloc((n ? n : 1) * sizeof *p) : NULL;
     int i, j;
     for (i = 0; p && i < nmz_net_layer_count(net); i++) {
         nmz_layer *l = nmz_net_layer(net, i);
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             const nmz_tensor *v = nmz_layer_param_value(l, j);
-            if (at + v->size > n) break;
-            memcpy(p + at, v->data, v->size * sizeof *p);
-            at += v->size;
+            if (at + (size_t)v->size > n) break;
+            memcpy(p + at, v->data, (size_t)v->size * sizeof *p);
+            at += (size_t)v->size;
         }
     }
     return p;
 }
 
-int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, nmzp_mw *w, api_error *e) {
+int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int64_t *events, int *truncated, nmzp_mw *w,
+              api_error *e) {
     nmz_tensor x = NMZ_TENSOR_EMPTY, t = NMZ_TENSOR_EMPTY;
     nmz_trace_recorder *rec = NULL;
     nmz_train_opts o = *nmz_net_train_config(net);
     nmz_status s;
     float *before = NULL, *after = NULL;
     double L = 0, L_after = 0, sq = 0, mx = 0;
-    size_t i, n = nmz_net_param_count(net);
+    size_t i, n = (size_t)nmz_net_param_count(net);
     int want_trace = 0, r = -1;
     *events = *truncated = 0;
     nmzp_get_bool(req, "trace", &want_trace);
@@ -1861,12 +1902,12 @@ int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int
         sq += d * d;
         if (d > mx) mx = d;
     }
-    nmzp_mw_kint(w, "step", nmz_net_step(net));
+    api_size(w, "step", nmz_net_step(net));
     nmzp_mw_kfloat(w, "loss", L);
     nmzp_mw_kfloat(w, "loss_after", L_after);
     nmzp_mw_kfloat(w, "update_norm", sqrt(sq));
     nmzp_mw_kfloat(w, "update_max", mx);
-    nmzp_mw_kint(w, "weights", (long long)n);
+    api_size(w, "weights", (long long)n);
     r = 0;
 out:
     nmz_trace_recorder_free(rec);
@@ -1880,12 +1921,14 @@ out:
 /* a tensor of a request, the program's own sample: {"shape": [int, ...], "data": bin of float32}; with classes (the
  * model's outputs), a target may give classes instead, {"shape": [int, ...], "ids": bin of int32}: one-hot over the
  * classes, of shape + [classes], all zero where the id is -1 (PROTOCOL §12.6) */
-static int request_tensor(const nmzp_val *req, const char *key, int classes, nmz_tensor *out, api_error *e) {
+static int request_tensor(const nmzp_val *req, const char *key, int64_t classes, nmz_tensor *out, api_error *e) {
     const nmzp_val *m = nmzp_get(req, key), *sh = nmzp_get(m, "shape");
     size_t n = 0, ni = 0, i;
     const unsigned char *d = nmzp_bin(nmzp_get(m, "data"), &n),
                         *ids = classes > 0 ? nmzp_bin(nmzp_get(m, "ids"), &ni) : NULL;
-    int shape[NMZ_MAX_RANK], rank;
+    int64_t shape[NMZ_MAX_RANK];
+    uint64_t count = 1; /* the values the shape names (ids: before the classes) */
+    int rank, big = 0;
     nmz_status s;
     if (!m || !sh || sh->type != NMZP_ARRAY || sh->n < 1 || sh->n > (size_t)NMZ_MAX_RANK - (ids != NULL) ||
         (!d && !ids))
@@ -1893,28 +1936,39 @@ static int request_tensor(const nmzp_val *req, const char *key, int classes, nmz
                         classes > 0 ? " or {\"shape\": [int], \"ids\": bin of int32}" : "");
     for (i = 0; i < sh->n; i++) {
         long long v = 0;
-        if (!nmzp_int(sh->items[i], &v) || v < 1 || v > INT_MAX) /* (2.3.0: an int; the size is checked by the library) */
+        /* (2.3.0) whole: it was at most an int's; the size is checked against the bytes, then by the library */
+        if (!nmzp_int(sh->items[i], &v) || v < 1)
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": its shape is whole numbers from 1", key);
-        shape[i] = (int)v;
+        shape[i] = v;
+        if (count > UINT64_MAX / (uint64_t)v) big = 1;
+        else count *= (uint64_t)v;
     }
     rank = (int)sh->n;
+    /* the bytes sent are what the shape names, checked before anything is allocated for it: a shape past what the
+     * bytes hold is refused as the shape it is */
+    if (big || count > (uint64_t)(ids ? ni : n) / 4 || count * 4 != (uint64_t)(ids ? ni : n)) {
+        char dims[NMZ_MAX_RANK * 22 + 4];
+        size_t at = 0;
+        for (i = 0; i < sh->n && at < sizeof dims; i++)
+            at += (size_t)snprintf(dims + at, sizeof dims - at, "%s%" PRId64, i ? ", " : "[", shape[i]);
+        if (at < sizeof dims) snprintf(dims + at, sizeof dims - at, "]");
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of %s for its shape %s", key, ids ? ni : n,
+                        ids ? "ids" : "data", dims);
+    }
     if (ids) shape[rank++] = classes;
     if ((s = nmz_tensor_init(out, rank, shape)) != NMZ_OK)
         return s == NMZ_ERR_NOMEM ? api_lib_fail(e, s, key)
                                   : api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %s", key, nmz_last_error());
     if (!ids) {
-        if (out->size * 4 != n) return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of data for its shape", key, n);
-        nmzp_f32_read(d, out->size, out->data);
+        nmzp_f32_read(d, (size_t)out->size, out->data);
         return 0;
     }
-    if (out->size / (size_t)classes * 4 != ni)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": %zu bytes of ids for its shape", key, ni);
-    for (i = 0; i < out->size / (size_t)classes; i++) { /* nmz_tensor_init zeroed the rest */
+    for (i = 0; i < (size_t)count; i++) { /* nmz_tensor_init zeroed the rest */
         int32_t id;
         nmzp_i32_read(ids + 4 * i, 1, &id);
         if (id < -1 || id >= classes)
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": the id %ld is no class of the model's %d (or -1)", key,
-                            (long)id, classes);
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\": the id %" PRId32 " is no class of the model's %" PRId64
+                            " (or -1)", key, id, classes);
         if (id >= 0) out->data[i * (size_t)classes + (size_t)id] = 1.0f;
     }
     return 0;
@@ -1929,6 +1983,12 @@ static void view_line(const char *line, void *ud) {
 static int view_int(const nmzp_val *v, const char *k, int def) {
     long long x;
     return nmzp_get_int(v, k, &x) && x >= -1 && x < 1000000000 ? (int)x : def;
+}
+
+/* (2.3.0) a view's position in a text or an image: whole (a view's int was below 10^9) */
+static int64_t view_pos(const nmzp_val *v, const char *k, int64_t def) {
+    long long x;
+    return nmzp_get_int(v, k, &x) && x >= -1 ? x : def;
 }
 
 int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, nmzp_mw *w, api_error *e) {
@@ -1955,14 +2015,14 @@ int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, n
         nmzp_int(at->items[1], &y);
         nmzp_int(at->items[2], &xx);
         eo.at_set = 1;
-        eo.at_c = (int)c;
-        eo.at_y = (int)y;
-        eo.at_x = (int)xx;
+        eo.at_c = c;
+        eo.at_y = y;
+        eo.at_x = xx;
     }
     memset(&seq, 0, sizeof seq);
     seq.unit = view_int(vw, "unit", -1);
     seq.layer = view_int(vw, "layer", -1);
-    seq.pos = view_int(vw, "pos", -1);
+    seq.pos = view_pos(vw, "pos", -1);
     seq.head = view_int(vw, "head", -1);
     seq.attn_n = view_int(vw, "attn_n", 1);
     /* the pass and its view, as the program makes them for a model of its own: what the view prints recorded */
@@ -1977,7 +2037,7 @@ int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, n
         goto out;
     }
     nmzp_mw_kfloat(w, "loss", p.loss);
-    nmzp_mw_kint(w, "step", nmz_net_step(net));
+    api_size(w, "step", nmz_net_step(net));
     nmzp_mw_kstr(w, "format", "text"); /* the view's lines, UTF-8 */
     nmzp_mw_kint(w, "size", (long long)text->len);
     r = 0;
@@ -1998,16 +2058,16 @@ int work_gradcheck(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) 
         api_lib_fail(e, s, "gradcheck");
         goto out;
     }
-    nmzp_mw_kint(w, "checked", (long long)g.checked);
-    nmzp_mw_kint(w, "failures", (long long)g.failures);
-    nmzp_mw_kint(w, "kinks", (long long)g.kinks);
+    api_size(w, "checked", (long long)g.checked);
+    api_size(w, "failures", (long long)g.failures);
+    api_size(w, "kinks", (long long)g.kinks);
     nmzp_mw_kfloat(w, "max_abs_error", g.max_abs_err);
     nmzp_mw_kfloat(w, "max_rel_error", g.max_rel_err);
     nmzp_mw_key(w, "worst");
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "layer", g.worst_layer);
     nmzp_mw_kstr(w, "param", g.worst_param);
-    nmzp_mw_kint(w, "index", (long long)g.worst_index);
+    api_size(w, "index", (long long)g.worst_index);
     nmzp_mw_kfloat(w, "analytic", g.worst_analytic);
     nmzp_mw_kfloat(w, "numeric", g.worst_numeric);
     nmzp_mw_end_map(w);

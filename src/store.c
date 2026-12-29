@@ -236,7 +236,7 @@ int store_project_count(const char *project) {
 /* the quotas a write must fit, and the use outside the store's lists: read before the lock (settings take the
  * accounts lock, jobs the jobs lock) */
 typedef struct quota {
-    long project_mb, owner_mb; /* 0 = no quota */
+    long long project_mb, owner_mb; /* 0 = no quota (MiB) */
     long long project_other, owner_other;
 } quota;
 
@@ -245,8 +245,8 @@ static void quota_of(const char *project, const char *owner, quota *q) {
     store_use u;
     settings_of_project(project, SET_QUOTA_MB, &pv);
     settings_of_user(owner, SET_QUOTA_MB, &uv);
-    q->project_mb = atol(pv.value);
-    q->owner_mb = atol(uv.value);
+    q->project_mb = atoll(pv.value);
+    q->owner_mb = atoll(uv.value);
     memset(&u, 0, sizeof u);
     other_use(project, NULL, &u, NULL);
     q->project_other = store_use_total(&u);
@@ -263,6 +263,9 @@ static long long disk_free(void) {
 
 /* adding `add` bytes (replacing `old` bytes): 0 = it fits the project's quota, the owner's and the disk; else
  * the error names the size, the use and what is free (lock held) */
+/* a quota's MiB in bytes, past what a long long holds: a quarter of its range (the room stays countable) */
+static long long quota_bytes(long long mb) { return mb > (LLONG_MAX >> 22) ? LLONG_MAX >> 2 : mb << 20; }
+
 static int quota_fits(const quota *q, const char *project, const char *owner, long long add, long long old, api_error *e,
                       const char *what) {
     store_use pu, ou;
@@ -271,18 +274,18 @@ static int quota_fits(const quota *q, const char *project, const char *owner, lo
     memset(&ou, 0, sizeof ou);
     stored_use(project, NULL, &pu, NULL);
     used = store_use_total(&pu) + q->project_other;
-    room = ((long long)q->project_mb << 20) - used + old;
+    room = quota_bytes(q->project_mb) - used + old;
     if (q->project_mb && add > room)
         return api_fail(e, NMZP_E_QUOTA_EXCEEDED,
-                        "%s (%.1f MiB) does not fit project %s's quota: %ld MiB, of which %.1f MiB used, %.1f MiB free",
+                        "%s (%.1f MiB) does not fit project %s's quota: %lld MiB, of which %.1f MiB used, %.1f MiB free",
                         what, add / 1048576.0, project, q->project_mb, used / 1048576.0,
                         room > old ? (room - old) / 1048576.0 : 0.0);
     stored_use(NULL, owner, &ou, NULL);
     used = store_use_total(&ou) + q->owner_other;
-    room = ((long long)q->owner_mb << 20) - used + old;
+    room = quota_bytes(q->owner_mb) - used + old;
     if (q->owner_mb && add > room)
         return api_fail(e, NMZP_E_QUOTA_EXCEEDED,
-                        "%s (%.1f MiB) does not fit %s's quota: %ld MiB, of which %.1f MiB used, %.1f MiB free", what,
+                        "%s (%.1f MiB) does not fit %s's quota: %lld MiB, of which %.1f MiB used, %.1f MiB free", what,
                         add / 1048576.0, owner, q->owner_mb, used / 1048576.0, room > old ? (room - old) / 1048576.0 : 0.0);
     free_disk = disk_free();
     if (free_disk >= 0 && add - old > free_disk)
@@ -303,14 +306,20 @@ int store_room(const char *project, const char *owner, long long add, const char
 
 /* --------------------------------------------------------- metadata */
 
+/* (2.3.0) its sizes are noted where the members are sent (model_object), not where they are made: the thread's
+ * note is kept as it was */
 static unsigned char *members_of(nmz_net *net, int full, size_t *n) {
     nmzp_buf b;
     nmzp_mw w;
+    size_note keep;
+    api_size_take(&keep);
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
     nmzp_mw_map(&w);
     work_describe(net, full, &w);
     nmzp_mw_end_map(&w);
+    api_size_take(NULL);
+    api_size_again(&keep);
     if (nmzp_mw_done(&w)) {
         nmzp_buf_free(&b);
         *n = 0;
@@ -696,7 +705,10 @@ static void model_object(const mrec *m, int full, const retention *r, nmzp_mw *w
     if (m->upload_sha[0]) nmzp_mw_kstr(w, "upload_sha256", m->upload_sha); /* model-dedupe */
     if (m->job[0]) nmzp_mw_kstr(w, "job", m->job); /* the job that made this version */
     if (m->busy[0]) nmzp_mw_kstr(w, "training_job", m->busy);
-    if (full ? m->desc : m->desc_short) nmzp_mw_members(w, full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n);
+    if (full ? m->desc : m->desc_short) {
+        nmzp_mw_members(w, full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n);
+        api_size_scan(full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n, NULL); /* (§4.5) */
+    }
     nmzp_mw_end_map(w);
 }
 
@@ -893,6 +905,8 @@ static int put_model(const char *project, const char *name, const user *u, const
     quota q;
     if (created) *created = 0;
     if (!store_model_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid model name", name);
+    /* (2.3.0) a request's model whose answer a client without wide_sizes cannot read: refused before it is kept */
+    if (api_commit_check(net, e)) return -1;
     /* the new file, written next to its final place */
     memset(&probe, 0, sizeof probe);
     snprintf(probe.project, sizeof probe.project, "%s", project);

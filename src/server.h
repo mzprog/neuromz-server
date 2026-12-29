@@ -72,6 +72,39 @@ char *str_printf(const char *fmt, ...)
 int api_lib_fail(api_error *e, nmz_status s, const char *what);
 const char *api_error_name(const api_error *e);
 
+/* (2.3.0) Sizes of data past 2^31-1 (PROTOCOL §4.5, capability wide-sizes): a dimension, a count of rows, samples,
+ * elements, parameters, mini-batches or positions, an index. A client whose HELLO did not say "wide_sizes" (one
+ * before 2.3) cuts such a size to 32 bits, so none goes to it: each one an answer or an event carries is written
+ * with api_size (or api_size_item), which notes the first past 2^31-1 (or below -2^31) on this thread; the request
+ * that would send it to such a client is refused with payload_too_large instead (api_run, the streams; a
+ * subscription ends with it). Byte sizes of streams and files and times are not sizes of data: they are written as
+ * they are. */
+typedef struct size_note {
+    char key[40]; /* the size's name: its key ("" = none) */
+    long long v;
+} size_note;
+void api_size(nmzp_mw *w, const char *key, long long v);       /* key: v, noted */
+void api_size_item(nmzp_mw *w, const char *what, long long v); /* v, an array's item, noted as what */
+void api_size_seen(const char *what, long long v);            /* noted only (a size inside a text the answer carries) */
+void api_size_take(size_note *out);      /* the first size past 2^31-1 noted on this thread since the last take */
+void api_size_again(const size_note *n); /* a stored answer's or event's note, noted again where it goes now */
+/* the ints of a stored map (an encoded map an answer or event carries as it is: a model's description, a job's
+ * result, an event's data), noted as sizes; the members named in skip (NULL-terminated, or NULL), and what they
+ * hold, are not sizes of data (times, byte sizes, seeds, codes) */
+void api_size_scan(const void *mp, size_t n, const char *const *skip);
+/* models.parameters: a tensor's head in its stream (PROTOCOL §12.2): u32 layer and parameter, then rank, shape and
+ * columns kept as u32, or as u64 when wide (a dimension of 2^32 or more: the head's "wide": true) */
+void api_param_head(nmzp_buf *out, int wide, int layer, int param, int rank, const int64_t *shape, int64_t keep);
+/* (2.3.0) before a request of a client without wide_sizes changes anything: 0 = it may, else payload_too_large in e
+ * ("nothing was changed") when this thread noted a size past 2^31-1 for its answer, or net's description (net: the
+ * model to be stored; NULL: what was noted alone) has one. 0 on other threads and for other clients */
+int api_commit_check(nmz_net *net, api_error *e);
+/* models.survival's "n_keep": T numbers little-endian as int32, or as int64 when one is past the int32 range (*wide
+ * = 1: the answer's "wide": true); each noted (api_size_seen). malloc'd, NULL when out of memory */
+void *api_keep_bin(const int64_t *n, int64_t T, int *wide);
+/* the payload_too_large of a size noted (n->key set) for a client that did not say wide_sizes: -1 */
+int api_size_refuse(const size_note *n, api_error *e);
+
 /* --------------------------------------------------------------- auth */
 
 #define PERM_READ 1u
@@ -139,7 +172,7 @@ int settings_set_allowed(int level, const char *target, int k, const char *v, ch
 void settings_of_user(const char *user, int k, setting_value *out);
 void settings_of_project(const char *project, int k, setting_value *out);
 /* the limit enforced for a request in project by user: the stricter of both */
-long settings_int(const char *project, const char *user, int k);
+long long settings_int(const char *project, const char *user, int k);
 void settings_retention(const char *project, int k, retention *r);
 int retention_parse(const char *s, retention *r, char *err, size_t errn);
 void retention_text(const retention *r, char *out, size_t n);
@@ -368,19 +401,19 @@ int work_load(const char *path, nmz_net **out, api_error *e);
  * does not grow with the model (to describe it, to check an upload) */
 int work_load_structure(const char *path, nmz_net **out, api_error *e);
 /* load a dataset for a net (CSV inputs from the net, text with its vocabulary) */
-int work_data(nmz_net *net, const char *dataset, int limit, int header, int seq_len, nmz_dataset **out,
+int work_data(nmz_net *net, const char *dataset, int64_t limit, int header, int64_t seq_len, nmz_dataset **out,
               api_error *e);
 /* the same, with the request's choice of columns and windows (inputs,
  * targets, window: PROTOCOL §12.3) and inputs_only for predictions */
-int work_data_ex(nmz_net *net, const char *dataset, int limit, int header, int seq_len, const nmzp_val *sel,
+int work_data_ex(nmz_net *net, const char *dataset, int64_t limit, int header, int64_t seq_len, const nmzp_val *sel,
                  int inputs_only, nmz_dataset **out, api_error *e);
 /* A job's table dataset made ahead by another thread (a plan's next stage, while the stage before trains), as the
  * job's work_data_ex will make it, a lazy dataset's window scales computed too, and held: added to *list (the
  * library refuses one that does not fit in the memory available). n_inputs: the model's (when the request
  * chooses no columns). 0 = added. */
 typedef struct work_prepared work_prepared;
-int work_data_prepare(work_prepared **list, const char *project, int n_inputs,
-                      const char *dataset, int limit, int header, const nmzp_val *req, int inputs_only);
+int work_data_prepare(work_prepared **list, const char *project, int64_t n_inputs,
+                      const char *dataset, int64_t limit, int header, const nmzp_val *req, int inputs_only);
 void work_prepared_free(work_prepared *list);
 /* this thread runs job_id next: its work_data_ex takes the datasets of list (this thread's now) that match */
 void work_prepared_use(work_prepared *list, const char *job_id);
@@ -413,11 +446,11 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,
-                         int *window, api_error *e); /* *window: nmz_gen_window's, before the first piece */
+                         int64_t *window, api_error *e); /* *window: nmz_gen_window's, before the first piece */
 /* chat.turn: one answer of a chat session, each piece to on_text as it is produced; *reused: positions of the
  * prime taken from the session's cache, *cached: positions it holds after */
 int work_chat_turn(nmz_net *net, nmz_gen_session *gen, const nmzp_val *req, int (*on_text)(void *, const char *, size_t),
-                   void *arg, int *reused, int *cached, api_error *e);
+                   void *arg, int64_t *reused, int64_t *cached, api_error *e);
 
 /* chat.c: chat sessions (capability chat): a text model and its generation session kept for one connection, on
  * a device ("cpu", "cuda": chat_device) with a GPU driver (chat_driver, -1: the server's). chat_open takes the net
@@ -436,10 +469,11 @@ void chat_conn_closed(const char *conn);
 void chat_sweep(double now);
 
 /* the trace as JSON lines into out; *events, *truncated */
-int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, api_error *e);
+int work_trace(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int64_t *events, int *truncated, api_error *e);
 /* models.step: one training step on the request's sample, applied to net; the trace's lines into out when
  * "trace" is true; the step's numbers into w (a map's fields) */
-int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int *events, int *truncated, nmzp_mw *w, api_error *e);
+int work_step(nmz_net *net, const nmzp_val *req, nmzp_buf *out, int64_t *events, int *truncated, nmzp_mw *w,
+              api_error *e);
 /* trace and step as the program prints them ("view": its choices; "x", "t": the sample): the pass made here and
  * explained by the library (nmz_explain_trace), its lines into text; "loss", "step", "format", "size" into w */
 int work_explain(nmz_net *net, const nmzp_val *req, int apply, nmzp_buf *text, nmzp_mw *w, api_error *e);
@@ -522,6 +556,8 @@ typedef struct sub_sink {
     int (*ping)(void *ud);
     volatile int *abort;
     void *user;
+    int wide; /* (2.3.0) the client reads sizes past 2^31-1 (its HELLO's wide_sizes): else what carries one ends the
+               * subscription with payload_too_large (§4.5) */
 } sub_sink;
 int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, api_error *e);
 void jobs_sweep(long long now);
@@ -576,6 +612,7 @@ int conn_send_error(void *conn, uint32_t id, const api_error *e);
 uint32_t conn_max_out(void *conn); /* the largest payload the client takes */
 const char *conn_protocol(void *conn); /* the protocol version both sides speak on it ("1.1") */
 uint64_t conn_max_message_out(void *conn); /* the largest answer it takes as a stream of its map (§8.3); 0 = none */
+int conn_wide_sizes(void *conn); /* (2.3.0) its HELLO said "wide_sizes": true (PROTOCOL §4.5) */
 
 /* ---------------------------------------------------------------- the listener */
 

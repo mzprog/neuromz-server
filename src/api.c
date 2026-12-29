@@ -59,6 +59,107 @@ const char *api_error_name(const api_error *e) {
 
 #define CHUNK (256u * 1024u) /* DATA frames we send */
 
+/* ------------------------------------------- sizes past 2^31-1 (§4.5) */
+
+static NMZS_TLS size_note t_wide; /* the first size of data past 2^31-1 written on this thread since the last take */
+
+void api_size_seen(const char *what, long long v) {
+    if (t_wide.key[0] || (v <= NMZP_NARROW_MAX && v >= -NMZP_NARROW_MAX - 1)) return;
+    snprintf(t_wide.key, sizeof t_wide.key, "%s", what && *what ? what : "size");
+    t_wide.v = v;
+}
+
+void api_size(nmzp_mw *w, const char *key, long long v) {
+    nmzp_mw_kint(w, key, v);
+    api_size_seen(key, v);
+}
+
+void api_size_item(nmzp_mw *w, const char *what, long long v) {
+    nmzp_mw_int(w, v);
+    api_size_seen(what, v);
+}
+
+void api_size_take(size_note *out) {
+    if (out) *out = t_wide;
+    memset(&t_wide, 0, sizeof t_wide);
+}
+
+void api_size_again(const size_note *n) {
+    if (n && n->key[0]) api_size_seen(n->key, n->v);
+}
+
+static void scan_val(const nmzp_val *v, const char *key, const char *const *skip) {
+    size_t i;
+    if (!v || t_wide.key[0]) return;
+    for (i = 0; skip && key && skip[i]; i++)
+        if (!strcmp(key, skip[i])) return; /* (and what it holds) */
+    if (v->type == NMZP_INT) api_size_seen(key, v->i);
+    else if (v->type == NMZP_ARRAY || v->type == NMZP_MAP)
+        for (i = 0; i < v->n; i++) scan_val(v->items[i], v->type == NMZP_MAP ? v->items[i]->key : key, skip);
+}
+
+void api_size_scan(const void *mp, size_t n, const char *const *skip) {
+    char err[64];
+    nmzp_val *v;
+    if (!mp || !n || t_wide.key[0]) return;
+    if ((v = nmzp_decode(mp, n, err, sizeof err)) != NULL) {
+        scan_val(v, NULL, skip);
+        nmzp_val_free(v);
+    }
+}
+
+int api_size_refuse(const size_note *n, api_error *e) {
+    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
+                    "the answer's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read (its "
+                    "HELLO did not say wide_sizes): it needs a newer NeuroMZ (2.3 or later)",
+                    n->key, n->v);
+}
+
+/* (2.3.0) a request that changes something, from a client without wide_sizes: what it would make is checked
+ * before anything changes (api_commit_check), so that a refused request leaves the server as it was */
+static NMZS_TLS int t_narrow;
+
+static int refuse_change(const char *whose, api_error *e) {
+    size_note n;
+    api_size_take(&n);
+    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
+                    "the %s's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read (its HELLO "
+                    "did not say wide_sizes): nothing was changed; it needs a newer NeuroMZ (2.3 or later)",
+                    whose, n.key, n.v);
+}
+
+int api_commit_check(nmz_net *net, api_error *e) {
+    if (!t_narrow) return 0;
+    if (net && !t_wide.key[0]) { /* the description the answer will carry, noted */
+        nmzp_buf b;
+        nmzp_mw w;
+        nmzp_buf_init(&b);
+        nmzp_mw_init(&w, &b);
+        nmzp_mw_map(&w);
+        work_describe(net, 1, &w);
+        nmzp_mw_end_map(&w);
+        nmzp_buf_free(&b);
+    }
+    return t_wide.key[0] ? refuse_change("answer", e) : 0;
+}
+
+/* a request's numbers that are not sizes of data (§4.5): bytes, offsets, seeds, times, ids of events, settings'
+ * values (MiB, counts of jobs), and what a job's own state holds */
+static const char *const k_request_not_sizes[] = {
+    "size",       "offset",  "request_size",       "max_message",   "max_frame", "seed",    "noise_seed",
+    "older_than", "after",   "checkpoint_minutes", "expires_hours", "iterations", "value",  "version",
+    "created",    "started", "finished",           "seeds",         "attempt",   "code",    "times",
+    NULL};
+
+/* what this request's thread noted: 0 = it may go to the client (none, or the client reads them whole), -1 = e
+ * says why not */
+static int size_check(const request *rq, api_error *e) {
+    size_note n;
+    api_size_take(&n);
+    if (!n.key[0] || conn_wide_sizes(rq->conn)) return 0;
+    return api_size_refuse(&n, e);
+}
+
 /* ------------------------------------------------------- the helpers */
 
 static int name_arg(const request *rq, const char *key, const char *what, const char **out, api_error *e) {
@@ -146,6 +247,10 @@ static int send_file_stream(request *rq, const nmzp_buf *head, FILE *f, long lon
     long long sent = 0;
     int r;
     if (!buf) return api_fail(e, NMZP_E_INTERNAL, "out of memory"), 1;
+    if (size_check(rq, e)) { /* the head's sizes (§4.5) */
+        free(buf);
+        return 1;
+    }
     if (plat_fseek64(f, offset)) {
         free(buf);
         return api_fail(e, NMZP_E_INTERNAL, "cannot read the model file"), 1;
@@ -223,6 +328,7 @@ static int send_stream(request *rq, const nmzp_buf *head, const void *data, size
     nmzp_buf end;
     nmzp_mw w;
     int r;
+    if (size_check(rq, e)) return 1; /* the head's sizes, and the stream's (§4.5) */
     if (conn_send(rq->conn, NMZP_RESPONSE, NMZP_MORE, rq->id, head->data, head->len)) return -1;
     while (off < n) {
         size_t k = n - off < chunk ? n - off : chunk;
@@ -368,6 +474,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "class-match");     /* 2.2: class labels matched by name to the model's classes */
     nmzp_mw_str(w, "checkpoint-batches"); /* 2.3: jobs.train "checkpoint_batches"; a checkpoint holds its job's position */
     nmzp_mw_str(w, "plan-pause-failed");  /* 2.3: a training job that fails with training jobs behind it is paused */
+    nmzp_mw_str(w, "wide-sizes"); /* 2.3: sizes of data past 2^31-1 read whole, and sent to a HELLO with wide_sizes */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -780,6 +887,22 @@ static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
     return 0;
 }
 
+/* (2.3.0) a model as the answer to a change of it carries it (its short description), for a client without
+ * wide_sizes: checked before the change */
+static int model_fits(const char *proj, const char *name, api_error *e) {
+    nmzp_buf b;
+    nmzp_mw w;
+    api_error ignored;
+    if (!t_narrow) return 0;
+    memset(&ignored, 0, sizeof ignored);
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    (void)store_model_json(proj, name, 0, &w, &ignored); /* (no such model: the change says so itself) */
+    nmzp_buf_free(&b);
+    api_error_clear(&ignored);
+    return api_commit_check(NULL, e);
+}
+
 /* models.rename: a model and every saved version of it (NAME@LABEL: NEW@LABEL), stored where "save" says (the
  * server's default without it); refused while a job uses any of them, and when a model of a new name exists */
 static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
@@ -795,6 +918,7 @@ static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
     if (jobs_using_model(proj, name, 1, job, sizeof job))
         return api_fail(e, NMZP_E_CONFLICT, "job %s uses %s or one of its saved versions: cancel it or wait for it to end",
                         job, name);
+    if (model_fits(proj, name, e)) return -1;
     nmzp_mw_map(w);
     nmzp_mw_key(w, "renamed");
     if (store_rename_model(proj, name, to, &rq->u, save, w, e)) return -1;
@@ -964,7 +1088,43 @@ static int op_download(request *rq, api_error *e) {
  * (a remote `show weights`, `show filters`): "layers" (0-based indices; absent = every layer), "max_columns"
  * (0 or absent = every column; else the first N of each row, a row being the last dimension). The stream: per
  * tensor, u32 layer, u32 parameter, u32 rank, rank x u32 shape, u32 columns kept, then rows x columns float32,
- * all little-endian; the head says "tensors" and "max_columns". */
+ * all little-endian; the head says "tensors" and "max_columns". (2.3.0) A dimension of 2^32 or more: rank, shape
+ * and columns kept are u64 instead, and the head says "wide": true (PROTOCOL §12.2), for a client with wide_sizes;
+ * one past 2^31-1 is refused to a client without (§4.5), which reads them as int32 */
+void *api_keep_bin(const int64_t *n, int64_t T, int *wide) {
+    unsigned char *b;
+    int64_t i;
+    int k, w = 0;
+    for (i = 0; i < T; i++) {
+        w |= n[i] > INT32_MAX || n[i] < INT32_MIN;
+        api_size_seen("n_keep", n[i]);
+    }
+    if (!(b = malloc((size_t)T * (w ? 8 : 4) + 1))) return NULL;
+    for (i = 0; i < T; i++) {
+        uint64_t u = (uint64_t)n[i];
+        for (k = 0; k < (w ? 8 : 4); k++) b[(size_t)i * (w ? 8 : 4) + (size_t)k] = (unsigned char)(u >> (8 * k));
+    }
+    *wide = w;
+    return b;
+}
+
+void api_param_head(nmzp_buf *out, int wide, int layer, int param, int rank, const int64_t *shape, int64_t keep) {
+    unsigned char b[8];
+    int d, k;
+#define PUT(x, n)                                                                                                      \
+    do {                                                                                                               \
+        uint64_t u_ = (uint64_t)(x);                                                                                   \
+        for (k = 0; k < (n); k++) b[k] = (unsigned char)(u_ >> (8 * k));                                               \
+        nmzp_buf_add(out, b, (size_t)(n));                                                                             \
+    } while (0)
+    PUT(layer, 4);
+    PUT(param, 4);
+    PUT(rank, wide ? 8 : 4);
+    for (d = 0; d < rank; d++) PUT(shape[d], wide ? 8 : 4);
+    PUT(keep, wide ? 8 : 4);
+#undef PUT
+}
+
 static int op_parameters(request *rq, api_error *e) {
     char path[CFG_PATH], storage[8] = "", proj[65];
     long version = 0;
@@ -974,11 +1134,11 @@ static int op_parameters(request *rq, api_error *e) {
     nmz_net *net = NULL;
     nmzp_buf out, head;
     nmzp_mw w;
-    int i, j, d, nl, tensors = 0, r;
+    int i, j, d, nl, tensors = 0, r, wide = 0;
     char *want = NULL;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e)) return 1;
     mv = nmzp_get(rq->args, "max_columns");
-    if (!nmzp_is_nil(mv) && (!nmzp_int(mv, &maxc) || maxc < 0 || maxc > 1000000000))
+    if (!nmzp_is_nil(mv) && (!nmzp_int(mv, &maxc) || maxc < 0)) /* (2.3.0: any; it was at most 10^9) */
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"max_columns\" is an integer >= 0 (0 = every column)"), 1;
     if (store_model_file(proj, name, path, sizeof path, &version, storage, e) || work_load(path, &net, e)) return 1;
     nl = nmz_net_layer_count(net);
@@ -1003,39 +1163,40 @@ static int op_parameters(request *rq, api_error *e) {
             want[li] = 1;
         }
     }
+    /* (2.3.0) the layout: u32 when every number fits, else u64 for rank, shape and columns kept ("wide": true), to
+     * a client that reads sizes past 2^31-1 whole; to another one, refused before anything is made (§4.5) */
+    for (i = 0; i < nl; i++) {
+        nmz_layer *l = nmz_net_layer(net, i);
+        for (j = 0; want[i] && j < nmz_layer_param_count(l); j++) {
+            const nmz_tensor *t = nmz_layer_param_value(l, j);
+            for (d = 0; d < t->rank; d++) {
+                wide |= (uint64_t)t->shape[d] > UINT32_MAX;
+                api_size_seen("shape", t->shape[d]); /* (columns kept: at most the last one) */
+            }
+        }
+    }
+    if (size_check(rq, e)) goto done_err;
     nmzp_buf_init(&out);
     for (i = 0; i < nl; i++) {
         nmz_layer *l = nmz_net_layer(net, i);
         if (!want[i]) continue;
         for (j = 0; j < nmz_layer_param_count(l); j++) {
             const nmz_tensor *t = nmz_layer_param_value(l, j);
-            size_t rows, cols, keep, rr, c;
+            size_t rows, cols, keep, rr;
             const float *v = t->data;
-            unsigned char b[4];
             cols = t->rank ? (size_t)t->shape[t->rank - 1] : 1;
-            rows = cols ? t->size / cols : 0;
-            keep = maxc > 0 && (size_t)maxc < cols ? (size_t)maxc : cols;
-#define PUT_U32(x)                                                                                                     \
-    do {                                                                                                               \
-        uint32_t u_ = (uint32_t)(x);                                                                                   \
-        b[0] = (unsigned char)u_;                                                                                      \
-        b[1] = (unsigned char)(u_ >> 8);                                                                               \
-        b[2] = (unsigned char)(u_ >> 16);                                                                              \
-        b[3] = (unsigned char)(u_ >> 24);                                                                              \
-        nmzp_buf_add(&out, b, 4);                                                                                      \
-    } while (0)
-            PUT_U32(i);
-            PUT_U32(j);
-            PUT_U32(t->rank);
-            for (d = 0; d < t->rank; d++) PUT_U32(t->shape[d]);
-            PUT_U32(keep);
-            for (rr = 0; rr < rows; rr++)
-                for (c = 0; c < keep; c++) {
-                    uint32_t u;
-                    memcpy(&u, &v[rr * cols + c], 4);
-                    PUT_U32(u);
+            rows = cols ? (size_t)t->size / cols : 0;
+            keep = maxc > 0 && (uint64_t)maxc < (uint64_t)cols ? (size_t)maxc : cols;
+            api_param_head(&out, wide, i, j, t->rank, t->shape, (int64_t)keep);
+            for (rr = 0; rr < rows && !out.oom; rr++) { /* little-endian float32, in pieces */
+                unsigned char le[4096];
+                size_t c, n;
+                for (c = 0; c < keep; c += n) {
+                    n = keep - c < sizeof le / 4 ? keep - c : sizeof le / 4;
+                    nmzp_f32_write(v + rr * cols + c, n, le);
+                    nmzp_buf_add(&out, le, n * 4);
                 }
-#undef PUT_U32
+            }
             tensors++;
         }
     }
@@ -1052,6 +1213,7 @@ static int op_parameters(request *rq, api_error *e) {
     if (version > 0) nmzp_mw_kint(&w, "version", version);
     nmzp_mw_kint(&w, "tensors", tensors);
     nmzp_mw_kint(&w, "max_columns", maxc);
+    if (wide) nmzp_mw_kbool(&w, "wide", 1); /* (2.3.0) u64 rank, shape and columns kept */
     nmzp_mw_kint(&w, "size", (long long)out.len);
     nmzp_mw_end_map(&w);
     r = send_stream(rq, &head, out.data, out.len, e);
@@ -1120,22 +1282,33 @@ typedef struct gen_stream {
     int started, gone;
     char used[8];
     const mcache_ref *ref;
-    int chat, reused, cached; /* a chat turn: END says what the session's cache gave and holds */
-    int window;               /* the window the text slides past (nmz_gen_window), in the head; 0 none */
+    int chat;                /* a chat turn: END says what the session's cache gave and holds */
+    int64_t reused, cached;  /* (2.3.0: sizes, 64-bit) */
+    int64_t window;          /* the window the text slides past (nmz_gen_window), in the head; 0 none */
+    int refused;             /* the head carried a size a client without wide_sizes cannot read (§4.5) */
+    size_note note;
 } gen_stream;
 
+/* the head (1 when it was not sent: the connection is gone, or refused when gs->refused) */
 static int gen_head(gen_stream *gs) {
     nmzp_buf head;
     nmzp_mw w;
     int r;
+    api_size_take(NULL); /* (what the generation noted before its first piece is not the head's) */
     nmzp_buf_init(&head);
     nmzp_mw_init(&w, &head);
     nmzp_mw_map(&w);
     nmzp_mw_kstr(&w, "kind", "text");
     nmzp_mw_kstr(&w, "device", gs->used);
-    if (gs->window) nmzp_mw_kint(&w, "window", gs->window);
+    if (gs->window) api_size(&w, "window", gs->window);
     if (gs->ref) cache_fields(&w, gs->ref);
     nmzp_mw_end_map(&w);
+    api_size_take(&gs->note);
+    if (gs->note.key[0] && !conn_wide_sizes(gs->rq->conn)) {
+        nmzp_buf_free(&head);
+        gs->refused = 1;
+        return 1;
+    }
     r = conn_send(gs->rq->conn, NMZP_RESPONSE, NMZP_MORE, gs->rq->id, head.data, head.len);
     nmzp_buf_free(&head);
     gs->started = 1;
@@ -1144,9 +1317,9 @@ static int gen_head(gen_stream *gs) {
 
 static int gen_piece(void *arg, const char *p, size_t n) {
     gen_stream *gs = (gen_stream *)arg;
-    if (gs->rq->abort) return 1; /* the client stopped listening: the generation ends */
+    if (gs->rq->abort || gs->refused) return 1; /* the client stopped listening: the generation ends */
     if (!gs->started && gen_head(gs)) {
-        gs->gone = 1;
+        if (!gs->refused) gs->gone = 1;
         return 1;
     }
     if (n && conn_send(gs->rq->conn, NMZP_DATA, NMZP_MORE, gs->rq->id, p, n)) {
@@ -1167,9 +1340,15 @@ static int gen_finish(gen_stream *gs, int failed, api_error *e) {
     nmzp_mw w;
     int r;
     if (gs->gone) return -1; /* the connection is gone: nothing more can be sent */
+    if (gs->refused) { /* its head would carry a size this client cannot read (§4.5): refused, before any text */
+        return api_size_refuse(&gs->note, e), 1;
+    }
     if (rq->abort) api_fail(e, NMZP_E_CANCELLED, "the generation was aborted");
     if (failed || rq->abort) return 1; /* the ERROR ends the stream, after its head too (§7.4): the client reads to it */
-    if (!gs->started && gen_head(gs)) return -1;
+    if (!gs->started && gen_head(gs)) {
+        if (gs->refused) return api_size_refuse(&gs->note, e), 1;
+        return -1;
+    }
     nmzp_sha256_final(&gs->sha, digest);
     nmzp_buf_init(&end);
     nmzp_mw_init(&w, &end);
@@ -1177,10 +1356,18 @@ static int gen_finish(gen_stream *gs, int failed, api_error *e) {
     nmzp_mw_kint(&w, "size", (long long)gs->size);
     nmzp_mw_kbin(&w, "sha256", digest, 32);
     if (gs->chat) {
-        nmzp_mw_kint(&w, "reused", gs->reused);
-        nmzp_mw_kint(&w, "cached", gs->cached);
+        api_size(&w, "reused", gs->reused);
+        api_size(&w, "cached", gs->cached);
     }
     nmzp_mw_end_map(&w);
+    {
+        size_note n;
+        api_size_take(&n);
+        if (n.key[0] && !conn_wide_sizes(rq->conn)) { /* the ERROR ends the stream instead of END (§4.5) */
+            nmzp_buf_free(&end);
+            return api_size_refuse(&n, e), 1;
+        }
+    }
     r = conn_send(rq->conn, NMZP_END, 0, rq->id, end.data, end.len) ? -1 : 0;
     nmzp_buf_free(&end);
     return r;
@@ -1297,7 +1484,8 @@ static int op_trace(request *rq, api_error *e) {
     nmzp_mw w;
     const char *name, *device = nmzp_get_str(rq->args, "device");
     char proj[65];
-    int events = 0, truncated = 0, r = 1;
+    int64_t events = 0;
+    int truncated = 0, r = 1;
     if (!g_srv.cfg.trace_enabled)
         return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)"), 1;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
@@ -1325,7 +1513,7 @@ static int op_trace(request *rq, api_error *e) {
         work_device_done();
         nmzp_mw_init(&w, &head);
         nmzp_mw_map(&w);
-        nmzp_mw_kint(&w, "events", events);
+        api_size(&w, "events", events);
         nmzp_mw_kbool(&w, "truncated", truncated);
         nmzp_mw_kstr(&w, "format", "jsonl");
         nmzp_mw_kint(&w, "size", (long long)lines.len);
@@ -1349,13 +1537,13 @@ static int op_trace(request *rq, api_error *e) {
 
 #define INSPECT_AUTO_CHARS 2000 /* without a text: at most this much of the training data */
 
-static int inspect_text(request *rq, const char *proj, const char *name, long default_chars, char **text, size_t *len,
+static int inspect_text(request *rq, const char *proj, const char *name, int64_t default_chars, char **text, size_t *len,
                         char *source, size_t sn, api_error *e) {
     const nmzp_val *tv = nmzp_get(rq->args, "text");
     char job[24], set[65], path[CFG_PATH], format[16];
     long long from = 0, chars = 0;
     size_t i, start, end, n = 0;
-    long c = 0;
+    int64_t c = 0;
     char *all;
     *text = NULL;
     source[0] = '\0';
@@ -1415,14 +1603,14 @@ static void gates_mp(const nmz_gate_stats *g, nmzp_mw *w) {
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "layer", a->layer);
         nmzp_mw_kbool(w, "lstm", a->lstm);
-        nmzp_mw_kint(w, "units", a->units);
-        nmzp_mw_kint(w, "steps", a->steps);
+        api_size(w, "units", a->units);
+        api_size(w, "steps", a->steps);
         floats(w, "sums", a->unit_sum, (size_t)4 * (size_t)a->units);
         nmzp_mw_key(w, "hist");
         nmzp_mw_arr(w);
         for (k = 0; k < 4; k++) {
             nmzp_mw_arr(w);
-            for (b = 0; b < 4; b++) nmzp_mw_int(w, a->hist[k][b]);
+            for (b = 0; b < 4; b++) api_size_item(w, "hist", a->hist[k][b]);
             nmzp_mw_end_arr(w);
         }
         nmzp_mw_end_arr(w);
@@ -1432,8 +1620,8 @@ static void gates_mp(const nmz_gate_stats *g, nmzp_mw *w) {
 }
 
 static void attention_mp(const nmz_attn_stats *s, const int *ids, nmzp_mw *w) {
-    int i;
-    nmzp_mw_kint(w, "window", s->window);
+    int64_t i;
+    api_size(w, "window", s->window);
     nmzp_mw_kint(w, "heads", s->heads);
     nmzp_mw_key(w, "ids"); /* the first window's: the heatmap's axes */
     nmzp_mw_arr(w);
@@ -1453,7 +1641,7 @@ static void attention_mp(const nmz_attn_stats *s, const int *ids, nmzp_mw *w) {
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "layer", a->layer);
         nmzp_mw_kint(w, "heads", a->heads);
-        nmzp_mw_kint(w, "queries", a->queries);
+        api_size(w, "queries", a->queries);
         floats(w, "mass", a->mass, hp);
         floats(w, "base", a->base, hp);
         floats(w, "entropy", a->entropy, (size_t)a->heads);
@@ -1470,7 +1658,8 @@ static int inspect(request *rq, int attention, nmzp_mw *w, api_error *e) {
     nmz_net *net = NULL;
     char *text = NULL;
     size_t len = 0;
-    int *ids = NULL, n = 0, r = -1, i, layer = -1;
+    int *ids = NULL, r = -1, i, layer = -1;
+    int64_t n = 0;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e))
         return -1;
@@ -1489,7 +1678,7 @@ static int inspect(request *rq, int attention, nmzp_mw *w, api_error *e) {
         goto done;
     }
     nmzp_mw_map(w);
-    nmzp_mw_kint(w, nmz_net_unit_name(net, 1), n); /* the text's length in the model's units: "characters", "tokens" */
+    api_size(w, nmz_net_unit_name(net, 1), n); /* the text's length in the model's units: "characters", "tokens" */
     nmzp_mw_kstr(w, "dataset", source[0] ? source : NULL); /* the training data's, when no text was sent */
     nmzp_mw_kstr(w, "device", used);
     if (attention) {
@@ -1529,7 +1718,7 @@ out:
 /* models.survival (capability trace-views): a comparison's numbers for one model, computed here: "ids" the
  * text (the program's encoding, a bin of int32, at least 3), "layer" the recurrent layer from 1: how much of the
  * last prediction's loss gradient reaches each step (nmz_net_survival), each a bin of one number per step */
-static void doubles_or_nil(nmzp_mw *w, const char *k, const double *v, int n) {
+static void doubles_or_nil(nmzp_mw *w, const char *k, const double *v, int64_t n) {
     nmzp_mw_key(w, k);
     if (v) nmzp_mw_f64(w, v, (size_t)n);
     else nmzp_mw_nil(w);
@@ -1545,43 +1734,53 @@ static int op_survival(request *rq, nmzp_mw *w, api_error *e) {
     nmz_survival sv;
     double loss = 0;
     int32_t *ids = NULL;
-    int r = -1, i, n = (int)(ni / 4);
+    void *keep = NULL;
+    int r = -1, wide = 0;
+    int64_t i, n = (int64_t)(ni / 4);
     nmz_status s;
     memset(&sv, 0, sizeof sv);
     if (!g_srv.cfg.trace_enabled) return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)");
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         store_model_file(proj, name, path, sizeof path, NULL, NULL, e) || work_gpu_driver(rq->args, e))
         return -1;
-    if (!ib || ni % 4 || ni / 4 < 3 || ni / 4 > (size_t)INT_MAX ||
-        (!nmzp_is_nil(nmzp_get(rq->args, "layer")) && (!nmzp_get_int(rq->args, "layer", &layer) || layer < 1)))
+    /* (2.3.0) any number of ids: they were at most an int's; "layer" is a layer's number (an int) */
+    if (!ib || ni % 4 || ni / 4 < 3 ||
+        (!nmzp_is_nil(nmzp_get(rq->args, "layer")) && (!nmzp_get_int(rq->args, "layer", &layer) || layer < 1 || layer > INT_MAX)))
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is the text's ids (a bin of int32, at least 3) and \"layer\" "
                                                "an int from 1");
-    if (!(ids = malloc(ni))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %d ids", n);
+    if (!(ids = malloc(ni))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " ids", n);
     nmzp_i32_read(ib, (size_t)n, ids);
     if (work_device(device, used, sizeof used, e)) goto out;
     if (work_load(path, &net, e)) goto done;
     for (i = 0; i < n; i++)
         if (ids[i] < 0 || ids[i] >= nmz_net_unit_count(net)) {
-            api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\"[%d] is not an id of the model's vocabulary or tokenizer", i);
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\"[%" PRId64 "] is not an id of the model's vocabulary or tokenizer", i);
             goto done;
         }
     if ((s = nmz_net_survival(net, ids, n - 1, (int)layer, &sv, &loss)) != NMZ_OK) {
         api_lib_fail(e, s, "compare");
         goto done;
     }
+    /* the units kept at each step, as the answer's bin (i32): each at most the layer's units. (2.3.0) One past
+     * 2^31-1: a bin (i64) and "wide": true, for a client with wide_sizes; refused to another one (§4.5) */
+    if (sv.n_keep && !(keep = api_keep_bin(sv.n_keep, sv.T, &wide))) {
+        api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        goto done;
+    }
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "kind", sv.kind);
     nmzp_mw_kint(w, "layer", sv.layer);
-    nmzp_mw_kint(w, "steps", sv.T);
-    nmzp_mw_kint(w, "units", sv.units);
+    api_size(w, "steps", sv.T);
+    api_size(w, "units", sv.units);
     nmzp_mw_kfloat(w, "loss", loss);
     doubles_or_nil(w, "h", sv.h, sv.T);
     doubles_or_nil(w, "c", sv.c, sv.T);
     doubles_or_nil(w, "gate_prod", sv.gate_prod, sv.T);
     doubles_or_nil(w, "x", sv.x, sv.T);
     nmzp_mw_key(w, "n_keep");
-    if (sv.n_keep) nmzp_mw_i32(w, sv.n_keep, (size_t)sv.T);
+    if (keep) nmzp_mw_bin(w, keep, (size_t)sv.T * (wide ? 8 : 4));
     else nmzp_mw_nil(w);
+    if (wide) nmzp_mw_kbool(w, "wide", 1); /* (2.3.0) n_keep is a bin (i64) */
     nmzp_mw_kstr(w, "device", used);
     nmzp_mw_end_map(w);
     r = 0;
@@ -1591,6 +1790,7 @@ out:
     nmz_survival_free(&sv);
     nmz_net_free(net);
     free(ids);
+    free(keep);
     return r;
 }
 
@@ -1626,7 +1826,8 @@ static int op_step(request *rq, api_error *e) {
     nmzp_mw w;
     const char *name, *device = nmzp_get_str(rq->args, "device");
     long version = 0;
-    int events = 0, truncated = 0, r = 1, want_trace = 0;
+    int64_t events = 0;
+    int truncated = 0, r = 1, want_trace = 0;
     nmzp_get_bool(rq->args, "trace", &want_trace);
     if ((want_trace || nmzp_get(rq->args, "view")) && !g_srv.cfg.trace_enabled)
         return api_fail(e, NMZP_E_FORBIDDEN, "traces are disabled on this server ([trace] enabled = false)"), 1;
@@ -1644,10 +1845,11 @@ static int op_step(request *rq, api_error *e) {
         !(nmzp_get(rq->args, "view") ? work_explain(net, rq->args, 1, &lines, &w, e)
                                     : work_step(net, rq->args, &lines, &events, &truncated, &w, e))) {
         work_device_done();
+        if (!nmzp_get(rq->args, "view")) api_size_seen("events", events); /* (the head's, checked as it is put) */
         if (store_put_model(proj, name, &rq->u, storage, net, 3, claim, NULL, NULL, e)) goto out;
         nmzp_mw_kint(&w, "version", version);
         if (!nmzp_get(rq->args, "view")) { /* (the view's head has its format and size) */
-            nmzp_mw_kint(&w, "events", events);
+            api_size(&w, "events", events);
             nmzp_mw_kbool(&w, "truncated", truncated);
             nmzp_mw_kstr(&w, "format", "jsonl");
             nmzp_mw_kint(&w, "size", (long long)lines.len);
@@ -1774,9 +1976,10 @@ static int set_generation(nmz_net *net, const nmzp_val *a, api_error *e) {
         (!nmzp_is_nil(ca) && nmz_net_set_chat_agent(net, *nmzp_str(ca) ? nmzp_str(ca) : NULL) != NMZ_OK))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
     if (!nmzp_is_nil(nmzp_get(a, "length"))) {
-        if (!nmzp_get_num(a, "length", &d) || d != (double)(long)d || d < 0 || d > 100000000)
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"length\" is an integer 0 .. 100000000 (0: none)");
-        nmz_net_set_gen_length(net, (int)d);
+        /* (2.3.0) any whole length (a double's exact integers): it was at most 100 000 000 */
+        if (!nmzp_get_num(a, "length", &d) || !(d >= 0) || d > 9007199254740992.0 || d != (double)(int64_t)d)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"length\" is an integer 0 or more (0: none)");
+        nmz_net_set_gen_length(net, (int64_t)d);
     }
     if (!nmzp_is_nil(nmzp_get(a, "temperature"))) {
         if (!nmzp_get_num(a, "temperature", &d) || !(d >= 0) || d > 1000)
@@ -1851,6 +2054,7 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
             /* the message */
         } else {
             o = *nmz_net_train_config(net);
+            if (gen) api_size_seen("length", nmz_net_gen_length(net)); /* (the answer's, checked as it is put) */
             if (!store_put_model(proj, name, &rq->u, storage, net, 3, claim, NULL, NULL, e)) {
                 cfg = work_train_describe(&o);
                 nmzp_mw_map(w);
@@ -1862,7 +2066,7 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
                     if (gen) {
                         nmzp_mw_key(w, "generate");
                         nmzp_mw_map(w);
-                        nmzp_mw_kint(w, "length", nmz_net_gen_length(net));
+                        api_size(w, "length", nmz_net_gen_length(net));
                         nmzp_mw_kfloat(w, "temperature", nmz_net_gen_temperature(net) > 0 ? nmz_net_gen_temperature(net)
                                                                                           : NMZ_GEN_TEMPERATURE);
                         nmzp_mw_kstr(w, "end", nmz_net_gen_end(net) ? nmz_net_gen_end(net) : "");
@@ -1944,7 +2148,8 @@ static int op_derive_dataset(request *rq, nmzp_mw *w, api_error *e) {
         api_fail(e, NMZP_E_INTERNAL, "out of memory");
         goto done;
     }
-    nmzp_mw_kint(w, "rows", rows);
+    api_size(w, "rows", rows);
+    if (api_commit_check(NULL, e)) goto done; /* (2.3.0) before it is stored */
     nmzp_mw_kstr(w, "from", from);
     nmzp_mw_key(w, "dataset");
     if (upload_temp_path(proj, rq->u.name, tmp, sizeof tmp) || plat_write_file(tmp, out.data, out.len)) {
@@ -2225,6 +2430,7 @@ static int op_import(request *rq, nmzp_mw *w, api_error *e) {
         free(msg);
         goto out;
     }
+    api_size_seen("context", nmz_net_context_length(net)); /* (the answer's, checked as it is put) */
     if (store_put_model(proj, name, &rq->u, save, net, overwrite ? 1 : 0, NULL, NULL, &created, e)) goto out;
     nmzp_mw_map(w);
     nmzp_mw_key(w, "model");
@@ -2232,8 +2438,8 @@ static int op_import(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kstr(w, "format", rep.format);
     nmzp_mw_kstr(w, "architecture", rep.architecture);
     if (rep.dequantised[0]) nmzp_mw_kstr(w, "dequantised", rep.dequantised);
-    nmzp_mw_kint(w, "params", (long long)nmz_net_param_count(net));
-    nmzp_mw_kint(w, "context", nmz_net_context_length(net));
+    api_size(w, "params", nmz_net_param_count(net));
+    api_size(w, "context", nmz_net_context_length(net));
     nmzp_mw_kbool(w, "created", created);
     nmzp_mw_end_map(w);
     r = 0;
@@ -2296,7 +2502,7 @@ static int op_storage_usage(request *rq, nmzp_mw *w, api_error *e) {
     settings_of_user(who, SET_QUOTA_MB, &q);
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "user", who);
-    nmzp_mw_kint(w, "quota_mb", atol(q.value)); /* 0 = no quota: the disk */
+    nmzp_mw_kint(w, "quota_mb", atoll(q.value)); /* 0 = no quota: the disk */
     nmzp_mw_kint(w, "used", store_use_total(&u));
     nmzp_mw_kint(w, "models", u.models + u.client_models); /* every version; client models among them */
     nmzp_mw_kint(w, "client_models", u.client_models);
@@ -2402,14 +2608,30 @@ static int op_status(request *rq, nmzp_mw *w, api_error *e) {
     return job_id(rq, &id, e) || flag_arg(rq, "history", &history, e) || jobs_json(id, history, &rq->u, w, e) ? -1 : 0;
 }
 
+/* (2.3.0) a job that the answer to a change of it carries, for a client without wide_sizes: its sizes as they are
+ * now, checked before it changes (a retry's, from the start, can only be smaller) */
+static int job_fits(const request *rq, const char *id, api_error *e) {
+    nmzp_buf b;
+    nmzp_mw w;
+    api_error ignored;
+    if (!t_narrow) return 0;
+    memset(&ignored, 0, sizeof ignored);
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    (void)jobs_json(id, 0, &rq->u, &w, &ignored); /* (no such job: the change says so itself) */
+    nmzp_buf_free(&b);
+    api_error_clear(&ignored);
+    return api_commit_check(NULL, e);
+}
+
 static int op_pause(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
-    return job_id(rq, &id, e) || jobs_pause(id, 1, &rq->u, w, e) ? -1 : 0;
+    return job_id(rq, &id, e) || job_fits(rq, id, e) || jobs_pause(id, 1, &rq->u, w, e) ? -1 : 0;
 }
 
 static int op_resume(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
-    return job_id(rq, &id, e) || jobs_pause(id, 0, &rq->u, w, e) ? -1 : 0;
+    return job_id(rq, &id, e) || job_fits(rq, id, e) || jobs_pause(id, 0, &rq->u, w, e) ? -1 : 0;
 }
 
 static int op_move(request *rq, nmzp_mw *w, api_error *e) {
@@ -2418,12 +2640,12 @@ static int op_move(request *rq, nmzp_mw *w, api_error *e) {
     if (job_id(rq, &id, e) || flag_arg(rq, "first", &first, e)) return -1;
     if (!before == !first)
         return api_fail(e, NMZP_E_BAD_REQUEST, "jobs.move takes \"before\" (a job id) or \"first\": true, one of them");
-    return jobs_move(id, before, &rq->u, w, e) ? -1 : 0;
+    return job_fits(rq, id, e) || jobs_move(id, before, &rq->u, w, e) ? -1 : 0;
 }
 
 static int op_retry(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
-    return job_id(rq, &id, e) || jobs_retry(id, &rq->u, w, e) ? -1 : 0;
+    return job_id(rq, &id, e) || job_fits(rq, id, e) || jobs_retry(id, &rq->u, w, e) ? -1 : 0;
 }
 
 /* ----------------------------------------------------------- batches */
@@ -2488,7 +2710,7 @@ static int op_batches_list(request *rq, nmzp_mw *w, api_error *e) {
 
 static int op_cancel(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
-    return job_id(rq, &id, e) || jobs_cancel(id, &rq->u, w, e) ? -1 : 0;
+    return job_id(rq, &id, e) || job_fits(rq, id, e) || jobs_cancel(id, &rq->u, w, e) ? -1 : 0;
 }
 
 static int sub_send(void *ud, int type, int flags, const void *p, size_t n) {
@@ -2512,6 +2734,7 @@ static int op_subscribe(request *rq, api_error *e) {
     s.ping = sub_ping;
     s.abort = &rq->abort;
     s.user = rq;
+    s.wide = conn_wide_sizes(rq->conn);
     return jobs_subscribe(id, after, &rq->u, &s, e);
 }
 
@@ -2556,26 +2779,27 @@ typedef int (*stream_fn)(request *rq, api_error *e); /* 0 = its last frame went 
 
 enum {
     OP_UPLOAD = 1,   /* takes a stream (§8.1) */
-    OP_REFERENCE = 2 /* a teaching view: the reference CPU loops, as the program's, whatever cpu_kernels says */
+    OP_REFERENCE = 2, /* a teaching view: the reference CPU loops, as the program's, whatever cpu_kernels says */
+    OP_CHANGES = 4    /* (2.3.0) it changes what the server keeps: checked for sizes before it does (§4.5) */
 };
 
 static const struct op {
     const char *name;
     unsigned perm;
-    unsigned flags; /* OP_UPLOAD, OP_REFERENCE */
+    unsigned flags; /* OP_UPLOAD, OP_REFERENCE, OP_CHANGES */
     op_fn fn;
     stream_fn stream;
 } k_ops[] = {{"health", PERM_READ, 0, op_health, NULL},
              {"server.info", PERM_READ, 0, op_info, NULL},
              {"server.capabilities", PERM_READ, 0, op_capabilities, NULL},
-             {"server.release", PERM_ADMIN, 0, op_release, NULL},
-             {"models.create", PERM_TRAIN, 0, op_create, NULL},
+             {"server.release", PERM_ADMIN, OP_CHANGES, op_release, NULL},
+             {"models.create", PERM_TRAIN, OP_CHANGES, op_create, NULL},
              {"models.list", PERM_READ, 0, op_list_models, NULL},
              {"models.describe", PERM_READ, 0, op_describe, NULL},
-             {"models.delete", PERM_TRAIN, 0, op_delete_model, NULL},
-             {"models.rename", PERM_TRAIN, 0, op_rename_model, NULL},
-             {"models.copy", PERM_TRAIN, 0, op_copy_model, NULL},
-             {"models.upload", PERM_TRAIN, OP_UPLOAD, op_upload_model, NULL},
+             {"models.delete", PERM_TRAIN, OP_CHANGES, op_delete_model, NULL},
+             {"models.rename", PERM_TRAIN, OP_CHANGES, op_rename_model, NULL},
+             {"models.copy", PERM_TRAIN, OP_CHANGES, op_copy_model, NULL},
+             {"models.upload", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_upload_model, NULL},
              {"models.download", PERM_READ, 0, NULL, op_download},
              {"models.parameters", PERM_READ, 0, NULL, op_parameters},
              {"models.predict", PERM_READ, 0, op_predict, NULL},
@@ -2586,63 +2810,63 @@ static const struct op {
              {"chat.turn", PERM_READ, 0, NULL, op_chat_turn},
              {"chat.close", PERM_READ, 0, op_chat_close, NULL},
              {"models.trace", PERM_READ, OP_REFERENCE, NULL, op_trace},
-             {"models.step", PERM_TRAIN, OP_REFERENCE, NULL, op_step},
+             {"models.step", PERM_TRAIN, OP_REFERENCE | OP_CHANGES, NULL, op_step},
              {"models.gradcheck", PERM_READ, OP_REFERENCE, op_gradcheck, NULL},
              {"models.gates", PERM_READ, 0, op_gates, NULL},
              {"models.survival", PERM_READ, OP_REFERENCE, op_survival, NULL},
              {"models.attention", PERM_READ, 0, op_attention, NULL},
-             {"models.reinit", PERM_TRAIN, 0, op_reinit, NULL},
-             {"models.grow", PERM_TRAIN, 0, op_grow_model, NULL},
-             {"models.set", PERM_TRAIN, 0, op_set, NULL},
-             {"datasets.upload", PERM_TRAIN, OP_UPLOAD, op_upload_dataset, NULL},
+             {"models.reinit", PERM_TRAIN, OP_CHANGES, op_reinit, NULL},
+             {"models.grow", PERM_TRAIN, OP_CHANGES, op_grow_model, NULL},
+             {"models.set", PERM_TRAIN, OP_CHANGES, op_set, NULL},
+             {"datasets.upload", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_upload_dataset, NULL},
              {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},
              {"models.import_offset", PERM_TRAIN, 0, op_import_offset, NULL},
-             {"models.import_upload", PERM_TRAIN, OP_UPLOAD, op_import_upload, NULL},
-             {"models.import", PERM_TRAIN, 0, op_import, NULL},
-             {"datasets.derive", PERM_TRAIN, OP_UPLOAD, op_derive_dataset, NULL},
-             {"datasets.register", PERM_TRAIN, 0, op_register_dataset, NULL},
+             {"models.import_upload", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_import_upload, NULL},
+             {"models.import", PERM_TRAIN, OP_CHANGES, op_import, NULL},
+             {"datasets.derive", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_derive_dataset, NULL},
+             {"datasets.register", PERM_TRAIN, OP_CHANGES, op_register_dataset, NULL},
              {"datasets.list", PERM_READ, 0, op_list_datasets, NULL},
              {"images.missing", PERM_TRAIN, 0, op_images_missing, NULL},
              {"images.upload", PERM_TRAIN, OP_UPLOAD, op_images_upload, NULL},
              {"storage.usage", PERM_READ, 0, op_storage_usage, NULL},
              {"datasets.describe", PERM_READ, 0, op_describe_dataset, NULL},
-             {"datasets.delete", PERM_TRAIN, 0, op_delete_dataset, NULL},
-             {"jobs.train", PERM_TRAIN, 0, op_train, NULL},
+             {"datasets.delete", PERM_TRAIN, OP_CHANGES, op_delete_dataset, NULL},
+             {"jobs.train", PERM_TRAIN, OP_CHANGES, op_train, NULL},
              {"jobs.list", PERM_READ, 0, op_list_jobs, NULL},
              {"jobs.status", PERM_READ, 0, op_status, NULL},
-             {"jobs.cancel", PERM_TRAIN, 0, op_cancel, NULL},
-             {"jobs.delete", PERM_TRAIN, 0, op_delete_job, NULL},
-             {"jobs.prune", PERM_TRAIN, 0, op_prune_jobs, NULL},
+             {"jobs.cancel", PERM_TRAIN, OP_CHANGES, op_cancel, NULL},
+             {"jobs.delete", PERM_TRAIN, OP_CHANGES, op_delete_job, NULL},
+             {"jobs.prune", PERM_TRAIN, OP_CHANGES, op_prune_jobs, NULL},
              {"jobs.subscribe", PERM_READ, 0, NULL, op_subscribe},
              {"jobs.model", PERM_READ, 0, NULL, op_job_model},
-             {"jobs.retry", PERM_TRAIN, 0, op_retry, NULL},
-             {"jobs.pause", PERM_TRAIN, 0, op_pause, NULL},
-             {"jobs.resume", PERM_TRAIN, 0, op_resume, NULL},
-             {"jobs.move", PERM_TRAIN, 0, op_move, NULL},
-             {"jobs.predict", PERM_READ, 0, op_predict_job, NULL},
-             {"jobs.importance", PERM_READ, 0, op_importance_job, NULL},
+             {"jobs.retry", PERM_TRAIN, OP_CHANGES, op_retry, NULL},
+             {"jobs.pause", PERM_TRAIN, OP_CHANGES, op_pause, NULL},
+             {"jobs.resume", PERM_TRAIN, OP_CHANGES, op_resume, NULL},
+             {"jobs.move", PERM_TRAIN, OP_CHANGES, op_move, NULL},
+             {"jobs.predict", PERM_READ, OP_CHANGES, op_predict_job, NULL},
+             {"jobs.importance", PERM_READ, OP_CHANGES, op_importance_job, NULL},
              {"jobs.output", PERM_READ, 0, NULL, op_job_output},
-             {"batches.create", PERM_TRAIN, 0, op_batch_create, NULL},
+             {"batches.create", PERM_TRAIN, OP_CHANGES, op_batch_create, NULL},
              {"batches.list", PERM_READ, 0, op_batches_list, NULL},
              {"batches.status", PERM_READ, 0, op_batch_status, NULL},
-             {"batches.cancel", PERM_TRAIN, 0, op_batch_cancel, NULL},
-             {"batches.delete", PERM_TRAIN, 0, op_batch_delete, NULL},
+             {"batches.cancel", PERM_TRAIN, OP_CHANGES, op_batch_cancel, NULL},
+             {"batches.delete", PERM_TRAIN, OP_CHANGES, op_batch_delete, NULL},
              {"users.list", PERM_READ, 0, op_users_list, NULL},
              {"users.describe", PERM_READ, 0, op_users_describe, NULL},
-             {"users.create", PERM_READ, 0, op_users_create, NULL},
-             {"users.passwd", PERM_READ, 0, op_users_passwd, NULL},
-             {"users.delete", PERM_READ, 0, op_users_delete, NULL},
-             {"tokens.create", PERM_READ, 0, op_tokens_create, NULL},
+             {"users.create", PERM_READ, OP_CHANGES, op_users_create, NULL},
+             {"users.passwd", PERM_READ, OP_CHANGES, op_users_passwd, NULL},
+             {"users.delete", PERM_READ, OP_CHANGES, op_users_delete, NULL},
+             {"tokens.create", PERM_READ, OP_CHANGES, op_tokens_create, NULL},
              {"tokens.list", PERM_READ, 0, op_tokens_list, NULL},
-             {"tokens.delete", PERM_READ, 0, op_tokens_delete, NULL},
+             {"tokens.delete", PERM_READ, OP_CHANGES, op_tokens_delete, NULL},
              {"projects.list", PERM_READ, 0, op_projects_list, NULL},
              {"projects.describe", PERM_READ, 0, op_projects_describe, NULL},
-             {"projects.create", PERM_TRAIN, 0, op_projects_create, NULL},
-             {"projects.delete", PERM_TRAIN, 0, op_projects_delete, NULL},
-             {"projects.grant", PERM_TRAIN, 0, op_projects_grant, NULL},
-             {"projects.revoke", PERM_TRAIN, 0, op_projects_revoke, NULL},
+             {"projects.create", PERM_TRAIN, OP_CHANGES, op_projects_create, NULL},
+             {"projects.delete", PERM_TRAIN, OP_CHANGES, op_projects_delete, NULL},
+             {"projects.grant", PERM_TRAIN, OP_CHANGES, op_projects_grant, NULL},
+             {"projects.revoke", PERM_TRAIN, OP_CHANGES, op_projects_revoke, NULL},
              {"settings.show", PERM_READ, 0, op_settings_show, NULL},
-             {"settings.set", PERM_TRAIN, 0, op_settings_set, NULL},
+             {"settings.set", PERM_TRAIN, OP_CHANGES, op_settings_set, NULL},
              {NULL, 0, 0, NULL, NULL}};
 
 static const struct op *find_op(const char *name) {
@@ -2674,8 +2898,13 @@ void api_run(request *rq) {
     nmzp_mw_init(&w, &out);
     if (ref) nmz_cpu_kernels_set_thread(NMZ_CPU_REFERENCE); /* this request only: other threads keep theirs */
     work_abort(&rq->abort);
+    api_size_take(NULL); /* (what an earlier request of this thread noted is not this one's) */
+    t_narrow = o && (o->flags & OP_CHANGES) && !conn_wide_sizes(rq->conn);
+    if (t_narrow) scan_val(rq->args, NULL, k_request_not_sizes); /* (2.3.0) a size it carries itself */
     if (!o) {
         api_fail(&e, NMZP_E_UNKNOWN_OPERATION, "no operation '%s'", rq->op);
+    } else if (t_wide.key[0]) {
+        refuse_change("request", &e);
     } else if (o->stream) {
         r = o->stream(rq, &e);
         if (r == 0) done = 1;
@@ -2684,6 +2913,7 @@ void api_run(request *rq) {
     } else if (o->fn(rq, &w, &e) == 0) {
         if (rq->abort) api_fail(&e, NMZP_E_CANCELLED, "the request was aborted");
         else if (nmzp_mw_done(&w)) api_fail(&e, NMZP_E_INTERNAL, "the answer could not be written (out of memory?)");
+        else if (size_check(rq, &e)) ; /* a size past 2^31-1 for a client that cuts it (§4.5): e says so */
         else if (out.len > conn_max_out(rq->conn) && out.len > conn_max_message_out(rq->conn))
             api_fail(&e, NMZP_E_PAYLOAD_TOO_LARGE,
                      "the answer (%llu bytes) is over the client's limit (%llu bytes%s): ask for less",
@@ -2712,6 +2942,7 @@ void api_run(request *rq) {
     }
     if (ref) nmz_cpu_kernels_set_thread(-1);
     work_abort(NULL);
+    t_narrow = 0;
     if (!done && !gone) conn_send_error(rq->conn, rq->id, &e);
     log_line(e.code && e.code >= 500 && e.code < 600 && e.code != NMZP_E_UNAVAILABLE ? LOG_ERROR : LOG_INFO, "request",
              "session=%s id=%lu user=%s op=%s result=%s bytes=%lu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,

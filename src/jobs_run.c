@@ -1,5 +1,6 @@
 /* jobs_run.c — one job run by a worker (jobs.c): training, predict and
  * importance, with the library's progress callbacks. */
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -51,7 +52,7 @@ static int health_now(job *j, int epoch) {
  * the epoch and the mini-batch as its program data ({"job", "epoch", "batch", "batches"}), and inside an epoch
  * the library's own resume state, so a crash at any point of the write leaves the old checkpoint or the new one,
  * each with its own position. Outside the lock; a failed save is logged and training goes on */
-static void checkpoint(job *j, nmz_net *net, int epoch, long at_batch, int n_batches) {
+static void checkpoint(job *j, nmz_net *net, int epoch, int64_t at_batch, int64_t n_batches) {
     char ver[100], app[200];
     int created = 0;
     api_error ce;
@@ -59,8 +60,8 @@ static void checkpoint(job *j, nmz_net *net, int epoch, long at_batch, int n_bat
     memset(&ce, 0, sizeof ce);
     snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
     plat_test_crash("ckpt_begin", NULL);
-    snprintf(app, sizeof app, "{\"job\":\"%s\",\"epoch\":%d,\"batch\":%ld,\"batches\":%d}", j->id, epoch, at_batch,
-             n_batches);
+    snprintf(app, sizeof app, "{\"job\":\"%s\",\"epoch\":%d,\"batch\":%" PRId64 ",\"batches\":%" PRId64 "}", j->id, epoch,
+             at_batch, n_batches);
     nmz_net_set_app_data(net, app);
     if (strlen(ver) <= 64 &&
         !store_put_model(j->project, ver, j->run_owner, "server", net, 1, NULL, NULL, &created, &ce)) {
@@ -68,7 +69,7 @@ static void checkpoint(job *j, nmz_net *net, int epoch, long at_batch, int n_bat
         plat_test_crash("ckpt_meta", NULL);
         plat_lock(&g_mu);
         j->ckpt_epoch = epoch;
-        j->ckpt_batch = (int)at_batch;
+        j->ckpt_batch = at_batch;
         j->ckpt_t = nmzp_clock();
         j->ckpt_at = j->batches_done;
         push_state(j, "state");
@@ -247,12 +248,12 @@ static int on_phase(const nmz_phase_info *info, void *ud) {
 /* ------------------------------------------- predict and importance jobs */
 
 /* the name of prediction column k (as the program names them) */
-static void out_name(nmz_net *net, int k, char *buf, size_t n) {
-    int n_out = nmz_net_output_size(net), n_cls = nmz_net_class_count(net);
-    if (n_cls == n_out) snprintf(buf, n, "p_%s", nmz_net_class_name(net, k));
+static void out_name(nmz_net *net, int64_t k, char *buf, size_t n) {
+    int64_t n_out = nmz_net_output_size(net), n_cls = nmz_net_class_count(net);
+    if (n_cls == n_out) snprintf(buf, n, "p_%s", nmz_net_class_name(net, (int)k)); /* (k < the classes: an int) */
     else if (nmz_net_loss_kind(net) == NMZ_LOSS_GAUSSIAN_NLL)
-        snprintf(buf, n, "%s%d", k < n_out / 2 ? "mean" : "sd", k < n_out / 2 ? k : k - n_out / 2);
-    else snprintf(buf, n, "out%d", k);
+        snprintf(buf, n, "%s%" PRId64, k < n_out / 2 ? "mean" : "sd", k < n_out / 2 ? k : k - n_out / 2);
+    else snprintf(buf, n, "out%" PRId64, k);
 }
 
 /* the setup is done (the model and the data are ready): the job computes
@@ -277,7 +278,7 @@ static void set_progress(job *j, long long done, long long total) {
 }
 
 /* a predict job's rows done; non-zero stops it (a cancel, or the server's stop) */
-static int predict_rows(int done, int total, void *ud) {
+static int predict_rows(int64_t done, int64_t total, void *ud) {
     job *j = (job *)ud;
     set_progress(j, done, total);
     return j->cancel || j->interrupt;
@@ -285,23 +286,25 @@ static int predict_rows(int done, int total, void *ud) {
 
 /* predict: every row's predictions (and with_targets, the targets) as CSV
  * in the job's .out.csv, downloaded with jobs.output (PROTOCOL §12.4) */
-static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, int on_gpu, double *gpu_t0,
+static int run_predict(job *j, nmz_net *net, const nmzp_val *req, int64_t limit, int header, int on_gpu, double *gpu_t0,
                        nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
     float *y = NULL;
-    int with_t = 0, n_out = nmz_net_output_size(net), r, k, rc = -1, done = 0;
+    int with_t = 0, rc = -1;
+    int64_t n_out = nmz_net_output_size(net), r, k, done = 0;
     char path[CFG_PATH], nm[96];
     FILE *f = NULL;
     double loss = NAN, acc = NAN;
     long long size;
     nmzp_get_bool(req, "with_targets", &with_t);
-    if (work_data_ex(net, j->dataset, (int)limit, header, 0, req, !with_t, &ds, e)) return -1;
+    if (work_data_ex(net, j->dataset, limit, header, 0, req, !with_t, &ds, e)) return -1;
     if (nmz_net_is_sequence(net)) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT, "jobs.predict is for rows of numbers; a text model generates");
         goto out;
     }
-    if (!(y = malloc(sizeof(float) * (size_t)ds->n_samples * (size_t)n_out + 1))) {
-        api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %d x %d predictions", ds->n_samples, n_out);
+    if ((uint64_t)ds->n_samples > (SIZE_MAX - 1) / sizeof(float) / (size_t)(n_out > 0 ? n_out : 1) ||
+        !(y = malloc(sizeof(float) * (size_t)ds->n_samples * (size_t)n_out + 1))) {
+        api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " x %" PRId64 " predictions", ds->n_samples, n_out);
         goto out;
     }
     begin_compute(j, on_gpu, gpu_t0);
@@ -313,7 +316,8 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
         goto out;
     }
     if (done < ds->n_samples) {
-        api_fail(e, NMZP_E_CANCELLED, "cancelled after %d of %d row%s", done, ds->n_samples, ds->n_samples == 1 ? "" : "s");
+        api_fail(e, NMZP_E_CANCELLED, "cancelled after %" PRId64 " of %" PRId64 " row%s", done, ds->n_samples,
+                 ds->n_samples == 1 ? "" : "s");
         goto out;
     }
     if (with_t && ds->n_outputs > 0 && nmz_net_evaluate(net, ds, &loss, &acc) != NMZ_OK) {
@@ -328,11 +332,12 @@ static int run_predict(job *j, nmz_net *net, const nmzp_val *req, long limit, in
         out_name(net, k, nm, sizeof nm);
         fprintf(f, "%s%s", k ? "," : "", nm);
     }
-    for (k = 0; with_t && k < ds->n_outputs; k++) fprintf(f, ",target%d", k);
+    for (k = 0; with_t && k < ds->n_outputs; k++) fprintf(f, ",target%" PRId64, k);
     fputc('\n', f);
     for (r = 0; r < ds->n_samples; r++) { /* %.9g: a float reads back exactly */
-        for (k = 0; k < n_out; k++) fprintf(f, "%s%.9g", k ? "," : "", (double)y[(size_t)r * n_out + k]);
-        for (k = 0; with_t && k < ds->n_outputs; k++) fprintf(f, ",%.9g", (double)ds->y[(size_t)r * ds->n_outputs + k]);
+        for (k = 0; k < n_out; k++) fprintf(f, "%s%.9g", k ? "," : "", (double)y[(size_t)r * (size_t)n_out + (size_t)k]);
+        for (k = 0; with_t && k < ds->n_outputs; k++)
+            fprintf(f, ",%.9g", (double)ds->y[(size_t)r * (size_t)ds->n_outputs + (size_t)k]);
         fputc('\n', f);
     }
     { /* the file's size is the job's, written whole or not */
@@ -413,7 +418,7 @@ static void importance_group(const nmz_importance *imp, int g, void *ud) {
     plat_unlock(&g_mu);
 }
 
-static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit, int header, int on_gpu, double *gpu_t0,
+static int run_importance(job *j, nmz_net *net, const nmzp_val *req, int64_t limit, int header, int on_gpu, double *gpu_t0,
                           nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
     nmz_importance_opts io = nmz_importance_defaults();
@@ -427,10 +432,10 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, long limit,
     }
     if (nmzp_get_int(req, "seed", &v)) io.seed = (uint64_t)v;
     if (nmzp_get_int(req, "sample", &v)) { /* rows drawn at random */
-        if (v < 2 || v > 2000000000LL) return api_fail(e, NMZP_E_BAD_REQUEST, "sample is 2 or more rows");
-        io.sample = (int)v;
+        if (v < 2) return api_fail(e, NMZP_E_BAD_REQUEST, "sample is 2 or more rows"); /* (2.3.0: any; it was 2e9) */
+        io.sample = v;
     }
-    io.limit = (int)limit;
+    io.limit = limit;
     io.on_pass = importance_pass;
     io.on_group = importance_group;
     io.user = j;
@@ -559,7 +564,8 @@ static void keep_for_next(job *j, nmz_net **net) {
  * datasets made go to this worker when it runs that job next (a kept net's stage), else they go. */
 typedef struct prefetch {
     plat_thread th;
-    int started, n, n_inputs;
+    int started, n;
+    int64_t n_inputs;
     double looked; /* when the model's queue was last looked at */
     char project[65], job[24];
     char (*names)[65];
@@ -575,10 +581,10 @@ static int prefetch_due(const prefetch *p, double now) { return !p->started && n
 static void prefetch_run(void *arg) {
     prefetch *p = (prefetch *)arg;
     nmzp_val *req = nmzp_decode(p->body, p->body_n, NULL, 0);
-    long limit = 0;
+    int64_t limit = 0;
     int k, header = -1, hb;
     long long lv;
-    if (req && nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv; /* as run_job */
+    if (req && nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv; /* as run_job (2.3.0: whole; it was 2e9 at most) */
     if (req && nmzp_get_bool(req, "header", &hb)) header = hb;
     for (k = 0; k < p->n; k++) {
         char path[CFG_PATH], labels[CFG_PATH], format[16], sha[65] = "";
@@ -596,7 +602,7 @@ static void prefetch_run(void *arg) {
         api_error_clear(&e);
     }
     for (k = 0; req && k < p->n; k++) /* then the datasets, as the job makes them (normalize_from: no limit) */
-        (void)work_data_prepare(&p->made, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : (int)limit,
+        (void)work_data_prepare(&p->made, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : limit,
                                 header, req, p->kinds[k] == WORK_DATA_VALIDATION ? WORK_DATA_VALIDATION : 0);
     nmzp_val_free(req);
 }
@@ -691,7 +697,8 @@ static void result_app_data(const job *j, nmz_net *net, const nmz_train_result *
     if (at < sizeof app)
         at += (size_t)snprintf(app + at, sizeof app - at,
                                ",\"converged\":%d,\"stopped\":%d,\"early_stopped\":%d,\"measured_in_training\":%d,"
-                               "\"norm_fit_rows\":%d,\"train_samples\":%d,\"val_samples\":%d,\"val_random\":%d}",
+                               "\"norm_fit_rows\":%" PRId64 ",\"train_samples\":%" PRId64 ",\"val_samples\":%" PRId64
+                               ",\"val_random\":%d}",
                                r->converged, r->stopped, r->early_stopped, r->measured_in_training, r->norm_fit_rows,
                                r->n_train, r->n_val, r->val_random);
     if (at < sizeof app) nmz_net_set_app_data(net, app);
@@ -704,7 +711,13 @@ static double app_get(const nmzp_json *a, const char *k) {
 
 static int app_int(const nmzp_json *a, const char *k) {
     double d;
-    return nmzp_json_get_num(a, k, &d) ? (int)d : 0;
+    return nmzp_json_get_num(a, k, &d) && d >= INT_MIN && d <= INT_MAX ? (int)d : 0;
+}
+
+/* (2.3.0) a size: rows, mini-batches (a double holds them exactly to 2^53) */
+static int64_t app_i64(const nmzp_json *a, const char *k) {
+    double d;
+    return nmzp_json_get_num(a, k, &d) && d >= -9007199254740992.0 && d <= 9007199254740992.0 ? (int64_t)d : 0;
 }
 
 /* found running at a restart (2.3.0): its model's file (path) already holds its result, written before the stop.
@@ -739,9 +752,9 @@ static int found_result(job *j, const char *path, const user *owner) {
         r.stopped = app_int(a, "stopped");
         r.early_stopped = app_int(a, "early_stopped");
         r.measured_in_training = app_int(a, "measured_in_training");
-        r.norm_fit_rows = app_int(a, "norm_fit_rows");
-        r.n_train = app_int(a, "train_samples");
-        r.n_val = app_int(a, "val_samples");
+        r.norm_fit_rows = app_i64(a, "norm_fit_rows");
+        r.n_train = app_i64(a, "train_samples");
+        r.n_val = app_i64(a, "val_samples");
         r.val_random = app_int(a, "val_random");
         ok = 1;
         if (j->as[0]) { /* its saved version MODEL@as, unless it was written before the stop */
@@ -790,8 +803,8 @@ static int checkpoint_position(job *j, const nmz_net *net) {
                app_int(a, "epoch") < 1) {
         other = 1;
     } else {
-        int epoch = app_int(a, "epoch"), batches = app_int(a, "batches");
-        long at = (long)app_get(a, "batch");
+        int epoch = app_int(a, "epoch");
+        int64_t batches = app_i64(a, "batches"), at = app_i64(a, "batch");
         char msg[200];
         plat_lock(&g_mu);
         if (j->resume_batch < 0) j->resumes++; /* (counted here: resume_point left it to the file) */
@@ -803,10 +816,11 @@ static int checkpoint_position(job *j, const nmz_net *net) {
             j->resume_batch = at;
         }
         j->ckpt_epoch = epoch; /* (as the checkpoint is, if the job's file was not written after it) */
-        j->ckpt_batch = (int)at;
+        j->ckpt_batch = at;
         plat_unlock(&g_mu);
-        snprintf(msg, sizeof msg, "goes on from its checkpoint: epoch %d after mini-batch %ld of %d", epoch, at, batches);
-        log_line(LOG_INFO, "job", "id=%s message=%s epoch=%d batch=%ld", j->id, log_quote(msg), epoch, at);
+        snprintf(msg, sizeof msg, "goes on from its checkpoint: epoch %d after mini-batch %" PRId64 " of %" PRId64, epoch,
+                 at, batches);
+        log_line(LOG_INFO, "job", "id=%s message=%s epoch=%d batch=%" PRId64, j->id, log_quote(msg), epoch, at);
     }
     nmzp_json_free(a);
     return other;
@@ -871,7 +885,9 @@ void run_job(job *j) {
     nmz_train_result res;
     nmzp_val *req = NULL;
     char path[CFG_PATH], used[8], storage[8], want[8];
-    long version, limit = 0, max_epochs;
+    long version;
+    int64_t limit = 0;
+    long long max_epochs;
     int header = -1, hb, on_gpu = 0, requeue = 0, timed = 0;
     int refused = 0;     /* out of memory alone: paused, with its reason (refused[]), the jobs after it as they are */
     char refused_why[200] = "";
@@ -992,7 +1008,7 @@ void run_job(job *j) {
         nmzp_mw rw;
         long long lv;
         int r;
-        if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
+        if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv; /* (2.3.0: whole; it was 2e9 at most) */
         if (nmzp_get_bool(req, "header", &hb)) header = hb;
         nmzp_buf_init(&rb);
         nmzp_mw_init(&rw, &rb);
@@ -1033,13 +1049,13 @@ void run_job(job *j) {
     o.resume_batch = j->resume_batch;
     max_epochs = settings_int(j->project, j->owner, SET_MAX_EPOCHS);
     if (o.max_epochs > max_epochs) {
-        api_fail(&e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", o.max_epochs,
+        api_fail(&e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %lld)", o.max_epochs,
                  j->project, max_epochs);
         goto failed;
     }
     {
         long long lv;
-        if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv > 2000000000LL ? 2000000000L : (long)lv;
+        if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv; /* (2.3.0: whole; it was 2e9 at most) */
     }
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
     { /* every dataset of the run, from the parsed tables (each refused by the library when it does not fit) */
@@ -1129,14 +1145,14 @@ void run_job(job *j) {
         char *cfg;
         /* the mini-batches of an epoch, known before the first one ends, and the schedule of this run (its end
          * rate and warm-up worked out from the run's rate and updates), as the library will train */
-        long per_epoch = nmz_train_batches(&o, (const nmz_dataset *const *)parts, n_parts, vds);
+        int64_t per_epoch = nmz_train_batches(&o, (const nmz_dataset *const *)parts, n_parts, vds);
         nmz_train_opts run = o;
         nmz_train_resolve(&run, nmz_train_schedule_updates(&o, per_epoch));
         cfg = work_train_describe(&run); /* (2.3.0) whole: it was cut at 599 characters (a long lr_steps) */
         plat_lock(&g_mu);
         job_text(&j->config, "%s", cfg ? cfg : "");
         free(cfg);
-        if (per_epoch > 0) j->batches = (int)per_epoch;
+        if (per_epoch > 0) j->batches = per_epoch;
         j->epochs = o.max_epochs;
         j->run_batch = o.batch_size;
         j->run_accumulate = o.accumulate > 1 ? o.accumulate : 1;

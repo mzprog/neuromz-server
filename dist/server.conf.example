@@ -352,7 +352,7 @@ max_frame_mb = 4
 # large sample or answer): the largest one, in MiB, each way. One being received is held in
 # memory, and checked against the memory available before its first byte. 0 = every request
 # and answer within a frame (the capability large-messages is not announced).
-# 0..4096
+# 0 or more
 max_message_mb = 256
 
 # Requests one connection may have in flight at once; one more gets too_many_requests.

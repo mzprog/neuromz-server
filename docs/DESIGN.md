@@ -185,7 +185,37 @@ sharing `jobs_internal.h`.
   `max_frame_mb` ≤ 4095; zstd's window ≤ 2^31: `upload_zstd_window_mb` ≤ 2048), and a path's
   length, the system's (4096 bytes, Linux's `PATH_MAX`). Timings and table sizes that are a choice
   are keys: `listen_backlog`, `shutdown_wait_s`, `idle_check_s`, `sweep_s`, `partial_upload_hours`,
-  `stop_wait_s`, `max_lockout_s`, `failure_records`. The other keys have no upper bound but an int's.
+  `stop_wait_s`, `max_lockout_s`, `failure_records`. The other keys have no upper bound but an int's;
+  the keys that are sizes (MiB, rows, mini-batches, events: `T_I64` in `config.c`) are 64-bit and
+  have none but an int64's (`max_message_mb` was at most 4096).
+- **Sizes are 64-bit (2.3.0, PROTOCOL.md §4.5, capability `wide-sizes`).** Every size of data the
+  server keeps, reads or computes is `int64_t` (shapes, rows, samples, parameters, mini-batches,
+  indexes) or `size_t` (bytes), never `long` (32-bit on Windows); an `int` stays for ranks, kinds,
+  flags, epochs and counts of layers, heads or files. A request's sizes are read whole (past an
+  int64, or negative where none is allowed: refused as before); a tensor's shape is checked against
+  the bytes sent before anything is allocated for it, so `[1, 2^31+2]` with 8 bytes is a bad request,
+  never a tensor of 2^31 values. Sizes leave through `api_size` and `api_size_item` (beside
+  `nmzp_mw_kint`), which note on the request's thread the first past 2^31 − 1 (or below −2^31);
+  maps kept encoded (a model's description, a job's result, an event's data) are scanned as they go
+  (`api_size_scan`; a job's times, byte sizes, seeds and codes are not sizes: `k_not_sizes`). Before
+  an answer, a stream's head or a generation's END goes out, the note is checked against the
+  connection's HELLO (`conn_wide_sizes`): a client without `wide_sizes` gets `payload_too_large`
+  naming the size instead. A request that changes something (`OP_CHANGES` in the table of
+  operations) from such a client is checked before it does: `api_run` scans its arguments (byte
+  sizes, offsets, seeds, times and settings' values are not sizes: `k_request_not_sizes`), and the
+  places that commit check what the answer will carry first (`api_commit_check`: a model's
+  description in `put_model`, a renamed model's, a job's before it is cancelled, paused, resumed,
+  moved or retried, a plan's rows before its jobs, a derived dataset's rows, the length `models.set`
+  and the events `models.step` answer), so a refused request leaves the server as it was. A
+  subscription checks its head, each event (scanned) and each live batch
+  event, and ends with the refusal at the first that does not fit. Work that notes sizes for an
+  answer of another thread (a model described for the store, a job's state event) keeps the
+  request's own note aside (`api_size_take`, `api_size_again`). The files keep their format —
+  numbers as they are — so an older 2.x server reads what this one writes while the sizes fit.
+  Two answers hold 32-bit sizes in their bytes: `models.parameters`' stream (u32 rank, shape and
+  columns kept) and `models.survival`'s `n_keep` (int32). They keep that layout while every number
+  fits; past it, 64-bit numbers and `"wide": true` in the answer (`api_param_head`, `api_keep_bin`),
+  which only a client with `wide_sizes` gets, the size note refusing the rest first.
 - **One storage limit: the quota.** Nothing else bounds what is stored: no largest model, upload or
   imported file. Everything a user stores counts against their `quota_mb` and the project's
   (`store_use_of`: models with every version, client models, uploaded datasets, jobs' files,

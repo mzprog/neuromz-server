@@ -23,6 +23,7 @@
  * the current batch. A job that runs out of GPU memory while other GPU jobs
  * run goes back to the queue and runs again when it has the GPU to itself;
  * out of memory alone, it fails cleanly. */
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -102,7 +103,7 @@ double *gpu_slot(char kind, const char *name) { /* lock held */
 
 /* 1 = the job's user or project used up today's GPU minutes (lock held) */
 int gpu_exhausted(const job *j) {
-    long limit = settings_int(j->project, j->owner, SET_GPU_MINUTES);
+    long long limit = settings_int(j->project, j->owner, SET_GPU_MINUTES);
     double *u, *p;
     if (limit <= 0) return 0;
     u = gpu_slot('u', j->owner);
@@ -124,6 +125,11 @@ static void time_or_nil(nmzp_mw *w, const char *k, long long t) {
 
 long long steps_total(const job *j) { return j->batches > 0 && j->epochs > 0 ? (long long)j->epochs * j->batches : 0; }
 
+/* (2.3.0) a job's sizes of data, counts of mini-batches among them, are noted as they are written (§4.5); its stored
+ * maps' members that are not are these */
+const char *const k_not_sizes[] = {"created", "started", "finished", "size", "seeds", "attempt", "code", "times",
+                                   NULL};
+
 /* the collapse warnings of bits as "warnings": [{"code", "epoch", the numbers, "message"}] (lock held) */
 void warning_objects(const job *j, int bits, nmzp_mw *w) {
     char m[240];
@@ -133,10 +139,10 @@ void warning_objects(const job *j, int bits, nmzp_mw *w) {
         nmzp_mw_map(w);
         nmzp_mw_kstr(w, "code", "dead_units");
         nmzp_mw_kint(w, "epoch", j->wd_epoch);
-        nmzp_mw_kint(w, "units", j->wd_units);
-        nmzp_mw_kint(w, "relu_units", j->wd_relu);
+        api_size(w, "units", j->wd_units);
+        api_size(w, "relu_units", j->wd_relu);
         nmzp_mw_kint(w, "layer", j->wd_layer + 1);
-        snprintf(m, sizeof m, "%d of %d relu units output 0 for every sample (dead; from layer %d, epoch %d): a lower "
+        snprintf(m, sizeof m, "%" PRId64 " of %" PRId64 " relu units output 0 for every sample (dead; from layer %d, epoch %d): a lower "
                  "learning rate, or leaky_relu, keeps them alive", j->wd_units, j->wd_relu, j->wd_layer + 1, j->wd_epoch);
         nmzp_mw_kstr(w, "message", m);
         nmzp_mw_end_map(w);
@@ -169,8 +175,8 @@ void warning_objects(const job *j, int bits, nmzp_mw *w) {
 void job_phase(const job *j, nmzp_mw *w) {
     nmzp_mw_kstr(w, "phase", j->phase);
     if (!strcmp(j->phase, "evaluating") || !strcmp(j->phase, "validating")) {
-        nmzp_mw_kint(w, "phase_done", j->ph_done);
-        nmzp_mw_kint(w, "phase_total", j->ph_total);
+        api_size(w, "phase_done", j->ph_done);
+        api_size(w, "phase_total", j->ph_total);
     }
 }
 
@@ -231,12 +237,12 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     time_or_nil(w, "started", j->started);
     time_or_nil(w, "finished", j->finished);
     if (j->type[0] && strcmp(j->type, "train")) { /* predict: rows, importance: passes over the data */
-        nmzp_mw_kint(w, "done", j->prog_done);
-        nmzp_mw_kint(w, "total", j->prog_total);
+        api_size(w, "done", j->prog_done);
+        api_size(w, "total", j->prog_total);
         nmzp_mw_kstr(w, "unit", !strcmp(j->type, "predict") ? "rows" : "passes");
     } else {
-        nmzp_mw_kint(w, "done", j->batches_done);
-        nmzp_mw_kint(w, "total", steps_total(j) > j->batches_done ? steps_total(j) : j->state == J_SUCCEEDED ? j->batches_done : steps_total(j));
+        api_size(w, "done", j->batches_done);
+        api_size(w, "total", steps_total(j) > j->batches_done ? steps_total(j) : j->state == J_SUCCEEDED ? j->batches_done : steps_total(j));
         nmzp_mw_kstr(w, "unit", "batches");
     }
     if (JT(j->waiting)[0] && WAITING(j)) nmzp_mw_kstr(w, "waiting", j->waiting);
@@ -261,7 +267,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "times", j->resumes);
         nmzp_mw_kint(w, "epoch", j->resume_epoch);
-        nmzp_mw_kint(w, "batch", j->resume_batch);
+        api_size(w, "batch", j->resume_batch);
         nmzp_mw_end_map(w);
     }
     if (j->sample_prime) { /* --sample: the prime, and the texts made so far (the newest last) */
@@ -288,7 +294,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_map(w);
         nmzp_mw_kstr(w, "model", v);
         nmzp_mw_kint(w, "epoch", j->ckpt_epoch);
-        nmzp_mw_kint(w, "batch", j->ckpt_batch); /* the batches of that epoch it holds (all of them: its end) */
+        api_size(w, "batch", j->ckpt_batch); /* the batches of that epoch it holds (all of them: its end) */
         nmzp_mw_end_map(w);
     }
     if (WAITING(j)) {
@@ -304,8 +310,8 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "epoch", j->epoch);
         nmzp_mw_kint(w, "epochs", j->epochs);
-        nmzp_mw_kint(w, "batch", j->batch);
-        nmzp_mw_kint(w, "batches", j->batches);
+        api_size(w, "batch", j->batch);
+        api_size(w, "batches", j->batches);
         num_or_null(w, "loss", j->loss, j->epoch > 0 || j->batch > 0);
         num_or_null(w, "accuracy", j->acc, j->epoch > 0);
         num_or_null(w, "val_loss", j->vloss, j->epoch > 0);
@@ -320,10 +326,12 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     if (j->groups_mp && WORKING(j)) { /* an importance job: the groups finished so far, final */
         nmzp_mw_key(w, "partial");
         nmzp_mw_raw(w, j->groups_mp, j->groups_n);
+        api_size_scan(j->groups_mp, j->groups_n, k_not_sizes);
     }
     nmzp_mw_key(w, "result");
     if (j->has_result && j->result_mp) { /* predict, importance */
         nmzp_mw_raw(w, j->result_mp, j->result_n);
+        api_size_scan(j->result_mp, j->result_n, k_not_sizes);
     } else if (j->has_result) {
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "epochs", j->res.epochs);
@@ -342,15 +350,15 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         /* (2.3.0) loss and accuracy measured as its one epoch trained, not by a pass over the training data after it
          * (false: the pass, as every job of an older server) */
         nmzp_mw_kbool(w, "measured_in_training", j->res.measured_in_training);
-        nmzp_mw_kint(w, "norm_fit_rows", j->res.norm_fit_rows); /* rows the normalization was fitted on */
+        api_size(w, "norm_fit_rows", j->res.norm_fit_rows); /* rows the normalization was fitted on */
         if (j->res.n_train > 0) { /* how many trained and validated, and whether those were taken at random */
-            nmzp_mw_kint(w, "train_samples", j->res.n_train);
-            nmzp_mw_kint(w, "val_samples", j->res.n_val);
+            api_size(w, "train_samples", j->res.n_train);
+            api_size(w, "val_samples", j->res.n_val);
             nmzp_mw_kbool(w, "val_random", j->res.val_random);
         }
         nmzp_mw_kfloat(w, "target_loss", j->target_loss);
         if (j->run_batch > 0) { /* the mini-batch, and the update's samples: batch x accumulate */
-            nmzp_mw_kint(w, "batch_size", j->run_batch);
+            api_size(w, "batch_size", j->run_batch);
             nmzp_mw_kint(w, "accumulate", j->run_accumulate > 1 ? j->run_accumulate : 1);
         }
         nmzp_mw_end_map(w);
@@ -395,9 +403,13 @@ void push_event(job *j, const char *type, const void *data, size_t n) {
 void push_state(job *j, const char *type) { /* lock held */
     nmzp_buf b;
     nmzp_mw w;
+    size_note keep; /* (the sizes job_object notes are the event's, not those of a request this thread answers) */
+    api_size_take(&keep);
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
     job_object(j, &w);
+    api_size_take(NULL);
+    api_size_again(&keep);
     if (!nmzp_mw_done(&w)) push_event(j, type, b.data, b.len);
     nmzp_buf_free(&b);
     write_job(j);
@@ -943,16 +955,16 @@ static void load_job(const char *file, void *ud) {
     N(ckpt_every, "checkpoint_every", int);
     N(ckpt_epoch, "checkpoint_epoch", int);
     N(ckpt_minutes, "checkpoint_minutes", int);
-    N(ckpt_batches, "checkpoint_batches", int); /* (2.3.0; absent: 0) */
-    N(ckpt_batch, "checkpoint_batch", int);
+    N(ckpt_batches, "checkpoint_batches", int64_t); /* (2.3.0; absent: 0) */
+    N(ckpt_batch, "checkpoint_batch", int64_t);
     N(resumes, "resumes", int);
     N(resume_epoch, "resume_epoch", int);
-    N(resume_batch, "resume_batch", long);
-    N(run_batch, "run_batch", int);
+    N(resume_batch, "resume_batch", int64_t);
+    N(run_batch, "run_batch", int64_t);
     N(run_accumulate, "run_accumulate", int);
     N(warned, "warned", int);
-    N(wd_units, "warn_dead_units", int);
-    N(wd_relu, "warn_relu_units", int);
+    N(wd_units, "warn_dead_units", int64_t);
+    N(wd_relu, "warn_relu_units", int64_t);
     N(wd_layer, "warn_dead_layer", int);
     N(wd_epoch, "warn_dead_epoch", int);
     N(wc_epoch, "warn_constant_epoch", int);
@@ -967,7 +979,7 @@ static void load_job(const char *file, void *ud) {
     N(finished, "finished", long long);
     N(epoch, "epoch", int);
     N(epochs, "epochs", int);
-    N(batches, "batches", int);
+    N(batches, "batches", int64_t);
     N(batches_done, "batches_done", long long);
     N(prog_done, "progress_done", long long);
     N(prog_total, "progress_total", long long);
@@ -1023,9 +1035,9 @@ static void load_job(const char *file, void *ud) {
         if (nmzp_json_get_num(r, "best_epoch", &d)) j->res.best_epoch = (int)d;
         if (nmzp_json_get_bool(r, "early_stopped", &b)) j->res.early_stopped = b;
         if (nmzp_json_get_bool(r, "measured_in_training", &b)) j->res.measured_in_training = b; /* (absent: false) */
-        if (nmzp_json_get_num(r, "norm_fit_rows", &d)) j->res.norm_fit_rows = (int)d;
-        if (nmzp_json_get_num(r, "train_samples", &d)) j->res.n_train = (int)d;
-        if (nmzp_json_get_num(r, "val_samples", &d)) j->res.n_val = (int)d;
+        if (nmzp_json_get_num(r, "norm_fit_rows", &d)) j->res.norm_fit_rows = (int64_t)d;
+        if (nmzp_json_get_num(r, "train_samples", &d)) j->res.n_train = (int64_t)d;
+        if (nmzp_json_get_num(r, "val_samples", &d)) j->res.n_val = (int64_t)d;
         if (nmzp_json_get_bool(r, "val_random", &b)) j->res.val_random = b;
         if (nmzp_json_get_num(r, "target_loss", &d)) j->target_loss = d;
     }
@@ -1632,7 +1644,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     nmzp_buf body;
     nmzp_mw bw;
     job *j;
-    long max_epochs;
+    long long max_epochs;
     char tags[104] = "";
     const char *as = nmzp_get_str(req, "as");
     const char *into = nmzp_get_str(req, "output_model"); /* trains a copy of the model, named this */
@@ -1681,9 +1693,9 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
             (!train || !nmzp_get_int(req, "checkpoint_minutes", &ce) || ce < 0 || ce > 100000))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_minutes\" is for jobs.train: an int, 0..100000 minutes");
         if (nmzp_get(req, "checkpoint_batches") &&
-            (!train || !nmzp_get_int(req, "checkpoint_batches", &ce) || ce < 0 || ce > 1000000000))
+            (!train || !nmzp_get_int(req, "checkpoint_batches", &ce) || ce < 0)) /* (2.3.0: any; it was 10^9 at most) */
             return api_fail(e, NMZP_E_BAD_REQUEST,
-                            "\"checkpoint_batches\" is for jobs.train: an int, 0..1000000000 mini-batches");
+                            "\"checkpoint_batches\" is for jobs.train: an int, 0 or more mini-batches");
         size_t t;
         if (!nmzp_is_nil(tv)) {
             if (tv->type != NMZP_ARRAY || tv->n > 4)
@@ -1768,10 +1780,10 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     max_epochs = settings_int(project, u->name, SET_MAX_EPOCHS);
     if (nmzp_get(nmzp_get(req, "options"), "epochs") && probe.max_epochs > max_epochs)
-        return free(sets), free(vsets), api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %ld)", probe.max_epochs,
+        return free(sets), free(vsets), api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %lld)", probe.max_epochs,
                         project, max_epochs);
     if (!strcmp(device, "cuda")) {
-        long gm = settings_int(project, u->name, SET_GPU_MINUTES);
+        long long gm = settings_int(project, u->name, SET_GPU_MINUTES);
         if (gm > 0) {
             job probe_job;
             int over;
@@ -1783,7 +1795,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
             plat_unlock(&g_mu);
             if (over)
                 return free(sets), free(vsets), api_fail(e, NMZP_E_BUDGET_EXCEEDED,
-                                "today's GPU minutes (gpu_minutes_per_day %ld) are used up for %s or project %s: use device "
+                                "today's GPU minutes (gpu_minutes_per_day %lld) are used up for %s or project %s: use device "
                                 "auto (the CPU) or wait for tomorrow (UTC)",
                                 gm, u->name, project);
         }
@@ -1857,7 +1869,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         j->ckpt_minutes =
             train ? (nmzp_get_int(req, "checkpoint_minutes", &ce) ? (int)ce : g_srv.cfg.checkpoint_minutes) : 0;
         j->ckpt_batches =
-            train ? (nmzp_get_int(req, "checkpoint_batches", &ce) ? (int)ce : g_srv.cfg.checkpoint_batches) : 0;
+            train ? (nmzp_get_int(req, "checkpoint_batches", &ce) ? ce : g_srv.cfg.checkpoint_batches) : 0;
     }
     {
         int state;

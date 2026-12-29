@@ -46,6 +46,22 @@ speaks has its own number (protocol 1,
   that job's. The metadata keeps the file's size and time for this
   (`file_size`, `file_stamp`); metadata without them is read as before.
 - Capabilities `checkpoint-batches` and `plan-pause-failed`.
+- Sizes past 2^31 − 1 (PROTOCOL.md §4.5, capability `wide-sizes`): every
+  size of data the server keeps, reads or sends is 64-bit — shapes, rows,
+  samples, parameters, mini-batches, a window's size, stride and horizon,
+  a generation's length and context, sample indices, a job's `limit` and
+  `sample` — and read whole from a request (a shape past what its bytes hold
+  is refused as the shape it is, before anything is allocated for it). A
+  client says `"wide_sizes": true` in its HELLO when it reads such sizes
+  whole; to a client that does not (NeuroMZ 2.2 and older 2.3.0-dev
+  programs), an answer, a stream's head or END, or an event that would
+  carry one is refused instead with `payload_too_large`, naming the size
+  and that the client needs NeuroMZ 2.3 or later (a subscription ends with
+  it). A request that changes something (`models.create`, `set`, `step`,
+  `grow`, `import`, a job, a setting, …) from such a client is refused
+  before it changes anything when it carries such a size itself or when
+  its answer would: a refused request leaves the server as it was.
+  Everything within 32 bits works as before with every 2.x client.
 - `tests/compat_2_2.sh`: a data folder made by a 2.2.0 server (models with
   saved versions and checkpoints, a grown model, datasets, plans paused and
   stopped in the middle, failed and cancelled jobs) read by this one: listed
@@ -107,6 +123,23 @@ speaks has its own number (protocol 1,
   `[storage] dataset_roots`, `bind` and the retention keys take any length; a
   config line any length. Paths up to 4096 bytes (Linux's `PATH_MAX`; were
   1024) are refused when longer, never cut.
+- (2.3.0, 64-bit sizes) The size keys are 64-bit and have no upper bound:
+  `max_message_mb` (was at most 4096), `max_ram_mb`, `max_vram_mb`,
+  `gpu_reserve_mb`, `gpu_uncounted_mb`, `model_cache_mb`,
+  `dataset_cache_mb`, `quota_per_user_mb`, `checkpoint_batches`,
+  `split_mb`, `split_rows` and `[trace] max_events`; the request keys
+  `checkpoint_batches` (was at most 10^9), `models.parameters`'
+  `max_columns` (was 10^9), `models.set`'s `length` (was 10^8), a job's
+  `limit` and `sample` (were 2×10^9) and `models.survival`'s ids (were an
+  int's count) have none. `models.parameters`' stream keeps its u32
+  layout while every number fits; with a dimension of 2^32 or more it
+  carries rank, shape and columns kept as u64 and its head says
+  `"wide": true`, and `models.survival`'s `n_keep` is int64 with
+  `"wide": true` past 2^31 − 1 units (PROTOCOL §4.5), for a client with
+  `wide_sizes` only. The
+  files the server writes (jobs, events, metadata, model program data) keep
+  their format: numbers are written as they are, so a 2.2 or an older 2.3.0
+  server reads them while the sizes fit 32 bits.
 
 ### Fixed
 
@@ -170,6 +203,13 @@ speaks has its own number (protocol 1,
 
 ### Tests
 
+- Sizes past 2^31 and 2^32: the configuration's 64-bit keys, the sizes an
+  answer notes and the refusal (unit test); a mini-batch of 2^32 + 5 rows
+  read whole and answered to a client with `wide_sizes`, refused with
+  `payload_too_large` to one without (and what fits in 32 bits answered on
+  the same connection), sample indices past 2^31 and 2^32 never cut, and a
+  job whose file holds sizes past 2^32 read whole after a restart, its status
+  and subscription refused to a client without `wide_sizes` (integration).
 - `NMZS_TEST_PAUSE=POINT:MS` waits MS milliseconds each time the server
   reaches POINT (tests only, as `NMZS_TEST_CRASH`, `NMZS_TEST_FAIL` and
   `NMZS_TEST_STOP`); the rename test pauses at each record it writes.
