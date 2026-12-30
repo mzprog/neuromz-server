@@ -1025,8 +1025,8 @@ static void t_jobs(void) {
         nmzp_sleep_ms(250);
     }
     CHECK(n == 0, "the queue drains");
-    { /* (2.3.0) the page's limit is [limits] max_page (it was 1000, fixed): past 1000 by default refused, then a page
-       * of 3000 */
+    { /* (2.3.0) the page's limit is [limits] max_page (it was 1000, fixed); (round 5e) a larger limit gets a page of
+       * max_page, with "next" (it was refused); then a page of 3000 */
         long long total = 0;
         const nmzp_val *items;
         nmzp_error e = {0};
@@ -1034,18 +1034,96 @@ static void t_jobs(void) {
         begin(&r, "jobs.list");
         nmzp_mw_kint(&r.w, "limit", 1001);
         client_for(&c, &g_alice);
-        res = call_on(&c, &r, NULL, &e);
-        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 to 1000"),
-              "a limit of 1001 by default: %s (%s)", res, nmzp_error_message(&e));
+        res = call_on(&c, &r, &v, &e);
+        items = nmzp_get(v, "items");
+        nmzp_get_int(v, "total", &total);
+        CHECK(!strcmp(res, "ok") && items && (long long)items->n == (total < 1000 ? total : 1000) &&
+                  !nmzp_get_str(v, "next") == (total <= 1000),
+              "a limit of 1001 by default: a page of 1000 at most (%s, %zu of %lld) %s", res, items ? items->n : 0, total,
+              nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
         nmzp_error_clear(&e);
         nmzp_client_free(&c);
         proc_stop(&g_proc);
-        { /* (round 5d) max_page is at least 1000, the page older 2.x clients ask for in one request: 999 does not
-           * start, saying why; 1000 does, and a limit below 1 is still refused */
-            int code = run_once("users", "--set", "limits.max_page=999", NULL);
-            CHECK(code != 0 && file_has("once.out", "max_page: must be 1000 or more, got '999'") &&
-                      file_has("once.out", "older 2.x clients ask for 1000 items"),
-                  "max_page 999 refuses to start, saying why (exit %d)", code);
+        { /* (round 5e) a server set below 1000 starts: its page is that for a client of now (wide_sizes in its
+           * HELLO), and 1000 for a round-4a client or older (none: it asks for 1000 in one request) */
+            long long total2 = 0;
+            const nmzp_val *it2;
+            CHECK(start("users", "limits.max_page=3") == 0, "the server starts with max_page 3");
+            client_for(&c, &g_alice);
+            begin(&r, "jobs.list");
+            res = call_on(&c, &r, &v, NULL);
+            it2 = nmzp_get(v, "items");
+            nmzp_get_int(v, "total", &total2);
+            CHECK(!strcmp(res, "ok") && it2 && it2->n == 3 && total2 > 3 && nmzp_get_str(v, "next"),
+                  "max_page 3: a page of 3 without a limit, and \"next\" (%s, %zu of %lld)", res, it2 ? it2->n : 0, total2);
+            nmzp_val_free(v);
+            v = NULL;
+            { /* a limit of 1000 (as every client before round 5e asks): pages of 3, "next" after "next", every job */
+                char cur[64] = "";
+                long long seen = 0, pages = 0;
+                int all_ok = 1;
+                do {
+                    begin(&r, "jobs.list");
+                    nmzp_mw_kint(&r.w, "limit", 1000);
+                    if (cur[0]) nmzp_mw_kstr(&r.w, "cursor", cur);
+                    res = call_on(&c, &r, &v, NULL);
+                    it2 = nmzp_get(v, "items");
+                    all_ok = all_ok && !strcmp(res, "ok") && it2 && it2->n <= 3;
+                    seen += it2 ? (long long)it2->n : 0;
+                    pages++;
+                    snprintf(cur, sizeof cur, "%s", nmzp_get_str(v, "next") ? nmzp_get_str(v, "next") : "");
+                    nmzp_val_free(v);
+                    v = NULL;
+                } while (all_ok && cur[0]);
+                CHECK(all_ok && seen == total2, "max_page 3: a limit of 1000 gets pages of 3, and every job by \"next\" "
+                      "(%lld of %lld, %lld pages)", seen, total2, pages);
+            }
+            begin(&r, "server.info");
+            res = call_on(&c, &r, &v, NULL);
+            {
+                long long mp = 0;
+                nmzp_get_int(nmzp_get(v, "limits"), "max_page", &mp);
+                CHECK(mp == 3, "server.info says the page: limits.max_page %lld (%s)", mp, res);
+            }
+            nmzp_val_free(v);
+            v = NULL;
+            begin(&r, "jobs.list");
+            nmzp_mw_kint(&r.w, "limit", 0);
+            res = call_on(&c, &r, NULL, &e);
+            CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 or more"),
+                  "max_page 3: a limit of 0 refused (%s: %s)", res, nmzp_error_message(&e));
+            nmzp_error_clear(&e);
+            nmzp_client_free(&c);
+            client_for(&c, &g_alice); /* as a round-4a client: its HELLO without wide_sizes */
+            c.wide_sizes_in = 0;
+            begin(&r, "jobs.list");
+            nmzp_mw_kint(&r.w, "limit", 1000);
+            res = call_on(&c, &r, &v, NULL);
+            it2 = nmzp_get(v, "items");
+            CHECK(!strcmp(res, "ok") && it2 && (long long)it2->n == (total2 < 1000 ? total2 : 1000),
+                  "max_page 3: a client without wide_sizes still gets its page of 1000 (%s, %zu)", res, it2 ? it2->n : 0);
+            nmzp_val_free(v);
+            v = NULL;
+            begin(&r, "server.info");
+            res = call_on(&c, &r, &v, NULL);
+            {
+                long long mp = 0;
+                nmzp_get_int(nmzp_get(v, "limits"), "max_page", &mp);
+                CHECK(mp == 1000, "... and server.info says 1000 to it (%lld, %s)", mp, res);
+            }
+            nmzp_val_free(v);
+            v = NULL;
+            begin(&r, "jobs.list");
+            res = call_on(&c, &r, &v, NULL);
+            it2 = nmzp_get(v, "items");
+            CHECK(!strcmp(res, "ok") && it2 && (long long)it2->n == (total2 < 100 ? total2 : 100),
+                  "... and the default page of 100 without a limit (%s, %zu)", res, it2 ? it2->n : 0);
+            nmzp_val_free(v);
+            v = NULL;
+            nmzp_client_free(&c);
+            proc_stop(&g_proc);
         }
         CHECK(start("users", "limits.max_page=1000") == 0, "the server starts with max_page 1000");
         client_for(&c, &g_alice);
@@ -1056,7 +1134,7 @@ static void t_jobs(void) {
         begin(&r, "jobs.list");
         nmzp_mw_kint(&r.w, "limit", 0);
         res = call_on(&c, &r, NULL, &e);
-        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 to 1000"),
+        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 or more (a page holds up to 1000 here)"),
               "a limit of 0: %s (%s)", res, nmzp_error_message(&e));
         nmzp_error_clear(&e);
         nmzp_client_free(&c);
@@ -1075,9 +1153,12 @@ static void t_jobs(void) {
         v = NULL;
         begin(&r, "jobs.list");
         nmzp_mw_kint(&r.w, "limit", 3001);
-        res = call_on(&c, &r, NULL, &e);
-        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 to 3000"),
-              "a limit of 3001: %s (%s)", res, nmzp_error_message(&e));
+        res = call_on(&c, &r, &v, &e);
+        items = nmzp_get(v, "items");
+        CHECK(!strcmp(res, "ok") && items && (long long)items->n == (total < 3000 ? total : 3000),
+              "a limit of 3001: a page of 3000 at most (%s, %zu) %s", res, items ? items->n : 0, nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
         nmzp_error_clear(&e);
         nmzp_client_free(&c);
         begin(&r, "users.list");

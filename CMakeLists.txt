@@ -28,7 +28,7 @@ set(NMZ_LIBRARY_REF "7ea3b78bf3f1f5efef594071d5b36012091e5b64" CACHE STRING
     "Commit of the NeuroMZ library fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
 set(NMZ_LIBRARY_REPO "https://github.com/mzprog/neuromz.git" CACHE STRING "Git URL of the NeuroMZ library")
 set(NMZ_LOCAL_PATH "" CACHE PATH "A local checkout of the library instead (e.g. ../neuromz)")
-set(NMZP_REF "72188029a32bde0a840570636cc63fe858643ba3" CACHE STRING
+set(NMZP_REF "0eba163a5c453e7c4b0fe70a94a8a2bda12dedf8" CACHE STRING
     "Commit of neuromz-protocol fetched from GitHub (a full SHA on its 2.3.0-dev; a branch or tag to try one)")
 set(NMZP_REPO "https://github.com/mzprog/neuromz-protocol.git" CACHE STRING "Git URL of neuromz-protocol")
 set(NMZP_LOCAL_PATH "" CACHE PATH "A local checkout of neuromz-protocol instead")
@@ -99,7 +99,7 @@ else()
                                               -Wmissing-prototypes -Wvla $<$<BOOL:${NMZS_WERROR}>:-Werror>>)
 endif()
 
-set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/jobs_files.c src/jobs_run.c src/jobs_batches.c src/jobs_plan.c src/derive.c src/log.c src/plat.c src/store.c src/accounts.c src/settings.c
+set(NMZS_SOURCES src/api.c src/auth.c src/config.c src/conn.c src/jobs.c src/jobs_files.c src/jobs_run.c src/jobs_batches.c src/jobs_plan.c src/jobs_versions.c src/derive.c src/log.c src/plat.c src/store.c src/accounts.c src/settings.c
                  src/work.c src/dcache.c src/mcache.c src/build.c src/private.c src/chat.c)
 add_library(nmzs_core STATIC ${NMZS_SOURCES})
 set_target_properties(nmzs_core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

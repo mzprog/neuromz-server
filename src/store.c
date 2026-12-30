@@ -32,6 +32,7 @@
  * Settings are read before the store's lock is taken, never under it. */
 #include <limits.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -48,6 +49,8 @@ typedef struct mrec {
     long long wseq; /* the store's count of writes when this one was written, kept (the newest version) */
     unsigned char *desc, *desc_short; /* work_describe's members as an encoded map (full / short) */
     size_t desc_n, desc_short_n;
+    int wonly; /* (round 5e: weights-only-versions) its file holds its weights only, no optimizer state (0: not known) */
+    int strip_failed; /* (round 5e) its strip failed: not tried again before a restart */
     struct mrec *next;
 } mrec;
 
@@ -56,12 +59,30 @@ typedef struct drec {
     char rel[CFG_PATH], file[CFG_PATH]; /* registered: the path as given and as resolved */
     long long size, created, last_used, trained;
     int in_use; /* queued or running jobs that read it */
+    /* (round 5e) the models it trained or validated (their names without @, comma-separated; NULL: none known), kept
+     * in its metadata from 2.3.0 on: `datasets delete -m MODEL` */
+    char *models;
+    /* (round 5e) a part cut for a plan's stage (g_cuts, not a dataset of the store): the job it is for, and the
+     * dataset it is cut from */
+    char cut_job[24], cut_of[NAME_N];
+    long long cut_off, cut_len, cut_head; /* its bytes in that dataset's file: its header's, then from cut_off */
+    char cut_src_sha[65];                 /* that dataset's content when the plan was made */
+    int on_disk;                          /* 0 not cut now, 1 cut (its file is there), 2 being cut */
+    int cut_users;                        /* (a dataset) the parts registered on it: no upload replaces it */
+    int cut_gone;                         /* its job is released: it goes once its cutter is done with it */
     struct drec *next;
 } drec;
+
+static void free_set(drec *d) {
+    if (d) free(d->models);
+    free(d);
+}
 
 static plat_mutex g_mu = PLAT_MUTEX_INIT;
 static mrec *g_models;
 static drec *g_sets;
+static drec *g_cuts; /* (round 5e) the parts cut for plans' stages now (each its job's: store_part_scope) */
+static NMZS_TLS char t_scope[24]; /* (round 5e) the job this thread reads data for: its parts are found by name */
 static char g_client_dir[CFG_PATH];
 static unsigned long long g_stamp; /* the last stamp given */
 static long long g_wseq;           /* the last write's number, kept in the metadata */
@@ -104,11 +125,85 @@ static mrec *find_model(const char *project, const char *name) {
     return NULL;
 }
 
-static drec *find_set(const char *project, const char *name) {
+/* a dataset of the store (not a part cut for a stage) */
+static drec *find_stored(const char *project, const char *name) {
     drec *d;
     for (d = g_sets; d; d = d->next)
         if (!strcmp(d->name, name) && !strcmp(d->project, project)) return d;
     return NULL;
+}
+
+/* the dataset a job reads by that name: (round 5e) the part cut for this thread's job first, then the store's */
+static drec *find_set(const char *project, const char *name) {
+    drec *d;
+    if (t_scope[0])
+        for (d = g_cuts; d; d = d->next)
+            if (!strcmp(d->name, name) && !strcmp(d->project, project) && !strcmp(d->cut_job, t_scope) && !d->cut_gone)
+                return d;
+    return find_stored(project, name);
+}
+
+/* (round 5e) NAME.pNN (two digits or more): the name of a part of dataset NAME, the old way's (stored) or a stage's;
+ * base gets NAME. 1 = it is one */
+static int part_name(const char *name, char *base, size_t bn) {
+    const char *p = strrchr(name, '.');
+    const char *q;
+    if (!p || p == name || p[1] != 'p' || !p[2] || !p[3]) return 0;
+    for (q = p + 2; *q; q++)
+        if (*q < '0' || *q > '9') return 0;
+    if ((size_t)(p - name) >= bn) return 0;
+    memcpy(base, name, (size_t)(p - name));
+    base[p - name] = '\0';
+    return 1;
+}
+
+/* (round 5e) a model's name in a comma-separated list */
+static int in_list(const char *list, const char *name) {
+    size_t n = strlen(name);
+    const char *p = list;
+    while (p && *p) {
+        const char *c = strchr(p, ',');
+        size_t l = c ? (size_t)(c - p) : strlen(p);
+        if (l == n && !memcmp(p, name, n)) return 1;
+        p = c ? c + 1 : NULL;
+    }
+    return 0;
+}
+
+/* (round 5e) name added to the list (0), or it is there (0), or out of memory (-1) */
+static int list_add(char **list, const char *name) {
+    size_t a, b;
+    char *n;
+    if (in_list(*list, name)) return 0;
+    a = *list ? strlen(*list) : 0;
+    b = strlen(name);
+    if (!(n = realloc(*list, a + b + 2))) return -1;
+    if (a) n[a++] = ',';
+    memcpy(n + a, name, b + 1);
+    *list = n;
+    return 0;
+}
+
+/* (round 5e) name taken out of the list (1 = it was in it); an empty list is NULL */
+static int list_drop(char **list, const char *name) {
+    size_t n = strlen(name);
+    char *p = *list;
+    while (p && *p) {
+        char *c = strchr(p, ',');
+        size_t l = c ? (size_t)(c - p) : strlen(p);
+        if (l == n && !memcmp(p, name, n)) {
+            if (c) memmove(p, c + 1, strlen(c + 1) + 1);
+            else if (p > *list) p[-1] = '\0';
+            else p[0] = '\0';
+            if (!(*list)[0]) {
+                free(*list);
+                *list = NULL;
+            }
+            return 1;
+        }
+        p = c ? c + 1 : NULL;
+    }
+    return 0;
 }
 
 /* the owner of a thing, its project's owner, or an admin may change it */
@@ -396,6 +491,7 @@ static void write_model_meta(const mrec *m) {
     if (m->upload_sha[0]) nmzp_jw_kstr(&w, "upload_sha256", m->upload_sha);
     if (m->job[0]) nmzp_jw_kstr(&w, "job", m->job);
     if (m->wseq) nmzp_jw_kint(&w, "write_seq", m->wseq);
+    if (m->wonly) nmzp_jw_kbool(&w, "weights_only", 1); /* (round 5e) */
     { /* (2.3.0) the file as it is now: at start-up, a file that differs was replaced after this was written */
         char nmz[CFG_PATH];
         if (!model_path(m, nmz, sizeof nmz)) {
@@ -411,12 +507,158 @@ static void write_model_meta(const mrec *m) {
     nmzp_buf_free(&b);
 }
 
-static void remove_model_files(const mrec *m) {
-    mcache_forget(m->project, m->name); /* a loaded copy is never served again */
-    char dir[CFG_PATH], p[CFG_PATH];
-    if (!model_path(m, p, sizeof p)) plat_remove(p);
-    if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, p, sizeof p)) plat_remove(p);
+/* ------------------------------------------------- what a deletion frees (round 5e)
+ * A file removed frees its bytes only when it has no other name on the disk (a hard link) and the removal
+ * happened: a removal that fails (Windows: another program has the file open without sharing its deletion) is
+ * kept in g_left and tried again at every sweep, and said in "kept"; it was ignored, and the file stayed for good */
+
+typedef struct gone_file {
+    char *path;
+    long long bytes;
+    struct gone_file *next;
+} gone_file;
+static gone_file *g_left; /* (g_mu) */
+
+static int still_there(const char *path) {
+    plat_fid id;
+    return !plat_file_id(path, &id);
 }
+
+/* path removed (0), or kept to try again (-1); lock held */
+static int rm_path(const char *path) {
+    plat_fid id;
+    gone_file *l;
+    if (plat_file_id(path, &id)) return 0; /* absent */
+    if (!plat_remove(path) || !still_there(path)) return 0;
+    for (l = g_left; l; l = l->next)
+        if (!strcmp(l->path, path)) return -1;
+    if ((l = calloc(1, sizeof *l)) != NULL && (l->path = malloc(strlen(path) + 1)) != NULL) {
+        strcpy(l->path, path);
+        l->bytes = id.size;
+        l->next = g_left;
+        g_left = l;
+        log_line(LOG_WARN, "store", "file=%s message=%s", log_quote(path),
+                 log_quote("could not be removed (another program has it open?): tried again at every sweep"));
+    } else {
+        free(l);
+    }
+    return -1;
+}
+
+void store_tally_kept(store_tally *t, long long bytes, const char *why, const char *fmt, ...) {
+    va_list ap;
+    char what[512];
+    store_kept *k;
+    if (!t) return;
+    va_start(ap, fmt);
+    vsnprintf(what, sizeof what, fmt, ap);
+    va_end(ap);
+    for (k = t->k; k && k < t->k + t->n; k++)
+        if (!strcmp(k->what, what) && !strcmp(k->why, why)) return; /* (said once) */
+    if (t->n == t->cap) {
+        int cap = t->cap ? t->cap * 2 : 8;
+        store_kept *nk = realloc(t->k, (size_t)cap * sizeof *nk);
+        if (!nk) return;
+        t->k = nk;
+        t->cap = cap;
+    }
+    k = &t->k[t->n];
+    k->what = malloc(strlen(what) + 1);
+    k->why = malloc(strlen(why) + 1);
+    if (!k->what || !k->why) {
+        free(k->what);
+        free(k->why);
+        return;
+    }
+    strcpy(k->what, what);
+    strcpy(k->why, why);
+    k->bytes = bytes;
+    t->n++;
+}
+
+void store_tally_json(const store_tally *t, nmzp_mw *w) {
+    int i;
+    nmzp_mw_kint(w, "listed", t->listed);
+    nmzp_mw_kint(w, "freed", t->freed);
+    nmzp_mw_key(w, "kept");
+    nmzp_mw_arr(w);
+    for (i = 0; i < t->n; i++) {
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "what", t->k[i].what);
+        nmzp_mw_kint(w, "bytes", t->k[i].bytes);
+        nmzp_mw_kstr(w, "why", t->k[i].why);
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_arr(w);
+}
+
+void store_tally_free(store_tally *t) {
+    int i;
+    for (i = 0; t && i < t->n; i++) {
+        free(t->k[i].what);
+        free(t->k[i].why);
+    }
+    if (t) free(t->k);
+    if (t) memset(t, 0, sizeof *t);
+}
+
+#define WHY_LINK "the file has another name on the server's disk (a hard link): its bytes stay until that one goes"
+#define WHY_OPEN "it could not be removed (another program has the file open?): the server tries again at every sweep"
+
+/* one file of a deletion: counted (listed: in what the list says the thing takes), removed unless dry, and what it
+ * frees added; lock held */
+static void tally_file(store_tally *t, const char *path, int listed, int dry, const char *what) {
+    plat_fid id;
+    if (plat_file_id(path, &id)) return; /* absent */
+    if (t && listed) t->listed += id.size;
+    if (dry) {
+        if (t && id.links > 1) store_tally_kept(t, id.size, WHY_LINK, "%s", what);
+        else if (t) t->freed += id.size;
+        return;
+    }
+    if (rm_path(path)) {
+        if (t) store_tally_kept(t, id.size, WHY_OPEN, "%s", what);
+    } else if (t && id.links > 1) {
+        store_tally_kept(t, id.size, WHY_LINK, "%s", what);
+    } else if (t) {
+        t->freed += id.size;
+    }
+}
+
+/* the sweep: removals that failed, tried again (a few calls, no reading) */
+static void retry_removals(void) {
+    gone_file **pp = &g_left;
+    while (*pp) {
+        gone_file *l = *pp;
+        if (!plat_remove(l->path) || !still_there(l->path)) {
+            log_line(LOG_INFO, "store", "file=%s message=%s", log_quote(l->path), log_quote("removed at last"));
+            *pp = l->next;
+            free(l->path);
+            free(l);
+        } else {
+            pp = &l->next;
+        }
+    }
+}
+
+/* (round 5e) the bytes of removals that failed, still on the disk */
+long long store_left_bytes(void) {
+    long long n = 0;
+    gone_file *l;
+    plat_lock(&g_mu);
+    for (l = g_left; l; l = l->next) n += l->bytes;
+    plat_unlock(&g_mu);
+    return n;
+}
+
+static void remove_model_files_t(const mrec *m, store_tally *t, int dry) {
+    char dir[CFG_PATH], p[CFG_PATH];
+    if (!dry) mcache_forget(m->project, m->name); /* a loaded copy is never served again */
+    if (!model_path(m, p, sizeof p)) tally_file(t, p, 1, dry, m->name);
+    if (!model_dir(m, dir, sizeof dir) && !meta_path(dir, m->name, p, sizeof p)) tally_file(t, p, 0, dry, m->name);
+}
+
+static void remove_model_files(const mrec *m) { remove_model_files_t(m, NULL, 0); }
 
 static void free_model(mrec *m) {
     free(m->desc);
@@ -499,6 +741,10 @@ static void load_model_meta(const char *file, void *ud) {
     if (nmzp_json_get_num(j, "downloaded", &d)) m->downloaded = (long long)d;
     if (nmzp_json_get_num(j, "write_seq", &d) && (m->wseq = (long long)d) > g_wseq) g_wseq = m->wseq;
     if (nmzp_json_get_str(j, "job")) snprintf(m->job, sizeof m->job, "%.23s", nmzp_json_get_str(j, "job"));
+    {
+        int wo = 0;
+        if (nmzp_json_get_bool(j, "weights_only", &wo)) m->wonly = wo != 0;
+    }
     if (nmzp_json_get_str(j, "upload_sha256") && strlen(nmzp_json_get_str(j, "upload_sha256")) == 64)
         snprintf(m->upload_sha, sizeof m->upload_sha, "%s", nmzp_json_get_str(j, "upload_sha256"));
     m->last_used = nmzp_json_get_num(j, "last_used", &d) ? (long long)d : m->updated;
@@ -611,6 +857,14 @@ static void load_set_meta(const char *file, void *ud) {
     if (nmzp_json_get_num(j, "created", &v)) d->created = (long long)v;
     d->last_used = nmzp_json_get_num(j, "last_used", &v) ? (long long)v : d->created;
     if (nmzp_json_get_num(j, "trained", &v)) d->trained = (long long)v;
+    { /* (round 5e) the models it trained or validated */
+        const nmzp_json *ms = nmzp_json_get(j, "models");
+        size_t k;
+        for (k = 0; ms && ms->type == NMZP_JSON_ARRAY && k < ms->n; k++) {
+            const char *mn = nmzp_json_str(nmzp_json_at(ms, k));
+            if (mn && store_model_name_valid(mn) && list_add(&d->models, mn)) break;
+        }
+    }
     nmzp_json_free(j);
     if (!strcmp(d->source, "upload")) {
         char data[NAME_X];
@@ -619,11 +873,18 @@ static void load_set_meta(const char *file, void *ud) {
     }
     if (!plat_exists(d->file)) {
         log_line(LOG_WARN, "store", "dataset=%s message=%s", name, log_quote("its file is missing: skipped"));
-        free(d);
+        free_set(d);
         return;
     }
     d->next = g_sets;
     g_sets = d;
+}
+
+static int parts_dir(const char *project, char *out, size_t n);
+
+static void remove_in(const char *file, void *ud) {
+    char p[CFG_PATH];
+    if (!plat_join(p, sizeof p, (const char *)ud, file)) plat_remove(p);
 }
 
 static void load_project(const char *project, void *ud) {
@@ -645,6 +906,13 @@ static void load_project(const char *project, void *ud) {
         plat_list_dir(sc.dir, ".nmz", wipe_stray_client, &sc);
     }
     if (!set_dir(project, sc.dir, sizeof sc.dir) && plat_is_dir(sc.dir)) plat_list_dir(sc.dir, ".meta.json", load_set_meta, &sc);
+    { /* (round 5e) the parts cut for stages before a stop: cut again when their stages run */
+        char pd[CFG_PATH];
+        if (!parts_dir(project, pd, sizeof pd) && plat_is_dir(pd)) {
+            plat_list_dir(pd, ".data", remove_in, pd);
+            plat_list_dir(pd, ".tmp", remove_in, pd);
+        }
+    }
 }
 
 int store_init(char *err, size_t errn) {
@@ -680,7 +948,7 @@ void store_shutdown(void) { /* client models stay (with their metadata): their r
     while (g_sets) {
         drec *d = g_sets;
         g_sets = d->next;
-        free(d);
+        free_set(d);
     }
     plat_unlock(&g_mu);
 }
@@ -709,6 +977,7 @@ static void model_object(const mrec *m, int full, const retention *r, nmzp_mw *w
     if (m->upload_sha[0]) nmzp_mw_kstr(w, "upload_sha256", m->upload_sha); /* model-dedupe */
     if (m->job[0]) nmzp_mw_kstr(w, "job", m->job); /* the job that made this version */
     if (m->busy[0]) nmzp_mw_kstr(w, "training_job", m->busy);
+    if (m->wonly) nmzp_mw_kbool(w, "weights_only", 1); /* (round 5e) no optimizer state: training it starts that anew */
     if (full ? m->desc : m->desc_short) {
         nmzp_mw_members(w, full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n);
         api_size_scan(full ? m->desc : m->desc_short, full ? m->desc_n : m->desc_short_n, NULL); /* (§4.5) */
@@ -801,7 +1070,7 @@ int store_model_image_output(const char *project, const char *name) {
     int r;
     plat_lock(&g_mu);
     m = find_model(project, name);
-    if (m && m->desc_short) v = nmzp_decode(m->desc_short, m->desc_short_n, err, sizeof err);
+    if (m && m->desc_short) v = nmzp_decode_ex(m->desc_short, m->desc_short_n, 0, 0, err, sizeof err);
     plat_unlock(&g_mu);
     r = v && !nmzp_is_nil(nmzp_get(v, "image_output")) && !nmzp_get(v, "diffusion");
     nmzp_val_free(v);
@@ -1071,6 +1340,8 @@ static int put_model(const char *project, const char *name, const user *u, const
             m->stamp = ++g_stamp; /* the cached copies are stale now */
             m->wseq = ++g_wseq;
             m->size = size;
+            m->wonly = 0; /* (round 5e: a new file: not known) */
+            m->strip_failed = 0;
             free(m->desc);
             free(m->desc_short);
             m->desc = desc;
@@ -1089,6 +1360,7 @@ static int put_model(const char *project, const char *name, const user *u, const
     plat_unlock(&g_mu);
     if (!r) mcache_forget(project, name);
     if (r) plat_remove(tmp);
+    if (!r && strchr(name, '@')) versions_poke(); /* (round 5e) a version saved: the older ones lose their state */
     free(desc);
     free(desc_short);
     return r;
@@ -1124,6 +1396,12 @@ static int version_of(const char *s, const char *base) {
 /* the record name, and with all every saved version of it too (name@*); every one is checked (owner,
  * a training claim) before any is deleted, so it is all or nothing. w (optional) gets the names deleted. */
 int store_delete_model(const char *project, const char *name, const user *u, int all, nmzp_mw *w, api_error *e) {
+    return store_delete_model_t(project, name, u, all, 0, NULL, w, e);
+}
+
+/* (round 5e: delete-preview) dry: nothing deleted, what it would free counted in t */
+int store_delete_model_t(const char *project, const char *name, const user *u, int all, int dry, store_tally *t,
+                         nmzp_mw *w, api_error *e) {
     mrec **pp, *m;
     int r = 0, found = 0;
     plat_lock(&g_mu);
@@ -1131,7 +1409,8 @@ int store_delete_model(const char *project, const char *name, const user *u, int
         if (strcmp(m->project, project) || (strcmp(m->name, name) && !(all && version_of(m->name, name)))) continue;
         found++;
         if (!may_change(u, project, m->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", m->name, m->owner);
-        else if (m->busy[0]) r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", m->name, m->busy);
+        else if (m->busy[0] && !dry) /* (a dry run says it: "blocked_by") */
+            r = api_fail(e, NMZP_E_CONFLICT, "the model '%s' is being trained by job %s", m->name, m->busy);
     }
     if (!r && !found) r = api_fail(e, NMZP_E_NOT_FOUND, "no model named '%s' in project %s", name, project);
     if (!r) {
@@ -1143,7 +1422,11 @@ int store_delete_model(const char *project, const char *name, const user *u, int
                 continue;
             }
             if (w) nmzp_mw_str(w, m->name);
-            remove_model_files(m);
+            remove_model_files_t(m, t, dry);
+            if (dry) {
+                pp = &m->next;
+                continue;
+            }
             *pp = m->next;
             free_model(m);
         }
@@ -1282,6 +1565,58 @@ int store_newest_version(const char *project, const char *name, char *out, size_
 
 /* ---------------------------------------------------------- datasets */
 
+/* (round 5e) a list's names as an array */
+static void list_array(nmzp_mw *w, const char *list) {
+    const char *p = list;
+    nmzp_mw_arr(w);
+    while (p && *p) {
+        const char *c = strchr(p, ',');
+        nmzp_mw_strn(w, p, c ? (size_t)(c - p) : strlen(p));
+        p = c ? c + 1 : NULL;
+    }
+    nmzp_mw_end_arr(w);
+}
+
+/* (round 5e) the parts on disk of dataset d: the old way's (stored datasets NAME.pNN) and those cut for stages now
+ * (lock held) */
+static void parts_of(const drec *d, int64_t *count, long long *size) {
+    const drec *o;
+    char base[NAME_N];
+    *count = 0;
+    *size = 0;
+    for (o = g_sets; o; o = o->next)
+        if (o != d && !strcmp(o->project, d->project) && part_name(o->name, base, sizeof base) && !strcmp(base, d->name)) {
+            ++*count;
+            *size += strcmp(o->source, "upload") ? 0 : o->size;
+        }
+    for (o = g_cuts; o; o = o->next)
+        if (!strcmp(o->project, d->project) && !strcmp(o->cut_of, d->name)) {
+            ++*count;
+            *size += o->size;
+        }
+}
+
+/* (round 5e: datasets-delete-many) "models", "part_of", "parts", each when it applies (lock held) */
+static void set_extras(const drec *d, nmzp_mw *w) {
+    char base[NAME_N];
+    int64_t np;
+    long long ps;
+    if (d->models) {
+        nmzp_mw_key(w, "models");
+        list_array(w, d->models);
+    }
+    if (d->cut_of[0]) nmzp_mw_kstr(w, "part_of", d->cut_of);
+    else if (part_name(d->name, base, sizeof base) && find_stored(d->project, base)) nmzp_mw_kstr(w, "part_of", base);
+    parts_of(d, &np, &ps);
+    if (np) {
+        nmzp_mw_key(w, "parts");
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "count", np);
+        nmzp_mw_kint(w, "size", ps);
+        nmzp_mw_end_map(w);
+    }
+}
+
 static void dataset_object(const drec *d, const retention *r, nmzp_mw *w) {
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "name", d->name);
@@ -1298,6 +1633,7 @@ static void dataset_object(const drec *d, const retention *r, nmzp_mw *w) {
     if (r && (r->conds & RET_TTL)) nmzp_mw_kint(w, "expires", d->last_used + (long long)r->ttl_hours * 3600);
     else nmzp_mw_knil(w, "expires");
     if (r && (r->conds & RET_AFTER_TRAINING)) nmzp_mw_kbool(w, "deleted_after_training", 1);
+    set_extras(d, w);
     nmzp_mw_end_map(w);
 }
 
@@ -1318,6 +1654,18 @@ static void write_set_meta(const drec *d) {
     nmzp_jw_kint(&w, "created", d->created);
     nmzp_jw_kint(&w, "last_used", d->last_used);
     if (d->trained) nmzp_jw_kint(&w, "trained", d->trained);
+    if (d->models) { /* (round 5e) */
+        const char *p = d->models;
+        nmzp_jw_key(&w, "models");
+        nmzp_jw_arr(&w);
+        while (*p) {
+            const char *c = strchr(p, ',');
+            nmzp_jw_strn(&w, p, c ? (size_t)(c - p) : strlen(p));
+            if (!c) break;
+            p = c + 1;
+        }
+        nmzp_jw_end_arr(&w);
+    }
     if (!strcmp(d->source, "path")) {
         nmzp_jw_kstr(&w, "path", d->rel);
         nmzp_jw_kstr(&w, "file", d->file);
@@ -1327,15 +1675,37 @@ static void write_set_meta(const drec *d) {
     nmzp_buf_free(&b);
 }
 
-static void remove_set_files(const drec *d) { /* lock held */
-    char dir[CFG_PATH], p[CFG_PATH];
+/* (round 5e) the datasets going with d in one deletion (skip: 1 = going too; NULL = d alone) say which datasets'
+ * content is shared; lock held */
+static void remove_set_files_t(const drec *d, store_tally *t, int dry, int (*going)(const drec *, void *), void *ud) {
+    char dir[CFG_PATH], p[CFG_PATH], cf[CFG_PATH];
     const drec *o;
-    if (!strcmp(d->source, "upload")) plat_remove(d->file);
-    if (!set_dir(d->project, dir, sizeof dir) && !meta_path(dir, d->name, p, sizeof p)) plat_remove(p);
+    if (!strcmp(d->source, "upload")) {
+        tally_file(t, d->file, 1, dry, d->name);
+    } else if (t) { /* registered by path: the server never removes the file it points to */
+        long long sz = plat_file_size(d->file);
+        if (sz > 0) {
+            t->listed += sz;
+            store_tally_kept(t, sz, "registered by its path (datasets.register): the server never deletes that file",
+                             "%s", d->name);
+        }
+    }
+    if (!set_dir(d->project, dir, sizeof dir) && !meta_path(dir, d->name, p, sizeof p)) tally_file(t, p, 0, dry, d->name);
     for (o = g_sets; o; o = o->next) /* the parsed copy is shared by every dataset of this content */
-        if (o != d && !strcmp(o->sha256, d->sha256)) return;
-    dcache_forget(d->sha256);
+        if (o != d && !strcmp(o->sha256, d->sha256) && !(going && going(o, ud))) {
+            if (t && d->sha256[0] && !dcache_copy_path(d->sha256, cf, sizeof cf) && plat_file_size(cf) > 0)
+                store_tally_kept(t, plat_file_size(cf), "another dataset holds the same content and still uses it",
+                                 "the parsed copy of %s, shared with %s", d->name, o->name);
+            return;
+        }
+    if (t && d->sha256[0] && !dcache_copy_path(d->sha256, cf, sizeof cf)) {
+        plat_fid id;
+        if (!plat_file_id(cf, &id)) t->freed += id.size; /* (not listed: the server's own copy) */
+    }
+    if (!dry) dcache_forget(d->sha256);
 }
+
+static void remove_set_files(const drec *d) { remove_set_files_t(d, NULL, 0, NULL, NULL); }
 
 static int check_format(const char *format, const char *labels, api_error *e) {
     if (strcmp(format, "csv") && strcmp(format, "nmzd") && strcmp(format, "text") && strcmp(format, "idx-images") &&
@@ -1348,6 +1718,11 @@ static int check_format(const char *format, const char *labels, api_error *e) {
 }
 
 /* insert or replace d (lock held); 0 = ok */
+/* (round 5e) an upload or a registration over a dataset whose parts a plan's stages still cut */
+static const char k_cut_conflict[] = "the dataset '%s' is cut into parts for the stages of a plan still to run: replaced, "
+                                     "they would not be the data the plan cut (upload it under another name, or cancel "
+                                     "the plan's stages first)";
+
 static int put_set(drec *d, const user *u, int overwrite, int *created, api_error *e) {
     drec **pp;
     for (pp = &g_sets; *pp && (strcmp((*pp)->name, d->name) || strcmp((*pp)->project, d->project)); pp = &(*pp)->next) {
@@ -1357,13 +1732,19 @@ static int put_set(drec *d, const user *u, int overwrite, int *created, api_erro
                         d->project);
     if (*pp && !may_change(u, d->project, (*pp)->owner))
         return api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", d->name, (*pp)->owner);
+    if (*pp && (*pp)->cut_users && strcmp((*pp)->sha256, d->sha256)) return api_fail(e, NMZP_E_CONFLICT, k_cut_conflict, d->name);
     if (*pp) {
         drec *old = *pp;
         snprintf(d->owner, sizeof d->owner, "%s", old->owner);
         d->in_use = old->in_use;
+        d->cut_users = old->cut_users;
+        if (!d->models && !strcmp(old->sha256, d->sha256)) { /* (round 5e) the same content: its models stay */
+            d->models = old->models;
+            old->models = NULL;
+        }
         d->next = old->next;
         *pp = d;
-        free(old);
+        free_set(old);
         if (created) *created = 0;
     } else {
         d->next = g_sets;
@@ -1396,14 +1777,14 @@ int store_put_dataset(const char *project, const char *name, const user *u, cons
     snprintf(d->labels, sizeof d->labels, "%s", labels ? labels : "");
     snprintf(d->source, sizeof d->source, "upload");
     if (file_sha256(from, d->sha256)) {
-        free(d);
+        free_set(d);
         return api_fail(e, NMZP_E_INTERNAL, "cannot read the uploaded dataset");
     }
     d->size = n;
     d->created = d->last_used = nmzp_now();
     snprintf(file, sizeof file, "%s.data", name);
     if (plat_join(final, sizeof final, dir, file)) {
-        free(d);
+        free_set(d);
         return api_fail(e, NMZP_E_INTERNAL, "the dataset path is too long");
     }
     snprintf(d->file, sizeof d->file, "%s", final);
@@ -1415,14 +1796,17 @@ int store_put_dataset(const char *project, const char *name, const user *u, cons
     if (!r && old && !overwrite)
         r = api_fail(e, NMZP_E_CONFLICT, "a dataset named '%s' exists in project %s (\"overwrite\": true replaces it)", name, project);
     if (!r && old && !may_change(u, project, old->owner)) r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", name, old->owner);
+    if (!r && old && old->cut_users && strcmp(old->sha256, d->sha256)) /* (round 5e) before its file is replaced */
+        r = api_fail(e, NMZP_E_CONFLICT, k_cut_conflict, name);
     if (!r && plat_rename_replace(from, final)) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the dataset");
     if (r) {
         plat_unlock(&g_mu);
-        free(d);
+        free_set(d);
         return -1;
     }
     r = put_set(d, u, 1, created, e);
-    if (!r && w) dataset_object(d, &rt, w);
+    if (r) free_set(d);
+    else if (w) dataset_object(d, &rt, w);
     plat_unlock(&g_mu);
     return r;
 }
@@ -1477,7 +1861,7 @@ int store_register_dataset(const char *project, const char *name, const user *u,
                         (int)sizeof d->rel - 1);
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     if (resolve_rooted(rel_path, d->file, sizeof d->file, e)) {
-        free(d);
+        free_set(d);
         return -1;
     }
     snprintf(d->project, sizeof d->project, "%s", project);
@@ -1495,7 +1879,7 @@ int store_register_dataset(const char *project, const char *name, const user *u,
     settings_retention(project, SET_DATASET_RETENTION, &rt);
     plat_lock(&g_mu);
     r = put_set(d, u, overwrite, created, e);
-    if (r) free(d);
+    if (r) free_set(d);
     else if (w) dataset_object(d, &rt, w);
     plat_unlock(&g_mu);
     return r;
@@ -1555,7 +1939,7 @@ int store_delete_dataset(const char *project, const char *name, const user *u, a
     else {
         remove_set_files(d);
         *pp = d->next;
-        free(d);
+        free_set(d);
     }
     plat_unlock(&g_mu);
     return r;
@@ -1602,6 +1986,10 @@ void store_dataset_use(const char *project, const char *name, int delta, int tra
     drec *d;
     plat_lock(&g_mu);
     d = find_set(project, name);
+    if (d && d->cut_of[0]) { /* (round 5e) a stage's part: its dataset is in use (trained: the part was, as before) */
+        d = find_stored(project, d->cut_of);
+        trained = 0;
+    }
     if (d) {
         d->in_use += delta;
         if (d->in_use < 0) d->in_use = 0;
@@ -1643,7 +2031,7 @@ int store_project_purge(const char *project, api_error *e) {
         }
         remove_set_files(d);
         *pd = d->next;
-        free(d);
+        free_set(d);
     }
     plat_unlock(&g_mu);
     return 0;
@@ -1704,6 +2092,7 @@ void store_sweep(long long now) {
     mrec **pp;
     drec **pd;
     plat_lock(&g_mu);
+    retry_removals(); /* (round 5e) */
     for (pp = &g_models; *pp;) {
         mrec *m = *pp;
         const pret *p = policy_of(pol, np, m->project);
@@ -1736,7 +2125,7 @@ void store_sweep(long long now) {
             log_line(LOG_INFO, "store", "project=%s dataset=%s message=%s", d->project, d->name,
                      log_quote(why[0] == 't' && why[1] == 'r' ? "retention: deleted after training" : "retention: deleted, unused for its ttl"));
             *pd = d->next;
-            free(d);
+            free_set(d);
             continue;
         }
         pd = &d->next;
@@ -2001,4 +2390,733 @@ int store_put_image(const char *project, const char *hex, const void *p, size_t 
         return -1;
     }
     return 0;
+}
+
+/* ------------------------------------------------- the parts of a plan's stages (round 5e: split-on-demand)
+ * A plan splits a dataset by its cut points only: each stage's part is cut from the dataset just before the stage
+ * reads it (its header, then its bytes), into a file of the server's own (DATASETS/.projects/P/.parts/JOB.K.data,
+ * not a dataset of the store), and deleted once it is read: on the disk a dataset takes its own size and one part.
+ * No two parts of one dataset are on the disk at once: a job (or the prefetch of the next stage) cuts its parts
+ * when no other part of their datasets is there. */
+
+static plat_cond g_cut_cv;
+static int g_cut_cv_made;
+
+static void cut_cv(void) {
+    if (!g_cut_cv_made) {
+        plat_cond_init(&g_cut_cv);
+        g_cut_cv_made = 1;
+    }
+}
+
+void store_part_scope(const char *job, char saved[24]) {
+    if (saved) snprintf(saved, 24, "%s", t_scope);
+    snprintf(t_scope, sizeof t_scope, "%s", job ? job : "");
+}
+
+static int parts_dir(const char *project, char *out, size_t n) {
+    char dir[CFG_PATH];
+    return set_dir(project, dir, sizeof dir) || plat_join(out, n, dir, ".parts");
+}
+
+int store_parts_register(const char *project, const char *job, const store_part_spec *p, int n) {
+    int k, r = 0;
+    drec *d;
+    char dir[CFG_PATH];
+    if (n <= 0 || parts_dir(project, dir, sizeof dir)) return n <= 0 ? 0 : -1;
+    plat_lock(&g_mu);
+    for (d = g_cuts; d; d = d->next)
+        if (!strcmp(d->cut_job, job) && !strcmp(d->project, project) && !d->cut_gone) break;
+    for (k = 0; !d && k < n && !r; k++) { /* (once: a job held again keeps its parts) */
+        drec *src = find_stored(project, p[k].dataset), *c;
+        char file[48];
+        if (!src || !(c = calloc(1, sizeof *c))) {
+            r = -1;
+            break;
+        }
+        snprintf(c->project, sizeof c->project, "%s", project);
+        snprintf(c->name, sizeof c->name, "%s", p[k].name);
+        snprintf(c->owner, sizeof c->owner, "%s", src->owner);
+        snprintf(c->format, sizeof c->format, "%s", src->format);
+        snprintf(c->sha256, sizeof c->sha256, "%s", p[k].sha256);
+        snprintf(c->source, sizeof c->source, "part");
+        snprintf(c->cut_job, sizeof c->cut_job, "%s", job);
+        snprintf(c->cut_of, sizeof c->cut_of, "%s", src->name);
+        snprintf(c->cut_src_sha, sizeof c->cut_src_sha, "%s", p[k].source_sha256);
+        c->cut_off = p[k].offset;
+        c->cut_len = p[k].bytes;
+        c->cut_head = p[k].header;
+        c->size = p[k].header + p[k].bytes;
+        c->created = c->last_used = nmzp_now();
+        snprintf(file, sizeof file, "%s.%d.data", job, k + 1);
+        plat_join(c->file, sizeof c->file, dir, file);
+        src->cut_users++;
+        c->next = g_cuts;
+        g_cuts = c;
+    }
+    plat_unlock(&g_mu);
+    return r;
+}
+
+/* the parts cut now of that dataset other than the job's; lock held */
+static int other_cut_on_disk(const char *project, const char *dataset, const char *job) {
+    const drec *o;
+    for (o = g_cuts; o; o = o->next)
+        if (o->on_disk && !strcmp(o->project, project) && !strcmp(o->cut_of, dataset) && strcmp(o->cut_job, job)) return 1;
+    return 0;
+}
+
+/* a part's file gone (lock held); its parsed copy too when no dataset of the store has its content */
+static void drop_cut(drec *c) {
+    const drec *o;
+    int shared = 0;
+    if (!c->on_disk) return;
+    rm_path(c->file);
+    c->on_disk = 0;
+    for (o = g_sets; o && !shared; o = o->next) shared = !strcmp(o->sha256, c->sha256);
+    for (o = g_cuts; o && !shared; o = o->next) shared = o != c && o->on_disk && !strcmp(o->sha256, c->sha256);
+    if (!shared) dcache_forget(c->sha256);
+}
+
+/* the parts of released jobs, done with: gone (lock held) */
+static void reap_cuts(void) {
+    drec **pp = &g_cuts;
+    while (*pp) {
+        drec *c = *pp;
+        if (c->cut_gone && c->on_disk != 2) {
+            drec *src = find_stored(c->project, c->cut_of);
+            drop_cut(c);
+            if (src && src->cut_users > 0) src->cut_users--;
+            *pp = c->next;
+            free_set(c);
+        } else {
+            pp = &c->next;
+        }
+    }
+}
+
+void store_parts_drop(const char *project, const char *job) {
+    drec *c;
+    int any = 0;
+    plat_lock(&g_mu);
+    reap_cuts();
+    for (c = g_cuts; c; c = c->next)
+        if (c->on_disk == 1 && !strcmp(c->cut_job, job) && !strcmp(c->project, project)) {
+            drop_cut(c);
+            any = 1;
+        }
+    if (any && g_cut_cv_made) plat_cond_broadcast(&g_cut_cv);
+    plat_unlock(&g_mu);
+}
+
+void store_parts_forget(const char *project, const char *job) {
+    drec **pp;
+    int any = 0;
+    plat_lock(&g_mu);
+    for (pp = &g_cuts; *pp;) {
+        drec *c = *pp;
+        if (strcmp(c->cut_job, job) || strcmp(c->project, project)) {
+            pp = &c->next;
+            continue;
+        }
+        if (c->on_disk == 2) { /* being cut (the prefetch): it goes when its cutter is done */
+            c->cut_gone = 1;
+            pp = &c->next;
+            continue;
+        }
+        drop_cut(c);
+        {
+            drec *src = find_stored(project, c->cut_of);
+            if (src && src->cut_users > 0) src->cut_users--;
+        }
+        *pp = c->next;
+        free_set(c);
+        any = 1;
+    }
+    if (any && g_cut_cv_made) plat_cond_broadcast(&g_cut_cv);
+    plat_unlock(&g_mu);
+}
+
+void store_parts_on_disk(const char *project, const char *job, const char *name, int *on_disk) {
+    const drec *c;
+    *on_disk = 0;
+    plat_lock(&g_mu);
+    for (c = g_cuts; c; c = c->next)
+        if (!strcmp(c->cut_job, job) && !strcmp(c->project, project) && !strcmp(c->name, name)) *on_disk = c->on_disk == 1;
+    plat_unlock(&g_mu);
+}
+
+int store_dataset_cut_users(const char *project, const char *name) {
+    const drec *d;
+    int n;
+    plat_lock(&g_mu);
+    d = find_stored(project, name);
+    n = d ? d->cut_users : 0;
+    plat_unlock(&g_mu);
+    return n;
+}
+
+typedef struct cut_job_part {
+    drec *c;
+    char name[NAME_N], dataset[NAME_N], file[CFG_PATH], from[CFG_PATH], sha[65];
+    long long off, len, head;
+} cut_job_part;
+
+/* the bytes of one part written to its file (its header first), and their SHA-256 checked */
+static int write_part(const cut_job_part *p, api_error *e) {
+    char tmp[CFG_PATH + 8], dir[CFG_PATH], hex[65];
+    FILE *in = plat_fopen(p->from, "rb"), *out = NULL;
+    unsigned char buf[65536], dig[32];
+    nmzp_sha256 h;
+    long long left;
+    int bad = 0;
+    snprintf(dir, sizeof dir, "%s", p->file);
+    {
+        char *sl = strrchr(dir, PLAT_SEP);
+        if (sl) *sl = '\0';
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp", p->file);
+    if (!in) return api_fail(e, NMZP_E_INTERNAL, "dataset %s cannot be read to cut its part %s", p->dataset, p->name);
+    if (plat_mkdirs(dir) || !(out = plat_fopen(tmp, "wb"))) {
+        fclose(in);
+        return api_fail(e, NMZP_E_INTERNAL, "the part %s of dataset %s cannot be written", p->name, p->dataset);
+    }
+    nmzp_sha256_init(&h);
+    for (left = p->head; left > 0 && !bad;) { /* the header */
+        size_t want = left < (long long)sizeof buf ? (size_t)left : sizeof buf, got = fread(buf, 1, want, in);
+        if (!got) bad = 1;
+        else if (fwrite(buf, 1, got, out) != got) bad = 2;
+        nmzp_sha256_update(&h, buf, got);
+        left -= (long long)got;
+    }
+    if (!bad && plat_fseek64(in, p->off)) bad = 1;
+    for (left = p->len; left > 0 && !bad;) {
+        size_t want = left < (long long)sizeof buf ? (size_t)left : sizeof buf, got = fread(buf, 1, want, in);
+        if (!got) bad = 1;
+        else if (fwrite(buf, 1, got, out) != got) bad = 2;
+        nmzp_sha256_update(&h, buf, got);
+        left -= (long long)got;
+    }
+    fclose(in);
+    if (fclose(out) && !bad) bad = 2;
+    nmzp_sha256_final(&h, dig);
+    nmzp_hex(dig, 32, hex);
+    if (!bad && strcmp(hex, p->sha)) bad = 3;
+    if (!bad && plat_rename_replace(tmp, p->file)) bad = 2;
+    if (bad) plat_remove(tmp);
+    if (bad == 2) return api_fail(e, NMZP_E_INTERNAL, "the part %s of dataset %s cannot be written (disk full?)", p->name, p->dataset);
+    if (bad)
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s changed since the plan was made: its part %s is not the "
+                        "data the plan cut; make the plan again", p->dataset, p->name);
+    return 0;
+}
+
+int store_parts_cut(const char *project, const char *job, int wait_ms, api_error *e) {
+    cut_job_part *ps = NULL;
+    drec *c;
+    int n = 0, k, r = 0, waited = 0;
+    cut_cv();
+    plat_lock(&g_mu);
+    for (;;) {
+        int busy = 0;
+        n = 0;
+        for (c = g_cuts; c; c = c->next)
+            if (!strcmp(c->cut_job, job) && !strcmp(c->project, project) && !c->cut_gone) {
+                if (c->on_disk == 2) busy = 1; /* this job's own, being cut by the prefetch */
+                else if (!c->on_disk) {
+                    n++;
+                    busy |= other_cut_on_disk(project, c->cut_of, job);
+                }
+            }
+        if (!n && !busy) {
+            plat_unlock(&g_mu);
+            return 0;
+        }
+        if (!busy) break;
+        if (waited || wait_ms <= 0) {
+            plat_unlock(&g_mu);
+            return 1;
+        }
+        plat_cond_wait(&g_cut_cv, &g_mu, wait_ms);
+        waited = 1;
+    }
+    if (!(ps = calloc((size_t)n, sizeof *ps))) {
+        plat_unlock(&g_mu);
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    }
+    for (k = 0, c = g_cuts; c && !r; c = c->next) {
+        drec *src;
+        if (strcmp(c->cut_job, job) || strcmp(c->project, project) || c->on_disk || c->cut_gone) continue;
+        src = find_stored(project, c->cut_of);
+        if (!src) {
+            r = api_fail(e, NMZP_E_NOT_FOUND, "dataset %s is gone: its part %s cannot be cut", c->cut_of, c->name);
+            break;
+        }
+        if (strcmp(src->sha256, c->cut_src_sha)) {
+            r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s changed since the plan was made: its part %s is not the "
+                         "data the plan cut; make the plan again", c->cut_of, c->name);
+            break;
+        }
+        ps[k].c = c;
+        snprintf(ps[k].name, sizeof ps[k].name, "%s", c->name);
+        snprintf(ps[k].dataset, sizeof ps[k].dataset, "%s", c->cut_of);
+        snprintf(ps[k].file, sizeof ps[k].file, "%s", c->file);
+        snprintf(ps[k].from, sizeof ps[k].from, "%s", src->file);
+        snprintf(ps[k].sha, sizeof ps[k].sha, "%s", c->sha256);
+        ps[k].off = c->cut_off;
+        ps[k].len = c->cut_len;
+        ps[k].head = c->cut_head;
+        c->on_disk = 2;
+        k++;
+    }
+    n = k;
+    plat_unlock(&g_mu);
+    for (k = 0; k < n; k++) {
+        if (!r) r = write_part(&ps[k], e);
+        plat_lock(&g_mu);
+        ps[k].c->on_disk = r ? 0 : 1; /* (registered until its job is released: the entry stays) */
+        if (r) rm_path(ps[k].file);
+        plat_unlock(&g_mu);
+        if (!r)
+            log_line(LOG_INFO, "dataset", "project=%s job=%s part=%s dataset=%s bytes=%lld message=%s", project, job,
+                     ps[k].name, ps[k].dataset, ps[k].head + ps[k].len, log_quote("cut for its stage"));
+    }
+    if (r) { /* none of them stays: the job fails, or tries again */
+        plat_lock(&g_mu);
+        for (k = 0; k < n; k++)
+            if (ps[k].c->on_disk == 1) drop_cut(ps[k].c);
+        plat_unlock(&g_mu);
+    }
+    plat_lock(&g_mu);
+    reap_cuts();
+    plat_cond_broadcast(&g_cut_cv);
+    plat_unlock(&g_mu);
+    free(ps);
+    return r;
+}
+
+int store_part_ensure(const char *project, const char *name, api_error *e) {
+    drec *c;
+    char job[24];
+    int want = 0, r;
+    plat_lock(&g_mu);
+    snprintf(job, sizeof job, "%s", t_scope);
+    for (c = g_cuts; c && job[0]; c = c->next)
+        if (!strcmp(c->cut_job, job) && !strcmp(c->project, project) && !strcmp(c->name, name) && !c->cut_gone &&
+            c->on_disk != 1)
+            want = 1;
+    plat_unlock(&g_mu);
+    if (!want) return 0;
+    while ((r = store_parts_cut(project, job, 250, e)) == 1) { /* (another part of its dataset is read now: soon gone) */
+    }
+    return r ? -1 : 0;
+}
+
+/* ------------------------------------------------- the models of a dataset (round 5e: datasets-delete-many) */
+
+static void model_base(const char *model, char *out, size_t n) {
+    const char *at = strchr(model, '@');
+    size_t l = at ? (size_t)(at - model) : strlen(model);
+    if (l >= n) l = n - 1;
+    memcpy(out, model, l);
+    out[l] = '\0';
+}
+
+static void link_one(drec *d, const char *model) {
+    if (d && !in_list(d->models, model) && !list_add(&d->models, model)) write_set_meta(d);
+}
+
+void store_dataset_link(const char *project, const char *name, const char *model) {
+    drec *d;
+    char base[NAME_N], mb[NAME_N];
+    model_base(model, mb, sizeof mb);
+    if (!mb[0]) return;
+    plat_lock(&g_mu);
+    d = find_set(project, name);
+    if (d && d->cut_of[0]) d = find_stored(project, d->cut_of); /* a stage's part: its dataset */
+    link_one(d, mb);
+    if (d && part_name(d->name, base, sizeof base)) link_one(find_stored(project, base), mb); /* an old part: NAME */
+    plat_unlock(&g_mu);
+}
+
+void store_datasets_relink(const char *project, const char *from, const char *to) {
+    drec *d;
+    plat_lock(&g_mu);
+    for (d = g_sets; d; d = d->next)
+        if (!strcmp(d->project, project) && list_drop(&d->models, from)) {
+            if (to) list_add(&d->models, to);
+            write_set_meta(d);
+        }
+    plat_unlock(&g_mu);
+}
+
+static int backfill_marker(char *out, size_t n) { return plat_join(out, n, g_srv.cfg.datasets_dir, ".models-linked"); }
+
+int store_links_backfilled(void) {
+    char p[CFG_PATH];
+    return !backfill_marker(p, sizeof p) && plat_exists(p);
+}
+
+void store_links_backfill_done(void) {
+    char p[CFG_PATH];
+    static const char text[] = "the datasets' models were linked from the kept job records once (2.3.0's round 5e)\n";
+    if (!backfill_marker(p, sizeof p)) plat_write_file(p, text, sizeof text - 1);
+}
+
+/* ------------------------------------------------- deleting datasets (round 5e: datasets-delete-many) */
+
+static store_dsel_item *sel_find(store_dsel *s, const char *name) {
+    int i;
+    for (i = 0; i < s->n; i++)
+        if (!strcmp(s->it[i].name, name)) return &s->it[i];
+    return NULL;
+}
+
+static store_dsel_item *sel_add(store_dsel *s, const drec *d) {
+    store_dsel_item *it = sel_find(s, d->name);
+    if (it) return it;
+    if (s->n == s->cap) {
+        int cap = s->cap ? s->cap * 2 : 16;
+        store_dsel_item *ni = realloc(s->it, (size_t)cap * sizeof *ni);
+        if (!ni) return NULL;
+        s->it = ni;
+        s->cap = cap;
+    }
+    it = &s->it[s->n++];
+    memset(it, 0, sizeof *it);
+    snprintf(it->name, sizeof it->name, "%s", d->name);
+    it->size = strcmp(d->source, "upload") ? plat_file_size(d->file) : d->size;
+    if (d->models) {
+        it->models = malloc(strlen(d->models) + 1);
+        if (it->models) strcpy(it->models, d->models);
+    }
+    return it;
+}
+
+void store_dsel_free(store_dsel *s) {
+    int i;
+    for (i = 0; i < s->n; i++) {
+        free(s->it[i].parts);
+        free(s->it[i].models);
+        free(s->it[i].drop);
+        free(s->it[i].kept_for);
+    }
+    for (i = 0; i < s->nm; i++) free(s->m[i].datasets);
+    free(s->it);
+    free(s->m);
+    memset(s, 0, sizeof *s);
+}
+
+/* is name (a model) one of the request's */
+static int named(const char *const *models, int n, const char *name) {
+    int k;
+    char mb[NAME_N];
+    for (k = 0; k < n; k++) {
+        model_base(models[k], mb, sizeof mb);
+        if (!strcmp(mb, name)) return 1;
+    }
+    return 0;
+}
+
+static int has_history(const char *project, const char *model) {
+    const mrec *m;
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->project, project) && (!strcmp(m->name, model) || version_of(m->name, model)) && m->job[0]) return 1;
+    return 0;
+}
+
+static int model_known(const char *project, const char *model) {
+    const mrec *m;
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->project, project) && (!strcmp(m->name, model) || version_of(m->name, model))) return 1;
+    return 0;
+}
+
+int store_datasets_select(const char *project, const user *u, const char *const *names, int n_names,
+                          const char *const *models, int n_models, int truncate, store_dsel *sel, api_error *e) {
+    drec *d;
+    int k, r = 0, i;
+    memset(sel, 0, sizeof *sel);
+    plat_lock(&g_mu);
+    if (truncate)
+        for (d = g_sets; d && !r; d = d->next)
+            if (!strcmp(d->project, project) && !sel_add(sel, d)) r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    for (k = 0; k < n_names && !r; k++) {
+        const char *nm = names[k];
+        size_t l = strlen(nm);
+        if (l && nm[l - 1] == '*') { /* NAME*: every dataset whose name starts with NAME */
+            char *seen = NULL;
+            int hits = 0;
+            if (l == 1) {
+                r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "a pattern is the start of a name and *: * alone would be "
+                             "every dataset of the project (datasets.truncate deletes them all)");
+                break;
+            }
+            for (d = g_sets; d && !r; d = d->next) {
+                const char *p;
+                if (strcmp(d->project, project) || strncmp(d->name, nm, l - 1)) continue;
+                hits++;
+                for (p = d->models; p && *p;) { /* the models they belong to */
+                    const char *c = strchr(p, ',');
+                    char one[NAME_N];
+                    size_t ol = c ? (size_t)(c - p) : strlen(p);
+                    if (ol < sizeof one) {
+                        memcpy(one, p, ol);
+                        one[ol] = '\0';
+                        if (list_add(&seen, one)) r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+                    }
+                    p = c ? c + 1 : NULL;
+                }
+            }
+            if (!r && !hits) r = api_fail(e, NMZP_E_NOT_FOUND, "no dataset's name in project %s starts with '%.*s'",
+                                          project, (int)(l - 1), nm);
+            if (!r && seen && strchr(seen, ','))
+                r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "the datasets %s matches belong to more than one model (%s): "
+                             "name them, or delete one model's datasets (models)", nm, seen);
+            free(seen);
+            for (d = g_sets; d && !r; d = d->next)
+                if (!strcmp(d->project, project) && !strncmp(d->name, nm, l - 1) && !sel_add(sel, d))
+                    r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        } else {
+            d = find_stored(project, nm);
+            if (!d) r = api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s' in project %s", nm, project);
+            else if (!sel_add(sel, d)) r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        }
+    }
+    if (!r && n_models && !(sel->m = calloc((size_t)n_models, sizeof *sel->m))) r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    for (k = 0; k < n_models && !r; k++) { /* a model's datasets: every one it trained or validated */
+        store_dsel_model *m = &sel->m[sel->nm];
+        model_base(models[k], m->name, sizeof m->name);
+        for (i = 0; i < sel->nm && strcmp(sel->m[i].name, m->name); i++) {
+        }
+        if (i < sel->nm) continue; /* (named twice) */
+        sel->nm++;
+        for (d = g_sets; d && !r; d = d->next) {
+            store_dsel_item *it;
+            const char *p;
+            int others = 0;
+            if (strcmp(d->project, project) || !in_list(d->models, m->name)) continue;
+            m->known = 1;
+            if (list_add(&m->datasets, d->name) || !(it = sel_add(sel, d))) {
+                r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+                break;
+            }
+            for (p = d->models; p && *p;) { /* a model not named keeps it: unlinked only */
+                const char *c = strchr(p, ',');
+                char one[NAME_N];
+                size_t ol = c ? (size_t)(c - p) : strlen(p);
+                if (ol < sizeof one) {
+                    memcpy(one, p, ol);
+                    one[ol] = '\0';
+                    if (!named(models, n_models, one)) {
+                        others = 1;
+                        list_add(&it->kept_for, one);
+                    }
+                }
+                p = c ? c + 1 : NULL;
+            }
+            if (others) {
+                it->unlink = 1;
+                list_add(&it->drop, m->name);
+            }
+        }
+        if (!m->known)
+            m->note = !model_known(project, m->name) ? "no such model, and no dataset is linked to it"
+                      : has_history(project, m->name)
+                          ? "its datasets are not known: it trained before the server kept which datasets a model "
+                            "trained on (2.3.0's round 5e), or they are deleted; delete them by name"
+                          : "no dataset is linked to it: it was not trained on this server";
+    }
+    for (k = 0; k < n_names && !r; k++) { /* a dataset named is deleted for every model */
+        store_dsel_item *it;
+        size_t l = strlen(names[k]);
+        for (i = 0; i < sel->n; i++) {
+            it = &sel->it[i];
+            if ((l && names[k][l - 1] == '*') ? !strncmp(it->name, names[k], l - 1) : !strcmp(it->name, names[k])) {
+                it->unlink = 0;
+            }
+        }
+    }
+    for (i = 0; i < sel->n && !r; i++) { /* each one's parts go with it (NAME.pNN), and who may delete it */
+        store_dsel_item *it = &sel->it[i];
+        char base[NAME_N];
+        d = find_stored(project, it->name);
+        if (!d) continue;
+        it->in_use = d->in_use;
+        if (!may_change(u, project, d->owner)) {
+            r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", d->name, d->owner);
+            break;
+        }
+        if (it->unlink) continue;
+        for (d = g_sets; d && !r; d = d->next)
+            if (!strcmp(d->project, project) && part_name(d->name, base, sizeof base) && !strcmp(base, it->name) &&
+                !sel_find(sel, d->name)) {
+                if (!may_change(u, project, d->owner))
+                    r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", d->name, d->owner);
+                else if (list_add(&it->parts, d->name))
+                    r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+                else
+                    it->in_use += d->in_use;
+            }
+    }
+    plat_unlock(&g_mu);
+    if (r) store_dsel_free(sel);
+    return r;
+}
+
+static int going(const drec *o, void *ud) {
+    store_dsel *s = (store_dsel *)ud;
+    int i;
+    for (i = 0; i < s->n; i++) {
+        if (s->it[i].unlink) continue;
+        if (!strcmp(s->it[i].name, o->name) || in_list(s->it[i].parts, o->name)) return 1;
+    }
+    return 0;
+}
+
+int store_datasets_apply(const char *project, const user *u, store_dsel *sel, int dry, store_tally *t, api_error *e) {
+    int i, r = 0;
+    drec **pp, *d;
+    plat_lock(&g_mu);
+    for (i = 0; i < sel->n && !r; i++) { /* checked again: a job may have taken one since */
+        store_dsel_item *it = &sel->it[i];
+        if (it->unlink) continue;
+        for (d = g_sets; d; d = d->next) {
+            if (strcmp(d->project, project)) continue;
+            if (strcmp(d->name, it->name) && !in_list(it->parts, d->name)) continue;
+            if (d->in_use && !dry) {
+                r = api_fail(e, NMZP_E_CONFLICT, "the dataset '%s' is used by %d queued or running job(s)", d->name, d->in_use);
+                break;
+            }
+            if (!may_change(u, project, d->owner)) {
+                r = api_fail(e, NMZP_E_FORBIDDEN, "the dataset '%s' belongs to %s", d->name, d->owner);
+                break;
+            }
+        }
+    }
+    for (i = 0; i < sel->n && !r; i++) {
+        store_dsel_item *it = &sel->it[i];
+        long long before = t ? t->freed : 0;
+        if (it->unlink) {
+            if (!dry && (d = find_stored(project, it->name)) != NULL) {
+                const char *p = it->drop;
+                while (p && *p) {
+                    const char *c = strchr(p, ',');
+                    char one[NAME_N];
+                    size_t ol = c ? (size_t)(c - p) : strlen(p);
+                    if (ol < sizeof one) {
+                        memcpy(one, p, ol);
+                        one[ol] = '\0';
+                        list_drop(&d->models, one);
+                    }
+                    p = c ? c + 1 : NULL;
+                }
+                write_set_meta(d);
+            }
+            continue;
+        }
+        for (pp = &g_sets; *pp;) {
+            d = *pp;
+            if (strcmp(d->project, project) || (strcmp(d->name, it->name) && !in_list(it->parts, d->name))) {
+                pp = &d->next;
+                continue;
+            }
+            remove_set_files_t(d, t, dry, going, sel);
+            if (dry) {
+                pp = &d->next;
+                continue;
+            }
+            *pp = d->next;
+            free_set(d);
+        }
+        it->freed = t ? t->freed - before : 0;
+    }
+    plat_unlock(&g_mu);
+    return r;
+}
+
+long long store_model_size(const char *project, const char *name) {
+    mrec *m;
+    long long n = -1;
+    plat_lock(&g_mu);
+    m = find_model(project, name);
+    if (m) n = m->size;
+    plat_unlock(&g_mu);
+    return n;
+}
+
+/* ------------------------------------------------- older versions keep their weights only (round 5e)
+ * [storage] version_optimizer_state = newest: only the newest version of a model (MODEL@x), MODEL@checkpoint and the
+ * model itself keep the optimizer's state; the others are copied without it (nmz_file_copy NMZ_SAVE_NO_OPTIMIZER)
+ * by a thread of their own (jobs_versions.c), each one when no waiting or running job names it */
+
+static int is_checkpoint(const char *name) {
+    size_t n = strlen(name);
+    return n > 11 && !strcmp(name + n - 11, "@checkpoint");
+}
+
+int store_strip_candidates(store_strip **out, int *n) {
+    mrec *m, *o;
+    int cap = 0;
+    *out = NULL;
+    *n = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) {
+        const char *at = strchr(m->name, '@');
+        char base[NAME_N];
+        int newest = 1;
+        if (!at || m->wonly || m->strip_failed || m->busy[0] || is_checkpoint(m->name)) continue;
+        model_base(m->name, base, sizeof base);
+        for (o = g_models; o && newest; o = o->next) /* a newer version of its model: it is not the newest */
+            if (o != m && !strcmp(o->project, m->project) && version_of(o->name, base) && !is_checkpoint(o->name) &&
+                (o->updated > m->updated || (o->updated == m->updated && o->wseq > m->wseq)))
+                newest = 0;
+        if (newest) continue;
+        if (*n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            store_strip *ns = realloc(*out, (size_t)nc * sizeof *ns);
+            if (!ns) break;
+            *out = ns;
+            cap = nc;
+        }
+        memset(&(*out)[*n], 0, sizeof **out);
+        snprintf((*out)[*n].project, sizeof (*out)[*n].project, "%s", m->project);
+        snprintf((*out)[*n].name, sizeof (*out)[*n].name, "%s", m->name);
+        model_path(m, (*out)[*n].path, sizeof (*out)[*n].path);
+        (*out)[*n].file_stamp = plat_file_stamp((*out)[*n].path);
+        (*out)[*n].size = m->size;
+        ++*n;
+    }
+    plat_unlock(&g_mu);
+    return 0;
+}
+
+int store_strip_done(const store_strip *c, const char *tmp, int had_state, int failed) {
+    mrec *m;
+    int r = -1;
+    plat_lock(&g_mu);
+    m = find_model(c->project, c->name);
+    if (m && failed) {
+        m->strip_failed = 1;
+    } else if (m && plat_file_stamp(c->path) == c->file_stamp && !m->busy[0]) { /* the same file: not written since */
+        if (!had_state) {
+            m->wonly = 1;
+            write_model_meta(m);
+            r = 0;
+        } else if (!plat_rename_replace(tmp, c->path)) {
+            (void)plat_sync_parent(c->path);
+            m->wonly = 1;
+            m->size = plat_file_size(c->path);
+            m->upload_sha[0] = '\0'; /* not the file it was uploaded as any more */
+            m->stamp = ++g_stamp;     /* the cached copies are stale (its updated time, its newness, stay) */
+            write_model_meta(m);
+            r = 0;
+        } else {
+            m->strip_failed = 1; /* (Windows: the file is open; tried again after a restart) */
+        }
+    }
+    plat_unlock(&g_mu);
+    if (tmp && r) plat_remove(tmp);
+    if (!r && had_state) mcache_forget(c->project, c->name);
+    return r;
 }

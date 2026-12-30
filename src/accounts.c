@@ -929,14 +929,19 @@ static int need_users(api_error *e) {
 
 static int is_admin(const request *rq) { return (rq->u.perms & PERM_ADMIN) != 0; }
 
-/* paging over names (sorted): limit (1..[limits] max_page, default 100; 2.3.0: max_page was 1000, fixed, and is at
- * least 1000) and cursor of the request */
+/* paging over names (sorted): limit (1 or more, a page of [limits] max_page at most, default 100 or max_page when
+ * smaller; 2.3.0: max_page was 1000, fixed, and a larger limit refused) and cursor of the request; (round 5e) a
+ * client of round 4a or older (no wide_sizes) keeps a page of up to 1000, as api.c's lists */
 static int page_args(const request *rq, int64_t *limit, const char **cursor, api_error *e) {
+    int64_t most = g_srv.cfg.max_page;
     long long l = 100;
     const nmzp_val *c = nmzp_get(rq->args, "cursor");
-    if (nmzp_get(rq->args, "limit") && (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > g_srv.cfg.max_page))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to %lld", (long long)g_srv.cfg.max_page);
+    if (!conn_wide_sizes(rq->conn) && most < MAX_PAGE_LEAST) most = MAX_PAGE_LEAST;
+    else if (l > most) l = (long long)most;
+    if (nmzp_get(rq->args, "limit") && (!nmzp_get_int(rq->args, "limit", &l) || l < 1))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 or more (a page holds up to %lld here)", (long long)most);
     if (!nmzp_is_nil(c) && !nmzp_str(c)) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
+    if (l > most) l = (long long)most; /* (round 5e) the server's page: the rest follows "next" */
     *limit = (int64_t)l;
     *cursor = nmzp_str(c);
     return 0;

@@ -567,6 +567,7 @@ static void keep_for_next(job *j, nmz_net **net) {
 typedef struct prefetch {
     plat_thread th;
     int started, n;
+    int cut; /* (round 5e) the job's stage cuts parts: the prefetch cuts them for its reading, then deletes them */
     int64_t n_inputs;
     double looked; /* when the model's queue was last looked at */
     char project[NAME_N], job[24];
@@ -582,10 +583,22 @@ static int prefetch_due(const prefetch *p, double now) { return !p->started && n
 
 static void prefetch_run(void *arg) {
     prefetch *p = (prefetch *)arg;
-    nmzp_val *req = nmzp_decode(p->body, p->body_n, NULL, 0);
+    nmzp_val *req = nmzp_decode_ex(p->body, p->body_n, 0, 0, NULL, 0);
     int64_t limit = 0;
     int k, header = -1, hb;
     long long lv;
+    store_part_scope(p->job, NULL); /* (round 5e) the next stage's parts by their names */
+    if (p->cut) { /* cut now, unless another part of their datasets is on the disk: then the stage cuts them itself */
+        api_error ce;
+        memset(&ce, 0, sizeof ce);
+        k = store_parts_cut(p->project, p->job, 0, &ce);
+        api_error_clear(&ce);
+        if (k) { /* (the job says what is wrong) */
+            nmzp_val_free(req);
+            store_part_scope(NULL, NULL);
+            return;
+        }
+    }
     if (req && nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv; /* as run_job (2.3.0: whole; it was 2e9 at most) */
     if (req && nmzp_get_bool(req, "header", &hb)) header = hb;
     for (k = 0; k < p->n; k++) {
@@ -606,6 +619,10 @@ static void prefetch_run(void *arg) {
     for (k = 0; req && k < p->n; k++) /* then the datasets, as the job makes them (normalize_from: no limit) */
         (void)work_data_prepare(&p->made, p->project, p->n_inputs, p->names[k], p->kinds[k] ? 0 : limit,
                                 header, req, p->kinds[k] == WORK_DATA_VALIDATION ? WORK_DATA_VALIDATION : 0);
+    if (p->cut) store_parts_drop(p->project, p->job); /* (round 5e) read: in memory for the stage (it cuts them
+                                                       * again only when these are not its), and off the disk: never
+                                                       * two parts of a dataset there at once, a long stage's included */
+    store_part_scope(NULL, NULL);
     nmzp_val_free(req);
 }
 
@@ -630,6 +647,7 @@ static void prefetch_next(job *j, prefetch *p) {
         (p->body = malloc(n->body_n + 1)) != NULL) {
         snprintf(p->project, sizeof p->project, "%s", n->project);
         snprintf(p->job, sizeof p->job, "%s", n->id);
+        p->cut = n->n_parts > 0;
         memcpy(p->body, n->body, n->body_n);
         p->body_n = n->body_n;
         if (n->n_sets)
@@ -664,6 +682,14 @@ static void prefetch_end(prefetch *p) {
     free(p->kinds);
     free(p->body);
     memset(p, 0, sizeof *p);
+}
+
+/* (round 5e) every part of the job's stage read ahead into this worker's memory */
+static int parts_prepared(const job *j) {
+    int k;
+    for (k = 0; k < j->n_parts; k++)
+        if (!work_prepared_holds(j->parts[k].name)) return 0;
+    return 1;
 }
 
 static void stopped_by_server(job *j) {
@@ -914,12 +940,13 @@ void run_job(job *j) {
     j->phase[0] = '\0'; /* (a job run again) */
     plat_unlock(&g_mu);
     work_prepared_start(j->id); /* the datasets made for this job ahead, if any (others go) */
+    store_part_scope(j->id, NULL); /* (round 5e) its stage's parts by their names, on this thread */
     snprintf(owner.name, sizeof owner.name, "%s", j->owner);
     owner.perms = j->owner_perms;
     owner.legacy = j->owner_legacy;
     snprintf(owner.project, sizeof owner.project, "%s", j->project);
     work_project(j->project);
-    req = nmzp_decode(j->body, j->body_n, NULL, 0);
+    req = nmzp_decode_ex(j->body, j->body_n, 0, 0, NULL, 0);
     snprintf(want, sizeof want, "%s", j->device_req);
     plat_lock(&g_mu);
     if (!strcmp(want, "auto") && g_srv.cuda_usable && gpu_exhausted(j)) snprintf(want, sizeof want, "cpu"); /* the budget */
@@ -999,6 +1026,28 @@ void run_job(job *j) {
         if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e) || work_load(path, &net, &e))
             goto failed;
     }
+    if (!strcmp(j->type, "train") && !j->resume_epoch) { /* (round 5e) a trained model's file without its optimizer
+                                                           * state (an older version's copy): it starts from zero */
+        int64_t ot = 0;
+        if (nmz_net_optimizer_state(net, &ot) < 0 && nmz_net_step(net) > 0) {
+            plat_lock(&g_mu);
+            if (!j->opt_reset) {
+                nmzp_buf nb;
+                nmzp_mw nw;
+                j->opt_reset = 1;
+                nmzp_buf_init(&nb);
+                nmzp_mw_init(&nw, &nb);
+                nmzp_mw_map(&nw);
+                nmzp_mw_kstr(&nw, "note", k_opt_reset_note);
+                nmzp_mw_end_map(&nw);
+                if (!nmzp_mw_done(&nw)) push_event(j, "note", nb.data, nb.len);
+                nmzp_buf_free(&nb);
+                write_job(j);
+            }
+            plat_unlock(&g_mu);
+            log_line(LOG_INFO, "job", "id=%s message=%s", j->id, log_quote(k_opt_reset_note));
+        }
+    }
     tm_model = nmzp_clock();
     if (j->cancel) { /* a cancel during the setup ends it here, not after the data are read */
         api_fail(&e, NMZP_E_CANCELLED, "cancelled");
@@ -1060,6 +1109,16 @@ void run_job(job *j) {
         if (nmzp_get_int(req, "limit", &lv) && lv > 0) limit = lv; /* (2.3.0: whole; it was 2e9 at most) */
     }
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
+    if (j->n_parts && !parts_prepared(j)) { /* (round 5e) its stage's parts cut now, once no other part of their
+                                              * datasets is on the disk (read ahead into memory: not cut again) */
+        int c;
+        while ((c = store_parts_cut(j->project, j->id, 250, &e)) == 1)
+            if (j->cancel || j->interrupt) break;
+        if (c) {
+            if (c == 1) api_fail(&e, NMZP_E_CANCELLED, "cancelled");
+            goto failed;
+        }
+    }
     { /* every dataset of the run, from the parsed tables (each refused by the library when it does not fit) */
         const char *groups = nmzp_get_str(req, "normalize_groups");
         n_parts = j->n_sets ? j->n_sets : 1;
@@ -1140,6 +1199,19 @@ void run_job(job *j) {
         }
     }
     tm_data = nmzp_clock();
+    if (j->n_parts) store_parts_drop(j->project, j->id); /* (round 5e) read: its parts go (cut again if it runs again) */
+    { /* (round 5e) the datasets that trained the model, and validated it: `datasets delete -m MODEL` */
+        int k2;
+        if (j->n_sets)
+            for (k2 = 0; k2 < j->n_sets; k2++) store_dataset_link(j->project, j->sets[k2], j->model);
+        else
+            store_dataset_link(j->project, j->dataset, j->model);
+        if (j->n_vsets)
+            for (k2 = 0; k2 < j->n_vsets; k2++) store_dataset_link(j->project, j->vsets[k2], j->model);
+        else if (j->validation[0])
+            store_dataset_link(j->project, j->validation, j->model);
+        if (j->norm_from[0]) store_dataset_link(j->project, j->norm_from, j->model);
+    }
     work_prepared_start(NULL); /* those made ahead and not taken */
     pf.n_inputs = nmz_net_input_size(net);
     if (!nmz_net_is_sequence(net)) prefetch_next(j, &pf); /* a text model's data are not tables */
@@ -1347,6 +1419,8 @@ done:
     }
     work_device_done();
     prefetch_end(&pf);
+    if (j->n_parts) store_parts_drop(j->project, j->id); /* (round 5e: a failure before its data were read) */
+    store_part_scope(NULL, NULL);
     nmz_net_free(kept);
     for (k = 0; parts && k < n_parts; k++) work_dataset_free(parts[k]);
     free(parts);

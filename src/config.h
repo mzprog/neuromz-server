@@ -15,8 +15,9 @@
 /* a text key's value (CFG_TEXT: "" for none) */
 #define CFG_TEXT(s) ((s) ? (const char *)(s) : "")
 
-/* (2.3.0's round 5d) the least [limits] max_page: the page every 2.x client asks for in one request (1.2's fixed
- * page limit, PROTOCOL.md §7.5); a wire constant of older clients, kept */
+/* (2.3.0's round 5d) the page a client of round 4a or older (no wide_sizes in its HELLO) asks for in one request
+ * (1.2's fixed page limit, PROTOCOL.md §7.5): it keeps it whatever [limits] max_page is (round 5e); a wire constant
+ * of older clients */
 #define MAX_PAGE_LEAST 1000
 
 typedef struct server_config {
@@ -47,6 +48,7 @@ typedef struct server_config {
     int allow_server, allow_client;
     int64_t quota_per_user_mb;
     char *dataset_retention, *model_retention, *client_model_retention; /* (2.3.0) any length, kept in their plain form */
+    char version_optimizer_state[8]; /* (round 5e) newest | every: the saved versions that keep the optimizer's state */
     /* [jobs] */
     int max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, resume_interrupted, gpu_minutes_per_day;
     int checkpoint_every; /* a training job saves MODEL@checkpoint every N epochs; 0 = only when asked */
@@ -63,8 +65,9 @@ typedef struct server_config {
     int64_t max_message_mb; /* a request or an answer larger than a frame, as a stream (§8.3): at most this; 0 = none
                              * (2.3.0: any size, a stream's is 64-bit; it was at most 4096) */
     int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
-    int64_t max_page; /* (2.3.0) the most items of a list's page (a request's "limit"): it was 1000, fixed; at
-                       * least MAX_PAGE_LEAST */
+    int64_t max_page; /* (2.3.0) the most items of a list's page (a request's "limit"): it was 1000, fixed; (round
+                       * 5e) any from 1, a round-4a client's at least MAX_PAGE_LEAST */
+    int64_t max_payload_values, max_payload_depth; /* (round 5e) a request's payload: they were 262144 and 32 */
     /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
     int64_t model_cache_mb;
     int model_cache_idle_minutes;

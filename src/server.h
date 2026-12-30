@@ -307,12 +307,96 @@ long long store_use_total(const store_use *u);
 long long jobs_usage(const char *project, const char *owner, nmzp_mw *w);
 /* the dataset a training job of project trained on (its first): 0, else none (no such job, or it is gone) */
 int jobs_dataset(const char *id, const char *project, char out[NAME_N]);
+/* (round 5e) the waiting and running jobs that read a dataset (name NULL: every one of the project): "jobs": [id],
+ * "batches": [id] */
+int jobs_dataset_users(const char *project, const char *name, nmzp_mw *w); /* w NULL: only counted */
+int jobs_project_active(const char *project, char id[24]); /* the waiting and running jobs of a project; id: one */
 /* the job that wrote the model's current version ("" for an upload, `new` or a request): 0 = the model exists */
 int store_model_job(const char *project, const char *name, char job[24]);
 /* a transfer of `add` bytes fits the project's quota, the user's and the disk: 0, else the error says the size,
  * the use and what is free */
 int store_room(const char *project, const char *owner, long long add, const char *what, api_error *e);
 int store_delete_dataset(const char *project, const char *name, const user *u, api_error *e);
+
+/* (round 5e: delete-preview) what a deletion lists and really frees, and why bytes stay ("kept") */
+typedef struct store_kept {
+    char *what, *why;
+    long long bytes;
+} store_kept;
+typedef struct store_tally {
+    long long listed, freed;
+    store_kept *k;
+    int n, cap;
+} store_tally;
+void store_tally_kept(store_tally *t, long long bytes, const char *why, const char *fmt, ...);
+void store_tally_json(const store_tally *t, nmzp_mw *w); /* "listed", "freed", "kept" */
+void store_tally_free(store_tally *t);
+long long store_left_bytes(void); /* removals that failed, tried again at every sweep */
+int store_delete_model_t(const char *project, const char *name, const user *u, int all, int dry, store_tally *t,
+                         nmzp_mw *w, api_error *e);
+long long store_model_size(const char *project, const char *name); /* -1: none */
+/* (round 5e: weights-only-versions) the versions that may lose their optimizer state: every one but the newest of
+ * its model and MODEL@checkpoint, not known to hold its weights only */
+typedef struct store_strip {
+    char project[NAME_N], name[NAME_N], path[CFG_PATH];
+    long long file_stamp, size;
+} store_strip;
+int store_strip_candidates(store_strip **out, int *n);
+/* tmp: the copy without the optimizer state (had_state); 0 = in its place now (or marked weights-only) */
+int store_strip_done(const store_strip *c, const char *tmp, int had_state, int failed);
+
+/* (round 5e: datasets-delete-many) the datasets a deletion takes: by name (NAME* a pattern), or by model */
+typedef struct store_dsel_item {
+    char name[NAME_N];
+    long long size;
+    char *parts;    /* its parts going with it (comma-separated), NULL none */
+    char *models;   /* the models it trained or validated, NULL none known */
+    int unlink;     /* 1: kept, only unlinked from drop (models also use it: kept_for) */
+    char *drop, *kept_for;
+    int in_use;
+    long long freed; /* (apply) */
+} store_dsel_item;
+typedef struct store_dsel_model {
+    char name[NAME_N];
+    char *datasets;
+    int known;
+    const char *note;
+} store_dsel_model;
+typedef struct store_dsel {
+    store_dsel_item *it;
+    int n, cap;
+    store_dsel_model *m;
+    int nm;
+} store_dsel;
+int store_datasets_select(const char *project, const user *u, const char *const *names, int n_names,
+                          const char *const *models, int n_models, int truncate, store_dsel *sel, api_error *e);
+/* the selection deleted (dry: only counted); 0 = ok, a dataset taken by a job since: conflict */
+int store_datasets_apply(const char *project, const user *u, store_dsel *sel, int dry, store_tally *t, api_error *e);
+void store_dsel_free(store_dsel *sel);
+/* (round 5e) a model trained or validated on the dataset (a stage's part: its dataset; an old part NAME.pNN: NAME
+ * too); a model renamed, deleted */
+void store_dataset_link(const char *project, const char *name, const char *model);
+void store_datasets_relink(const char *project, const char *from, const char *to); /* to NULL: unlinked */
+int store_links_backfilled(void); /* 1: the links were made from the kept job records once already */
+void store_links_backfill_done(void);
+
+/* (round 5e: split-on-demand) the parts of a plan's stages: each its job's, cut from its dataset just before the
+ * job reads it and deleted after; a job's name for one finds it only on a thread reading for that job (the scope) */
+typedef struct store_part_spec {
+    char name[NAME_N], dataset[NAME_N], sha256[65], source_sha256[65];
+    long long offset, bytes, header;
+} store_part_spec;
+int store_parts_register(const char *project, const char *job, const store_part_spec *p, int n);
+void store_parts_forget(const char *project, const char *job);
+/* every part of the job cut, when no other part of their datasets is on the disk: 1 = not now (after waiting up to
+ * wait_ms for one to go) */
+int store_parts_cut(const char *project, const char *job, int wait_ms, api_error *e);
+void store_parts_drop(const char *project, const char *job);
+/* (round 5e) a part of the scope's job (store_part_scope) not on the disk: cut now (0, or -1 with e); anything else: 0 */
+int store_part_ensure(const char *project, const char *name, api_error *e);
+void store_parts_on_disk(const char *project, const char *job, const char *name, int *on_disk);
+void store_part_scope(const char *job, char saved[24]); /* job NULL or "": none; saved (optional): the one before */
+int store_dataset_cut_users(const char *project, const char *name); /* the stages' parts cut from it */
 /* the files of a dataset: path, format, and (IDX images) the labels file; marks it used */
 int store_dataset_files(const char *project, const char *name, char *path, size_t n, char *format, size_t fn,
                         char *labels_path, size_t ln, api_error *e);
@@ -335,6 +419,10 @@ int store_model_file_stamp(const char *project, const char *name, char *path, si
 int store_model_stamp(const char *project, const char *name, unsigned long long *stamp); /* 0 = it exists */
 /* retention: ttl, downloaded, delete_after_training */
 void store_sweep(long long now);
+/* (round 5e: weights-only-versions, jobs_versions.c) the thread that takes the optimizer state out of older versions */
+void versions_start(void);
+void versions_poke(void); /* a version was saved */
+void versions_stop(void);
 /* resumable uploads: the bytes of an interrupted upload, kept by project, user, name (the dataset's, or with
  * model 1 the model's an import makes), the file's SHA-256 and size */
 int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, int model,
@@ -409,6 +497,7 @@ int dcache_get(const char *sha, const char *path, const char *name, int binary, 
                api_error *e);
 void dcache_release(dcache_ref *ref);
 void dcache_forget(const char *sha);
+int dcache_copy_path(const char *sha, char *out, size_t n); /* (round 5e) where the parsed copy of that content is kept */
 void dcache_stats(dcache_stats_t *st);
 const char *dcache_last_source(void); /* this thread's last table: memory, disk (the .nmzd copy), parsed, nmzd,
                                          * or prepared (the dataset made ahead: work_data_prepare) */
@@ -445,6 +534,7 @@ void work_prepared_free(work_prepared *list);
 void work_prepared_use(work_prepared *list, const char *job_id);
 /* a job starts on this thread: the datasets made for another go; after its setup (job_id NULL): those not taken */
 void work_prepared_start(const char *job_id);
+int work_prepared_holds(const char *dataset); /* (round 5e) this worker holds a dataset of that name made ahead */
 /* the model's description: the members of the model object that come
  * from the net (params, layers, config, ...), written into w */
 void work_describe(nmz_net *net, int full, nmzp_mw *w);
@@ -639,6 +729,8 @@ uint32_t conn_max_out(void *conn); /* the largest payload the client takes */
 const char *conn_protocol(void *conn); /* the protocol version both sides speak on it ("1.1") */
 uint64_t conn_max_message_out(void *conn); /* the largest answer it takes as a stream of its map (§8.3); 0 = none */
 int conn_wide_sizes(void *conn); /* (2.3.0) its HELLO said "wide_sizes": true (PROTOCOL §4.5) */
+/* (round 5e) what one payload to it may hold: its HELLO's max_values and max_depth, else the defaults */
+void conn_payload_limits(void *conn, uint64_t *values, int64_t *depth);
 
 /* ---------------------------------------------------------------- the listener */
 

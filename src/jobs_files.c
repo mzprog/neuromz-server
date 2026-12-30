@@ -147,6 +147,38 @@ void job_extras(job *j, const nmzp_val *req) {
         double f = 0, sp = 0;
         j->stage_k = j->stage_n = 0;
         j->sched_from = j->sched_span = 0;
+        free(j->parts);
+        j->parts = NULL;
+        j->n_parts = 0;
+        { /* (round 5e) the parts it cuts: [{name, dataset, offset, bytes, header, sha256, source_sha256}] */
+            const nmzp_val *ps = st ? nmzp_get(st, "parts") : NULL;
+            size_t i;
+            if (ps && ps->type == NMZP_ARRAY && ps->n && (j->parts = calloc(ps->n, sizeof *j->parts)) != NULL) {
+                for (i = 0; i < ps->n; i++) {
+                    const nmzp_val *p = ps->items[i];
+                    store_part_spec *o = &j->parts[j->n_parts];
+                    const char *nm = nmzp_get_str(p, "name"), *ds = nmzp_get_str(p, "dataset");
+                    const char *sh = nmzp_get_str(p, "sha256"), *ss = nmzp_get_str(p, "source_sha256");
+                    long long off = -1, by = -1, hd = -1;
+                    if (!nm || !ds || !sh || !ss || strlen(nm) >= sizeof o->name || strlen(ds) >= sizeof o->dataset ||
+                        strlen(sh) != 64 || strlen(ss) != 64 || !nmzp_get_int(p, "offset", &off) ||
+                        !nmzp_get_int(p, "bytes", &by) || !nmzp_get_int(p, "header", &hd) || off < 0 || by < 0 || hd < 0)
+                        continue;
+                    snprintf(o->name, sizeof o->name, "%s", nm);
+                    snprintf(o->dataset, sizeof o->dataset, "%s", ds);
+                    snprintf(o->sha256, sizeof o->sha256, "%s", sh);
+                    snprintf(o->source_sha256, sizeof o->source_sha256, "%s", ss);
+                    o->offset = off;
+                    o->bytes = by;
+                    o->header = hd;
+                    j->n_parts++;
+                }
+                if (!j->n_parts) {
+                    free(j->parts);
+                    j->parts = NULL;
+                }
+            }
+        }
         if (st && nmzp_get_int(st, "k", &k) && nmzp_get_int(st, "n", &n) && k >= 1 && k <= n && n <= INT_MAX) {
             j->stage_k = (int)k;
             j->stage_n = (int)n;
@@ -168,7 +200,7 @@ void job_extras(job *j, const nmzp_val *req) {
 
 /* the datasets and normalize_from of a job from its request (submit, load) */
 void fill_from_body(job *j) {
-    nmzp_val *req = nmzp_decode(j->body, j->body_n, NULL, 0);
+    nmzp_val *req = nmzp_decode_ex(j->body, j->body_n, 0, 0, NULL, 0);
     api_error e = {0};
     const char *nf;
     free(j->sets);
@@ -224,6 +256,7 @@ static void write_record(job *j, int sync) { /* lock held */
     nmzp_jw_kint(&w, "checkpoint_minutes", j->ckpt_minutes);
     if (j->ckpt_batches) nmzp_jw_kint(&w, "checkpoint_batches", j->ckpt_batches); /* (2.3.0: only when set) */
     if (j->restarted) nmzp_jw_kbool(&w, "restarted", 1);                          /* (2.3.0: only when set) */
+    if (j->opt_reset) nmzp_jw_kbool(&w, "optimizer_reset", 1);                    /* (round 5e: only when set) */
     nmzp_jw_kint(&w, "checkpoint_batch", j->ckpt_batch);
     if (j->resumes) { /* resumed from its checkpoint after a restart */
         nmzp_jw_kint(&w, "resumes", j->resumes);

@@ -127,7 +127,7 @@ void api_size_scan(const void *mp, size_t n, const char *const *skip) {
     char err[64];
     nmzp_val *v;
     if (!mp || !n || t_wide.key) return;
-    if ((v = nmzp_decode(mp, n, err, sizeof err)) != NULL) {
+    if ((v = nmzp_decode_ex(mp, n, 0, 0, err, sizeof err)) != NULL) {
         scan_val(v, NULL, skip);
         nmzp_val_free(v);
     }
@@ -270,15 +270,22 @@ int api_project(const request *rq, int role, char project[NAME_N], api_error *e)
     return 0;
 }
 
-/* a list's page: "limit" (1..[limits] max_page, default def, at most 1000: 2.3.0: max_page was 1000, fixed, and is
- * at least 1000) and "cursor" (an answer's "next") */
+/* a list's page: "limit" (1 or more: past [limits] max_page, a page of max_page, with "next"; default def or
+ * max_page when smaller) and "cursor" (an answer's "next"). 2.3.0: max_page was 1000, fixed, and a larger limit was
+ * refused. (round 5e) A client of round 4a or older, known by its HELLO (no wide_sizes), asks for 1000 at once and
+ * may read one page only: it keeps a page of up to 1000, the default def, whatever max_page is; for every other
+ * client max_page is the page's limit, any from 1, and a larger "limit" gets that page (the client follows "next") */
 static int page_args(const request *rq, int64_t def, int64_t *limit, const char **cursor, api_error *e) {
-    long long l = def;
+    int64_t most = g_srv.cfg.max_page;
+    long long l;
     const nmzp_val *c = nmzp_get(rq->args, "cursor");
-    if (!nmzp_is_nil(nmzp_get(rq->args, "limit")) &&
-        (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > g_srv.cfg.max_page))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to %lld", (long long)g_srv.cfg.max_page);
+    if (!conn_wide_sizes(rq->conn) && most < MAX_PAGE_LEAST) most = MAX_PAGE_LEAST;
+    else if (def > most) def = most;
+    l = def;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "limit")) && (!nmzp_get_int(rq->args, "limit", &l) || l < 1))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 or more (a page holds up to %lld here)", (long long)most);
     if (!nmzp_is_nil(c) && !nmzp_str(c)) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
+    if (l > most) l = (long long)most; /* (round 5e) the server's page: the rest follows "next" */
     *limit = (int64_t)l;
     *cursor = nmzp_str(c);
     return 0;
@@ -417,6 +424,15 @@ static void perms_list(nmzp_mw *w, unsigned p) {
     nmzp_mw_end_arr(w);
 }
 
+/* (round 5e) "max_page", a list's page for this client (one of round 4a or older keeps 1000: page_args), and
+ * "max_payload_values" and "max_payload_depth", what one request may hold */
+static void page_limits(const request *rq, nmzp_mw *w) {
+    nmzp_mw_kint(w, "max_page", !conn_wide_sizes(rq->conn) && g_srv.cfg.max_page < MAX_PAGE_LEAST ? MAX_PAGE_LEAST
+                                                                                                 : g_srv.cfg.max_page);
+    nmzp_mw_kint(w, "max_payload_values", g_srv.cfg.max_payload_values);
+    nmzp_mw_kint(w, "max_payload_depth", g_srv.cfg.max_payload_depth);
+}
+
 static int op_info(request *rq, nmzp_mw *w, api_error *e) {
     (void)e;
     nmzp_mw_map(w);
@@ -448,6 +464,16 @@ static int op_info(request *rq, nmzp_mw *w, api_error *e) {
     }
     nmzp_mw_end_map(w);
     nmzp_mw_kstr(w, "mode", g_srv.cfg.auth_enabled ? g_srv.cfg.mode : "none");
+    nmzp_mw_key(w, "storage"); /* (round 5e: weights-only-versions) */
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "version_optimizer_state", g_srv.cfg.version_optimizer_state);
+    nmzp_mw_kint(w, "left_bytes", store_left_bytes()); /* removals that failed, tried again at every sweep */
+    nmzp_mw_end_map(w);
+    nmzp_mw_key(w, "limits"); /* (round 5e) a list's page for this client, and what one request may hold (the same
+                               * in server.capabilities' limits) */
+    nmzp_mw_map(w);
+    page_limits(rq, w);
+    nmzp_mw_end_map(w);
     nmzp_mw_end_map(w);
     return 0;
 }
@@ -497,6 +523,12 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "train-validations"); /* jobs.train "validations": several validation datasets, joined */
     nmzp_mw_str(w, "model-delete");    /* models.delete: a model with its versions, "latest", "deleted" */
     nmzp_mw_str(w, "model-rename");    /* models.rename: a model with its versions */
+    /* (2.3.0's round 5e) */
+    nmzp_mw_str(w, "datasets-delete-many"); /* datasets.delete names (NAME*), models; datasets.truncate; "models" */
+    nmzp_mw_str(w, "delete-preview");  /* dry_run in datasets.delete, .truncate, models.delete; listed, freed, kept */
+    nmzp_mw_str(w, "split-on-demand"); /* a plan cuts each stage's part when it runs, and deletes it after */
+    nmzp_mw_str(w, "weights-only-versions"); /* older versions keep their weights only ([storage]) */
+    nmzp_mw_str(w, "payload-limits");  /* HELLO and WELCOME max_values, max_depth ([limits] max_payload_*) */
     nmzp_mw_str(w, "model-copy");      /* 2.2: models.copy: a model or a saved version as a new, writable model */
     nmzp_mw_str(w, "model-grow");      /* 2.2: models.grow: Transformer blocks added, the outputs unchanged */
     nmzp_mw_str(w, "importance-partial"); /* jobs.importance sample, targets_ci95, a cancel's repeats */
@@ -682,6 +714,7 @@ static int op_capabilities(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kint(w, "max_connections", g_srv.cfg.max_connections);
     nmzp_mw_kint(w, "heartbeat_s", g_srv.cfg.heartbeat_s);
     nmzp_mw_kint(w, "gpu_minutes_per_day", g_srv.cfg.gpu_minutes_per_day);
+    page_limits(rq, w); /* (round 5e) */
     nmzp_mw_end_map(w);
     { /* what applies to the caller now: the settings of its default project (system -> user -> project) */
         const char *proj = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
@@ -899,43 +932,75 @@ out:
 static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
     const char *name;
     char proj[NAME_N], job[24], ver[NAME_N], storage[8], sha[65], vjob[24];
-    int latest = 0, versions;
-    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) || flag_arg(rq, "latest", &latest, e))
+    int latest = 0, versions, dry = 0;
+    store_tally t;
+    memset(&t, 0, sizeof t);
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) || flag_arg(rq, "latest", &latest, e) ||
+        flag_arg(rq, "dry_run", &dry, e)) /* (round 5e: delete-preview) */
         return -1;
     versions = !strchr(name, '@') && !latest;
     if (latest && strchr(name, '@'))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"latest\" takes a model's name, not a saved version (%s)", name);
-    if (jobs_using_model(proj, name, versions, job, sizeof job))
+    if (!dry && jobs_using_model(proj, name, versions, job, sizeof job))
         return api_fail(e, NMZP_E_CONFLICT, "job %s uses %s%s: cancel it or wait for it to end", job, name,
                         versions ? " or one of its saved versions" : "");
     if (!latest) {
         nmzp_mw_map(w);
         nmzp_mw_key(w, "deleted");
-        if (store_delete_model(proj, name, &rq->u, versions, w, e)) return -1;
+        if (store_delete_model_t(proj, name, &rq->u, versions, dry, &t, w, e)) return store_tally_free(&t), -1;
+        if (dry) { /* (round 5e) what a delete now would be refused for */
+            int busy = jobs_using_model(proj, name, versions, job, sizeof job);
+            nmzp_mw_kbool(w, "dry_run", 1);
+            nmzp_mw_kstr(w, "blocked_by", busy ? job : NULL);
+        } else {
+            jobs_model_gone(proj, name);
+            if (versions) store_datasets_relink(proj, name, NULL); /* (round 5e) the whole model: its datasets' links */
+        }
+        store_tally_json(&t, w);
         nmzp_mw_end_map(w);
-        jobs_model_gone(proj, name);
     } else {
         if (store_newest_version(proj, name, ver, sizeof ver, storage, sha, vjob, e)) return -1;
         if (!ver[0]) { /* no version left: the model goes */
             nmzp_mw_map(w);
             nmzp_mw_key(w, "deleted");
-            if (store_delete_model(proj, name, &rq->u, 0, w, e)) return -1;
+            if (store_delete_model_t(proj, name, &rq->u, 0, dry, &t, w, e)) return store_tally_free(&t), -1;
+            if (!dry) jobs_model_gone(proj, name);
+            else {
+                nmzp_mw_kbool(w, "dry_run", 1);
+                nmzp_mw_kstr(w, "blocked_by", jobs_using_model(proj, name, 0, job, sizeof job) ? job : NULL);
+            }
+            store_tally_json(&t, w);
             nmzp_mw_end_map(w);
-            jobs_model_gone(proj, name);
         } else {
-            if (api_copy_model(proj, ver, name, &rq->u, storage, 1, sha[0] ? sha : NULL, e)) return -1;
-            if (vjob[0]) store_model_set_job(proj, name, vjob); /* made by the job that made the version */
+            /* (round 5e) the model becomes a copy of its newest version, which stays: what it frees is the
+             * difference of their sizes */
+            long long old_size = store_model_size(proj, name), new_size = store_model_size(proj, ver);
+            if (!dry) {
+                if (api_copy_model(proj, ver, name, &rq->u, storage, 1, sha[0] ? sha : NULL, e)) return -1;
+                if (vjob[0]) store_model_set_job(proj, name, vjob); /* made by the job that made the version */
+            }
+            t.listed = old_size > 0 ? old_size : 0;
+            t.freed = old_size > new_size && new_size >= 0 ? old_size - new_size : 0;
+            if (new_size > 0)
+                store_tally_kept(&t, old_size < new_size ? old_size : new_size,
+                                 "it is a copy of its newest version now (that version stays)", "%s (%s)", name, ver);
             nmzp_mw_map(w);
             nmzp_mw_key(w, "deleted");
             nmzp_mw_arr(w);
             nmzp_mw_end_arr(w);
             nmzp_mw_kstr(w, "restored_from", ver);
+            if (dry) {
+                nmzp_mw_kbool(w, "dry_run", 1);
+                nmzp_mw_kstr(w, "blocked_by", jobs_using_model(proj, name, 0, job, sizeof job) ? job : NULL);
+            }
             nmzp_mw_key(w, "model");
             if (store_model_json(proj, name, 0, w, e)) nmzp_mw_nil(w); /* deleted meanwhile */
+            store_tally_json(&t, w);
             nmzp_mw_end_map(w);
         }
     }
-    if (rq->u.perms & PERM_ADMIN)
+    store_tally_free(&t);
+    if (!dry && (rq->u.perms & PERM_ADMIN))
         audit_line("model_deleted", "by=%s project=%s model=%s%s", log_quote(rq->u.name), proj, name,
                    latest ? " latest=true" : versions ? " versions=true" : "");
     return 0;
@@ -976,6 +1041,7 @@ static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_map(w);
     nmzp_mw_key(w, "renamed");
     if (store_rename_model(proj, name, to, &rq->u, save, w, e)) return -1;
+    store_datasets_relink(proj, name, to); /* (round 5e) the datasets it trained on are the renamed one's */
     jobs_model_renamed(proj, name, to); /* its jobs go with it */
     nmzp_mw_key(w, "model");
     if (store_model_json(proj, to, 0, w, e)) nmzp_mw_nil(w); /* deleted meanwhile */
@@ -2622,15 +2688,211 @@ static int op_describe_dataset(request *rq, nmzp_mw *w, api_error *e) {
     return store_dataset_json(proj, name, w, e);
 }
 
-static int op_delete_dataset(request *rq, nmzp_mw *w, api_error *e) {
-    const char *name;
-    char proj[NAME_N];
-    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e) ||
-        store_delete_dataset(proj, name, &rq->u, e))
-        return -1;
-    if (rq->u.perms & PERM_ADMIN) audit_line("dataset_deleted", "by=%s project=%s dataset=%s", log_quote(rq->u.name), proj, name);
+/* (round 5e) a list of names as an array */
+static void names_array(nmzp_mw *w, const char *key, const char *list) {
+    const char *p = list;
+    nmzp_mw_key(w, key);
+    nmzp_mw_arr(w);
+    while (p && *p) {
+        const char *c = strchr(p, ',');
+        nmzp_mw_strn(w, p, c ? (size_t)(c - p) : strlen(p));
+        p = c ? c + 1 : NULL;
+    }
+    nmzp_mw_end_arr(w);
+}
+
+/* (round 5e) a request's array of names (key), each a name, or (pattern) the start of one and * */
+static int names_arg(const request *rq, const char *key, const char *what, int pattern, const char ***out, int *n,
+                     api_error *e) {
+    const nmzp_val *a = nmzp_get(rq->args, key);
+    size_t i;
+    *out = NULL;
+    *n = 0;
+    if (nmzp_is_nil(a)) return 0;
+    if (a->type != NMZP_ARRAY || !a->n)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" is an array of %s names (one or more)", key, what);
+    if (!(*out = calloc(a->n, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    for (i = 0; i < a->n; i++) {
+        const char *s = nmzp_str(a->items[i]);
+        size_t l = s ? strlen(s) : 0;
+        int ok = s && l;
+        if (ok && pattern && s[l - 1] == '*') { /* NAME*: the start of a name (* alone: refused by the store) */
+            char *t = malloc(l + 1);
+            if (t) {
+                memcpy(t, s, l - 1);
+                memcpy(t + l - 1, "x", 2);
+                ok = l == 1 || nmzp_name_valid(t);
+            }
+            free(t);
+        } else if (ok) {
+            ok = !strcmp(what, "model") ? store_model_name_valid(s) : nmzp_name_valid(s);
+        }
+        if (!ok) {
+            free(*out);
+            *out = NULL;
+            return api_fail(e, NMZP_E_INVALID_NAME, "%s[%zu] is not a valid %s name%s", key, i, what,
+                            pattern ? " (or the start of one and *)" : "");
+        }
+        (*out)[(*n)++] = s;
+    }
+    return 0;
+}
+
+/* (round 5e: datasets-delete-many, delete-preview) the answer of datasets.delete and datasets.truncate */
+/* the answer's map, left open for the caller to end */
+static void dsel_answer(const char *proj, const store_dsel *sel, int dry, const store_tally *t, nmzp_mw *w) {
+    int i;
     nmzp_mw_map(w);
+    nmzp_mw_kbool(w, "dry_run", dry);
+    nmzp_mw_key(w, "deleted");
+    nmzp_mw_arr(w);
+    for (i = 0; i < sel->n; i++) {
+        const store_dsel_item *it = &sel->it[i];
+        if (it->unlink) continue;
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "name", it->name);
+        nmzp_mw_kint(w, "size", it->size);
+        nmzp_mw_kint(w, "freed", it->freed);
+        names_array(w, "parts", it->parts);
+        names_array(w, "models", it->models);
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "unlinked");
+    nmzp_mw_arr(w);
+    for (i = 0; i < sel->n; i++) {
+        const store_dsel_item *it = &sel->it[i];
+        if (!it->unlink) continue;
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "name", it->name);
+        names_array(w, "models", it->drop);
+        names_array(w, "kept_for", it->kept_for);
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_arr(w);
+    if (sel->nm) {
+        nmzp_mw_key(w, "models");
+        nmzp_mw_arr(w);
+        for (i = 0; i < sel->nm; i++) {
+            nmzp_mw_map(w);
+            nmzp_mw_kstr(w, "name", sel->m[i].name);
+            names_array(w, "datasets", sel->m[i].datasets);
+            nmzp_mw_kbool(w, "known", sel->m[i].known);
+            if (sel->m[i].note) nmzp_mw_kstr(w, "note", sel->m[i].note);
+            nmzp_mw_end_map(w);
+        }
+        nmzp_mw_end_arr(w);
+    }
+    if (dry) { /* what a delete now would be refused for: the waiting and running jobs that read them */
+        nmzp_mw_key(w, "blocked");
+        nmzp_mw_arr(w);
+        for (i = 0; i < sel->n; i++) {
+            const store_dsel_item *it = &sel->it[i];
+            const char *p = it->parts;
+            if (it->unlink) continue;
+            if (jobs_dataset_users(proj, it->name, NULL)) {
+                nmzp_mw_map(w);
+                nmzp_mw_kstr(w, "name", it->name);
+                jobs_dataset_users(proj, it->name, w);
+                nmzp_mw_end_map(w);
+            }
+            while (p && *p) { /* its parts */
+                const char *c = strchr(p, ',');
+                char one[NAME_N];
+                size_t l = c ? (size_t)(c - p) : strlen(p);
+                if (l < sizeof one) {
+                    memcpy(one, p, l);
+                    one[l] = '\0';
+                    if (jobs_dataset_users(proj, one, NULL)) {
+                        nmzp_mw_map(w);
+                        nmzp_mw_kstr(w, "name", one);
+                        jobs_dataset_users(proj, one, w);
+                        nmzp_mw_end_map(w);
+                    }
+                }
+                p = c ? c + 1 : NULL;
+            }
+        }
+        nmzp_mw_end_arr(w);
+    }
+    store_tally_json(t, w);
+}
+
+/* datasets.delete: "name", or "names" (NAME* a pattern: every dataset whose name starts with NAME), or "models" (the
+ * datasets that trained or validated them; one another model uses too is kept, unlinked); "dry_run": what it would
+ * delete and free, deleting nothing (round 5e) */
+static int op_delete_dataset(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name = NULL, **names = NULL, **models = NULL;
+    char proj[NAME_N];
+    int n_names = 0, n_models = 0, dry = 0, r, i;
+    store_dsel sel;
+    store_tally t;
+    memset(&t, 0, sizeof t);
+    if (api_project(rq, ROLE_TRAINER, proj, e) || flag_arg(rq, "dry_run", &dry, e)) return -1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "name")) && name_arg(rq, "name", "dataset", &name, e)) return -1;
+    if (names_arg(rq, "names", "dataset", 1, &names, &n_names, e)) return -1;
+    if (names_arg(rq, "models", "model", 0, &models, &n_models, e)) return free(names), -1;
+    if ((name || n_names) && n_models)
+        r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"names\" and \"models\" are two ways to choose: one at a time");
+    else if (name && n_names)
+        r = api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" is one dataset, \"names\" several: one of them");
+    else if (!name && !n_names && !n_models)
+        r = api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str), \"names\" or \"models\" is required");
+    else
+        r = store_datasets_select(proj, &rq->u, name ? &name : names, name ? 1 : n_names, models, n_models, 0, &sel, e);
+    free(names);
+    free(models);
+    if (r) return -1;
+    if (store_datasets_apply(proj, &rq->u, &sel, dry, &t, e)) {
+        store_dsel_free(&sel);
+        store_tally_free(&t);
+        return -1;
+    }
+    if (!dry && (rq->u.perms & PERM_ADMIN))
+        for (i = 0; i < sel.n; i++)
+            if (!sel.it[i].unlink)
+                audit_line("dataset_deleted", "by=%s project=%s dataset=%s", log_quote(rq->u.name), proj, sel.it[i].name);
+    dsel_answer(proj, &sel, dry, &t, w);
     nmzp_mw_end_map(w);
+    store_dsel_free(&sel);
+    store_tally_free(&t);
+    return 0;
+}
+
+/* datasets.truncate: every dataset of the project, when no job of it waits or runs; "dry_run" (round 5e) */
+static int op_truncate_datasets(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N], one[24] = "";
+    int dry = 0, n, i;
+    store_dsel sel;
+    store_tally t;
+    memset(&t, 0, sizeof t);
+    if (api_project(rq, ROLE_TRAINER, proj, e) || flag_arg(rq, "dry_run", &dry, e)) return -1;
+    if ((n = jobs_project_active(proj, one)) > 0 && !dry) /* (a dry run lists them: "waiting_or_running") */
+        return api_fail(e, NMZP_E_CONFLICT, "project %s has %d waiting or running job(s) (%s%s): datasets.truncate deletes "
+                        "every dataset only when none is (cancel them, or wait for them to end)", proj, n, one,
+                        n > 1 ? " ..." : "");
+    if (store_datasets_select(proj, &rq->u, NULL, 0, NULL, 0, 1, &sel, e)) return -1;
+    if (store_datasets_apply(proj, &rq->u, &sel, dry, &t, e)) {
+        store_dsel_free(&sel);
+        store_tally_free(&t);
+        return -1;
+    }
+    if (!dry) {
+        for (i = 0; i < sel.n && (rq->u.perms & PERM_ADMIN); i++)
+            audit_line("dataset_deleted", "by=%s project=%s dataset=%s", log_quote(rq->u.name), proj, sel.it[i].name);
+        log_line(LOG_INFO, "store", "project=%s user=%s datasets=%d message=%s", proj, log_quote(rq->u.name), sel.n,
+                 log_quote("datasets.truncate: every dataset deleted"));
+    }
+    dsel_answer(proj, &sel, dry, &t, w);
+    if (dry) { /* (dsel_answer's map, open still) every job of the project that stops it: datasets of theirs or not */
+        nmzp_mw_key(w, "waiting_or_running");
+        nmzp_mw_map(w);
+        jobs_dataset_users(proj, NULL, w);
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_map(w);
+    store_dsel_free(&sel);
+    store_tally_free(&t);
     return 0;
 }
 
@@ -2916,6 +3178,7 @@ static const struct op {
              {"storage.usage", PERM_READ, 0, op_storage_usage, NULL},
              {"datasets.describe", PERM_READ, 0, op_describe_dataset, NULL},
              {"datasets.delete", PERM_TRAIN, OP_CHANGES, op_delete_dataset, NULL},
+             {"datasets.truncate", PERM_TRAIN, OP_CHANGES, op_truncate_datasets, NULL},
              {"jobs.train", PERM_TRAIN, OP_CHANGES, op_train, NULL},
              {"jobs.list", PERM_READ, 0, op_list_jobs, NULL},
              {"jobs.status", PERM_READ, 0, op_status, NULL},
@@ -2971,6 +3234,22 @@ unsigned api_permission(const char *op) {
     return o ? o->perm : PERM_ADMIN;
 }
 
+/* (round 5e: payload-limits) an answer within what the client reads in one payload (its HELLO's max_values and
+ * max_depth, else 262144 and 32): counted only when it could be past them (a value takes a byte at least) */
+static int payload_check(request *rq, const nmzp_buf *out, api_error *e) {
+    uint64_t mv, nv = 0;
+    int64_t md, nd = 0;
+    conn_payload_limits(rq->conn, &mv, &md);
+    if (out->len <= mv && out->len <= (uint64_t)md) return 0;
+    if (nmzp_payload_within(out->data, out->len, mv, md, &nv, &nd) != 0) return 0;
+    if (nd > md)
+        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the answer nests deeper than the %lld levels this client reads in "
+                        "one payload (its HELLO did not say it reads more)", (long long)md);
+    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the answer holds more than the %llu values this client reads in one "
+                    "payload (its HELLO did not say it reads more): ask for less (a smaller page: \"limit\")",
+                    (unsigned long long)mv);
+}
+
 void api_run(request *rq) {
     const struct op *o = find_op(rq->op);
     api_error e;
@@ -2999,6 +3278,7 @@ void api_run(request *rq) {
         if (rq->abort) api_fail(&e, NMZP_E_CANCELLED, "the request was aborted");
         else if (nmzp_mw_done(&w)) api_fail(&e, NMZP_E_INTERNAL, "the answer could not be written (out of memory?)");
         else if (size_check(rq, &e)) ; /* a size past 2^31-1 for a client that cuts it (§4.5): e says so */
+        else if (payload_check(rq, &out, &e)) ; /* (round 5e) more than the client reads in one payload */
         else if (out.len > conn_max_out(rq->conn) && out.len > conn_max_message_out(rq->conn))
             api_fail(&e, NMZP_E_PAYLOAD_TOO_LARGE,
                      "the answer (%llu bytes) is over the client's limit (%llu bytes%s): ask for less",

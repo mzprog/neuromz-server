@@ -63,6 +63,8 @@ typedef struct conn {
     int watched, ending; /* a thread tells the client the server lives while the reader is held; the end */
     int welcomed;        /* WELCOME went out: the handshake's 65 536 bytes a frame no longer hold (§3) */
     int wide_sizes;      /* (2.3.0) the HELLO said "wide_sizes": true: sizes of data past 2^31-1 may go to it (§4.5) */
+    uint64_t max_values; /* (round 5e) what one payload to it may hold: its HELLO's max_values and max_depth, */
+    int64_t max_depth;   /* or NMZP_MAX_VALUES and NMZP_MAX_DEPTH (payload-limits) */
 } conn;
 
 /* --------------------------------------------------------------- sending */
@@ -169,6 +171,12 @@ const char *conn_protocol(void *cv) { return ((conn *)cv)->protocol; }
 uint64_t conn_max_message_out(void *cv) { return ((conn *)cv)->msg_out; }
 
 int conn_wide_sizes(void *cv) { return ((conn *)cv)->wide_sizes; }
+
+void conn_payload_limits(void *cv, uint64_t *values, int64_t *depth) {
+    const conn *c = (const conn *)cv;
+    *values = c->max_values ? c->max_values : NMZP_MAX_VALUES;
+    *depth = c->max_depth ? c->max_depth : NMZP_MAX_DEPTH;
+}
 
 /* an error about the connection: it closes (§11, codes 100-199) */
 static int fatal(conn *c, int code, const char *msg) {
@@ -428,6 +436,9 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         int ws = 0;
         c->wide_sizes = nmzp_get_bool(v, "wide_sizes", &ws) && ws;
     }
+    /* (round 5e: payload-limits) what the client reads in one payload: more than the defaults only when it says so */
+    c->max_values = nmzp_get_int(v, "max_values", &mf) && mf > NMZP_MAX_VALUES ? (uint64_t)mf : NMZP_MAX_VALUES;
+    c->max_depth = nmzp_get_int(v, "max_depth", &mf) && mf > NMZP_MAX_DEPTH ? (int64_t)mf : NMZP_MAX_DEPTH;
     nmzp_val_free(v);
     /* WELCOME (§5.3) */
     {
@@ -454,6 +465,8 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         nmzp_mw_kint(&w, "max_inflight", g_srv.cfg.max_inflight);
         nmzp_mw_kint(&w, "idle_timeout", g_srv.cfg.idle_timeout_s);
         nmzp_mw_kint(&w, "heartbeat_s", g_srv.cfg.heartbeat_s);
+        nmzp_mw_kint(&w, "max_values", g_srv.cfg.max_payload_values); /* (round 5e: payload-limits) what it reads */
+        nmzp_mw_kint(&w, "max_depth", g_srv.cfg.max_payload_depth);
         nmzp_mw_end_map(&w);
         r = nmzp_mw_done(&w) || conn_send(c, NMZP_WELCOME, 0, 0, out.data, out.len);
         nmzp_buf_free(&out);
@@ -596,7 +609,8 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         send_code(c, h->id, NMZP_E_TOO_MANY_REQUESTS, msg, NULL, 0);
         return 0;
     }
-    if (!(v = nmzp_decode(pl->data, pl->len, err, sizeof err))) {
+    if (!(v = nmzp_decode_ex(pl->data, pl->len, (uint64_t)g_srv.cfg.max_payload_values, g_srv.cfg.max_payload_depth,
+                             err, sizeof err))) { /* (round 5e: the limits are [limits]'s) */
         snprintf(msg, sizeof msg, "the request cannot be read: %s", err);
         send_code(c, h->id, NMZP_E_BAD_REQUEST, msg, NULL, 0);
         return 0;
@@ -912,7 +926,8 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     nmzp_val_free(v);
     if (f->body) { /* a request larger than a frame: its map is the REQUEST, of the head's operation */
         char err[200], msg[300];
-        nmzp_val *m = nmzp_decode(f->body_buf.data, f->body_buf.len, err, sizeof err);
+        nmzp_val *m = nmzp_decode_ex(f->body_buf.data, f->body_buf.len, (uint64_t)g_srv.cfg.max_payload_values,
+                                     g_srv.cfg.max_payload_depth, err, sizeof err);
         const char *op = nmzp_get_str(m, "op");
         nmzp_buf_free(&f->body_buf);
         if (!m || !op || strcmp(op, f->rq.op)) {

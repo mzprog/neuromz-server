@@ -56,6 +56,8 @@ static int cache_name(const char *sha, const char *suffix, char *out, size_t n) 
 
 static int cache_file(const char *sha, char *out, size_t n) { return cache_name(sha, ".f64.nmzd", out, n); }
 
+int dcache_copy_path(const char *sha, char *out, size_t n) { return cache_file(sha, out, n); }
+
 /* drop unused tables, oldest first, until the memory fits (lock held) */
 static void trim(size_t limit) {
     while (g_bytes > limit) {

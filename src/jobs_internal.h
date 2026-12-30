@@ -55,6 +55,12 @@ typedef struct job {
      * share of the plan's one schedule (nmz_train_opts schedule_from, schedule_span) */
     int stage_k, stage_n;
     double sched_from, sched_span;
+    /* (round 5e: split-on-demand) the parts its stage trains on, cut from their datasets just before it reads them
+     * (its request's stage "parts"; none: a plan of the old way, whose parts are datasets) */
+    store_part_spec *parts;
+    int n_parts;
+    /* (round 5e: weights-only-versions) it trains a model whose file holds no optimizer state: it starts from zero */
+    int opt_reset;
     /* resumed after a restart from its checkpoint: the epoch it went on in and the batches of it done before (0 = a
      * run from the start); resumes = how many times */
     int resume_epoch, resumes;
@@ -124,6 +130,8 @@ typedef struct job {
     int n_ev, cap_ev;
     struct job *next;
 } job;
+
+extern const char *const k_opt_reset_note; /* (round 5e) */
 
 typedef struct batch {
     char id[24], project[NAME_N], owner[NAME_N];

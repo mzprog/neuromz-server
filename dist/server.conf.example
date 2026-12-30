@@ -257,6 +257,15 @@ model_retention = keep
 # both (whichever comes first). Client models survive restarts.
 client_model_retention = keep
 
+# Which saved versions of a model (MODEL@LABEL) keep the optimizer's state (Adam's moments, twice
+# the weights' size) beside their weights. newest: only the model's newest version and
+# MODEL@checkpoint (and the model itself, which training goes on from); when a newer version
+# is saved, the older ones keep their weights only, unless a waiting or running job uses one
+# (then once none does). Everything else works with them as before; training from one
+# starts the optimizer's state from zero, and the job says so. every: every version keeps it.
+# one of: newest|every
+version_optimizer_state = newest
+
 # How often, in seconds, the server deletes what the retention policies, partial_upload_hours and
 # [jobs] keep_finished_hours say is due.
 # 1 or more
@@ -381,13 +390,28 @@ max_inflight_per_connection = 8
 upload_zstd_window_mb = 128
 
 # The most items one page of a list may hold (models, datasets, jobs, batches, users,
-# projects): a list request's limit may be 1 to this, and one without a limit gets its default
-# (1000 for models and datasets, 100 for the others). At least 1000: older 2.x clients ask for
-# 1000 items in one request, and some of their lists read one page only. A page is one answer:
-# the client reads it within a payload's 262144 values (PROTOCOL.md §4.2), so a page of many
-# large items (models with many layers) may be more than a client can read.
-# 1000 or more
+# projects; server.info says it as limits.max_page): a list request with a larger limit gets a
+# page of this many, with "next" for the rest, and one without a limit gets its default
+# (1000 for models and datasets, 100 for the others), or this when it is smaller. A client of
+# round 4a or older (its HELLO does not say wide_sizes) asks for 1000 items in one request and
+# may read one page only: it keeps a page of up to 1000 whatever this is. A page is one answer:
+# the client reads it within its payload's values (max_payload_values; 262144 unless its HELLO
+# says more), so a page of many large items (models with many layers) may be more than a
+# client can read.
+# 1 or more
 max_page = 1000
+
+# The most values one request may hold (every key, value and container counts one; a str or
+# bin is one however long: PROTOCOL.md §4.2), told to clients in WELCOME. What the server sends
+# a client stays within what the client's HELLO says it reads: 262144 unless it says more.
+# 1 or more
+max_payload_values = 262144
+
+# The deepest a request's containers may nest (the top map is 1), told to clients in WELCOME;
+# what the server sends a client stays within what its HELLO says (32 unless it says more).
+# Each level is read by one more call on a connection's thread's stack (some 200 bytes).
+# 1 or more
+max_payload_depth = 32
 
 # The most epochs a job may run (its own options and the model's stored configuration).
 # 1 or more

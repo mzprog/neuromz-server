@@ -182,6 +182,10 @@ void job_phase(const job *j, nmzp_mw *w) {
 
 static job *model_ahead(const job *j);
 
+/* (round 5e) said by a job that trains a model whose file holds its weights only */
+const char *const k_opt_reset_note = "the model's file holds its weights only (an older version keeps no optimizer "
+                                     "state): the optimizer's state starts from zero";
+
 void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "id", j->id);
@@ -259,6 +263,29 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
             nmzp_mw_kfloat(w, "schedule_span", j->sched_span);
         }
         nmzp_mw_end_map(w);
+    }
+    if (j->n_parts) { /* (round 5e: split-on-demand) the parts its stage cuts: on the disk only while it reads them */
+        int k;
+        nmzp_mw_key(w, "parts");
+        nmzp_mw_arr(w);
+        for (k = 0; k < j->n_parts; k++) {
+            int on = 0;
+            store_parts_on_disk(j->project, j->id, j->parts[k].name, &on);
+            nmzp_mw_map(w);
+            nmzp_mw_kstr(w, "name", j->parts[k].name);
+            nmzp_mw_kstr(w, "dataset", j->parts[k].dataset);
+            nmzp_mw_kint(w, "bytes", j->parts[k].header + j->parts[k].bytes);
+            nmzp_mw_kbool(w, "on_disk", on);
+            nmzp_mw_end_map(w);
+        }
+        nmzp_mw_end_arr(w);
+    }
+    if (j->opt_reset) { /* (round 5e: weights-only-versions) */
+        nmzp_mw_kstr(w, "optimizer_state", "reset");
+        nmzp_mw_key(w, "notes");
+        nmzp_mw_arr(w);
+        nmzp_mw_str(w, k_opt_reset_note);
+        nmzp_mw_end_arr(w);
     }
     if (j->resumes) { /* resumed after a restart from its checkpoint: where it went on */
         nmzp_mw_key(w, "resumed");
@@ -517,6 +544,7 @@ void free_job(job *j) {
     free(j->body);
     free(j->sets);
     free(j->vsets);
+    free(j->parts);
     free(j->result_mp);
     free(j->groups_mp);
     free(j->refused);
@@ -527,15 +555,19 @@ void free_job(job *j) {
     free(j);
 }
 
-/* jobs on one model run in the order they came: the nearest earlier job on j's model that has
- * not finished, or NULL (lock held) */
+/* jobs on one model run in the order they came: the nearest earlier job on j's model that has not finished (the
+ * waiting one just before it), else the one that runs on it (nothing passes a started job), or NULL (lock held).
+ * (round 5e: the nearest, as it says: it was the running one first, so every stage behind a running one named it,
+ * and a stage's state told once, by an event, still named a stage that had ended long since: "after j1804" while
+ * j1808 ran. Which jobs wait is the same either way.) */
 static job *model_ahead(const job *j) {
-    job *k, *best = NULL;
-    for (k = g_jobs; k; k = k->next)
-        if (k != j && (WORKING(k) || (WAITING(k) && k->order < j->order)) && !strcmp(k->project, j->project) &&
-            !strcmp(k->model, j->model) && (!best || WORKING(k) || (!WORKING(best) && k->order > best->order)))
-            best = k; /* a running one first: nothing passes it */
-    return best;
+    job *k, *before = NULL, *working = NULL;
+    for (k = g_jobs; k; k = k->next) {
+        if (k == j || strcmp(k->project, j->project) || strcmp(k->model, j->model)) continue;
+        if (WAITING(k) && k->order < j->order && (!before || k->order > before->order)) before = k;
+        else if (WORKING(k) && (!working || k->order > working->order)) working = k;
+    }
+    return before ? before : working;
 }
 
 /* k waits after j: every waiting job does once j has started (nothing passes a started job) */
@@ -600,6 +632,8 @@ static void release(job *j) { /* lock held */
     j->claimed = 0;
     if (j->uses_sets) {
         int trained = j->state == J_SUCCEEDED || (j->state == J_CANCELLED && j->batches_done > 0), k;
+        char scope[24];
+        store_part_scope(j->id, scope); /* (round 5e) its parts by their names */
         if (strcmp(j->type, "train")) trained = 0; /* delete_after_training: training only */
         if (j->n_sets)
             for (k = 0; k < j->n_sets; k++) store_dataset_use(j->project, j->sets[k], -1, trained);
@@ -610,8 +644,11 @@ static void release(job *j) { /* lock held */
         else if (j->validation[0])
             store_dataset_use(j->project, j->validation, -1, 0);
         if (j->norm_from[0]) store_dataset_use(j->project, j->norm_from, -1, 0);
+        store_part_scope(scope, NULL);
+        if (j->n_parts) store_parts_forget(j->project, j->id); /* (round 5e) its parts: none stays */
     }
     j->uses_sets = 0;
+    if (strchr(j->model, '@') || j->from_model[0]) versions_poke(); /* (round 5e) a version it named is free now */
 }
 
 void finish(job *j, int state) { /* lock held */
@@ -1085,6 +1122,9 @@ static void load_job(const char *file, void *ud) {
         b = 0;
         nmzp_json_get_bool(o, "restarted", &b); /* (2.3.0; absent: false) */
         j->restarted = b;
+        b = 0;
+        nmzp_json_get_bool(o, "optimizer_reset", &b); /* (round 5e; absent: false) */
+        j->opt_reset = b;
     }
     j->loss = nmzp_json_get_num(o, "loss", &d) ? d : NAN;
     j->acc = nmzp_json_get_num(o, "accuracy", &d) ? d : NAN;
@@ -1217,6 +1257,11 @@ static int hold(job *j, api_error *e) {
     }
     if (!j->uses_sets) {
         int k;
+        char scope[24];
+        if (j->n_parts && store_parts_register(j->project, j->id, j->parts, j->n_parts)) /* (round 5e) */
+            return api_fail(e, NMZP_E_NOT_FOUND, "the datasets of its parts are gone (%s ...): make the plan again",
+                            j->parts[0].dataset);
+        store_part_scope(j->id, scope);
         if (j->n_sets)
             for (k = 0; k < j->n_sets; k++) store_dataset_use(j->project, j->sets[k], 1, 0);
         else
@@ -1226,13 +1271,25 @@ static int hold(job *j, api_error *e) {
         else if (j->validation[0])
             store_dataset_use(j->project, j->validation, 1, 0);
         if (j->norm_from[0]) store_dataset_use(j->project, j->norm_from, 1, 0);
+        store_part_scope(scope, NULL);
         j->uses_sets = 1;
     }
     return 0;
 }
 
 /* after a restart: is running j again the same run? (its model and data unchanged) */
-static const char *resume_unsafe(const job *j) {
+static const char *resume_unsafe_scoped(const job *j);
+
+static const char *resume_unsafe(const job *j) { /* (round 5e) its parts by their names */
+    char scope[24];
+    const char *r;
+    store_part_scope(j->id, scope);
+    r = resume_unsafe_scoped(j);
+    store_part_scope(scope, NULL);
+    return r;
+}
+
+static const char *resume_unsafe_scoped(const job *j) {
     int64_t version;
     char sha[65];
     if (!g_srv.cfg.resume_interrupted) return "[jobs] resume_interrupted is off";
@@ -1365,6 +1422,35 @@ static void restore(void) { /* lock held: the state of each job after a restart 
                  promoted, resumed, interrupted, log_quote("the queue after the restart"));
 }
 
+/* (round 5e) the models of the datasets, from the kept job records, once (a server of 2.3.0's round 5e on keeps them
+ * as its jobs train): the training jobs that trained (to the end, or some of it) */
+static void backfill_links(void) {
+    job *j;
+    int n = 0, k;
+    if (store_links_backfilled()) return;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next) {
+        if (strcmp(j->type[0] ? j->type : "train", "train") || j->model_gone ||
+            !(j->state == J_SUCCEEDED || j->batches_done > 0))
+            continue;
+        if (j->n_sets)
+            for (k = 0; k < j->n_sets; k++) store_dataset_link(j->project, j->sets[k], j->model);
+        else
+            store_dataset_link(j->project, j->dataset, j->model);
+        if (j->n_vsets)
+            for (k = 0; k < j->n_vsets; k++) store_dataset_link(j->project, j->vsets[k], j->model);
+        else if (j->validation[0])
+            store_dataset_link(j->project, j->validation, j->model);
+        if (j->norm_from[0]) store_dataset_link(j->project, j->norm_from, j->model);
+        for (k = 0; k < j->n_parts; k++) store_dataset_link(j->project, j->parts[k].dataset, j->model);
+        n++;
+    }
+    plat_unlock(&g_mu);
+    store_links_backfill_done();
+    log_line(LOG_INFO, "store", "jobs=%d message=%s", n,
+             log_quote("the datasets' models linked from the kept job records (once): `datasets delete -m MODEL`"));
+}
+
 int jobs_start(char *err, size_t errn) {
     int i;
     char path[CFG_PATH];
@@ -1403,12 +1489,14 @@ int jobs_start(char *err, size_t errn) {
     }
     restore();
     plat_unlock(&g_mu);
+    backfill_links(); /* (takes g_mu itself) */
     g_nworkers = g_srv.cfg.max_concurrent;
     g_workers = calloc((size_t)g_nworkers, sizeof *g_workers);
     if (!g_workers) {
         snprintf(err, errn, "out of memory");
         return -1;
     }
+    versions_start(); /* (round 5e) */
     for (i = 0; i < g_nworkers; i++)
         if (plat_thread_start(&g_workers[i], worker, NULL)) {
             snprintf(err, errn, "cannot start the job workers");
@@ -1421,6 +1509,7 @@ void jobs_stop(void) {
     int i;
     long long w;
     job *j;
+    versions_stop(); /* (round 5e) */
     plat_lock(&g_mu);
     g_stopping = 1;
     for (j = g_jobs; j; j = j->next)
@@ -1725,6 +1814,17 @@ int version_name_check(const char *model, const char *label, api_error *e) {
     return bad;
 }
 
+/* (round 5e) the dataset a name of a plan's stage reads: a part it cuts, its dataset; any other, itself */
+static const char *stage_part_of(const nmzp_val *req, const char *name) {
+    const nmzp_val *ps = nmzp_get(nmzp_get(req, "stage"), "parts");
+    size_t i;
+    for (i = 0; ps && ps->type == NMZP_ARRAY && i < ps->n; i++) {
+        const char *nm = nmzp_get_str(ps->items[i], "name"), *ds = nmzp_get_str(ps->items[i], "dataset");
+        if (nm && ds && !strcmp(nm, name)) return ds;
+    }
+    return name;
+}
+
 int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
                      api_error *e) {
     const char *model = nmzp_get_str(req, "model");
@@ -1769,6 +1869,8 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
                                                  f + sp > 1.000001))))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"stage\" is {\"k\", \"n\"} (stage k of n) and its share of the plan's "
                             "schedule {\"schedule_from\", \"schedule_span\"} (fractions, within 0..1)");
+        if (!nmzp_is_nil(nmzp_get(st, "parts")) && !t_plan_making) /* (round 5e) */
+            return api_fail(e, NMZP_E_BAD_REQUEST, "a stage's \"parts\" are the server's: the parts a plan cuts");
         /* (a training job's; an importance job's "sample" is its rows, read with its options). (2.3.0) Of any length:
          * the prime was at most 4000 bytes, and the sample 4000 characters */
         if (train && !nmzp_is_nil(nmzp_get(req, "sample")) && (!sm || !*sm))
@@ -1852,7 +1954,8 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         return -1;
     }
     for (k = 0; k < n_sets; k++)
-        if (store_dataset_files(project, sets[k], path, sizeof path, format, sizeof format, labels, sizeof labels, e)) {
+        if (store_dataset_files(project, stage_part_of(req, sets[k]), path, sizeof path, format, sizeof format, labels,
+                                sizeof labels, e)) { /* (round 5e: a stage's part, its dataset) */
             free(sets);
         free(vsets);
             return -1;
@@ -1933,7 +2036,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     snprintf(j->validation, sizeof j->validation, "%s", validation ? validation : "");
     snprintf(j->device_req, sizeof j->device_req, "%s", device);
     snprintf(j->save, sizeof j->save, "%s", save);
-    sets_sha(project, j->sets, j->n_sets, j->dataset_sha); /* a multi-file run: the hash of their hashes */
+    if (!j->n_parts) sets_sha(project, j->sets, j->n_sets, j->dataset_sha); /* a multi-file run: the hash of their hashes */
     if (n_vsets) sets_sha(project, vsets, n_vsets, j->validation_sha); /* several: the hash of their hashes */
     j->vsets = vsets;
     j->n_vsets = n_vsets;
@@ -2002,6 +2105,12 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         free_job(j);
         if (copied) undo_copy(project, into, u);
         return -1;
+    }
+    if (j->n_parts) { /* (round 5e) its parts are registered now: their content by their names */
+        char scope[24];
+        store_part_scope(j->id, scope);
+        sets_sha(project, j->sets, j->n_sets, j->dataset_sha);
+        store_part_scope(scope, NULL);
     }
     j->next = g_jobs;
     g_jobs = j;
@@ -2213,6 +2322,79 @@ int jobs_move(const char *id, const char *before, const user *u, nmzp_mw *w, api
 }
 
 /* the bytes of owner's jobs' files (the job, its events, a predict job's rows); with w, each job as an item */
+/* (round 5e) does an active job read the dataset (its parts' datasets too) */
+static int job_reads(const job *j, const char *name) {
+    int k;
+    if (!strcmp(j->dataset, name) || !strcmp(j->validation, name) || !strcmp(j->norm_from, name)) return 1;
+    for (k = 0; k < j->n_sets; k++)
+        if (!strcmp(j->sets[k], name)) return 1;
+    for (k = 0; k < j->n_vsets; k++)
+        if (!strcmp(j->vsets[k], name)) return 1;
+    for (k = 0; k < j->n_parts; k++)
+        if (!strcmp(j->parts[k].dataset, name)) return 1;
+    return 0;
+}
+
+int jobs_dataset_users(const char *project, const char *name, nmzp_mw *w) {
+    job *j;
+    char *batches = NULL;
+    size_t bn = 0;
+    int n = 0;
+    plat_lock(&g_mu);
+    if (!w) {
+        for (j = g_jobs; j; j = j->next)
+            n += (WAITING(j) || WORKING(j)) && !strcmp(j->project, project) && (!name || job_reads(j, name));
+        plat_unlock(&g_mu);
+        return n;
+    }
+    nmzp_mw_key(w, "jobs");
+    nmzp_mw_arr(w);
+    for (j = g_jobs; j; j = j->next)
+        if ((WAITING(j) || WORKING(j)) && !strcmp(j->project, project) && (!name || job_reads(j, name))) {
+            nmzp_mw_str(w, j->id);
+            n++;
+            if (j->batch_id[0]) { /* ",b1,b2," */
+                char key[32];
+                snprintf(key, sizeof key, ",%s,", j->batch_id);
+                if (!batches || !strstr(batches, key)) {
+                    char *nb = realloc(batches, bn + strlen(key) + 1);
+                    if (nb) {
+                        batches = nb;
+                        bn += (size_t)sprintf(batches + bn, "%s", bn ? key + 1 : key);
+                    }
+                }
+            }
+        }
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "batches");
+    nmzp_mw_arr(w);
+    {
+        const char *p = batches ? batches + 1 : NULL;
+        while (p && *p) {
+            const char *c = strchr(p, ',');
+            if (c && c > p) nmzp_mw_strn(w, p, (size_t)(c - p));
+            p = c ? c + 1 : NULL;
+        }
+    }
+    nmzp_mw_end_arr(w);
+    plat_unlock(&g_mu);
+    free(batches);
+    return n;
+}
+
+int jobs_project_active(const char *project, char id[24]) {
+    job *j;
+    int n = 0;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next)
+        if ((WAITING(j) || WORKING(j)) && !strcmp(j->project, project)) {
+            if (!n) snprintf(id, 24, "%s", j->id);
+            n++;
+        }
+    plat_unlock(&g_mu);
+    return n;
+}
+
 int jobs_dataset(const char *id, const char *project, char out[NAME_N]) {
     job *j;
     plat_lock(&g_mu);
@@ -2308,9 +2490,15 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
         job_text(&j->refused, NULL);
         job_text(&j->err_msg, NULL);
         if (!store_model_version(j->project, j->model, &version)) j->model_version = version;
-        store_dataset_sha(j->project, j->dataset, j->dataset_sha);
-        if (j->n_vsets) sets_sha(j->project, j->vsets, j->n_vsets, j->validation_sha);
-        else if (j->validation[0]) store_dataset_sha(j->project, j->validation, j->validation_sha);
+        {
+            char scope[24];
+            store_part_scope(j->id, scope); /* (round 5e) its parts by their names */
+            if (j->n_sets > 1) sets_sha(j->project, j->sets, j->n_sets, j->dataset_sha);
+            else store_dataset_sha(j->project, j->dataset, j->dataset_sha);
+            if (j->n_vsets) sets_sha(j->project, j->vsets, j->n_vsets, j->validation_sha);
+            else if (j->validation[0]) store_dataset_sha(j->project, j->validation, j->validation_sha);
+            store_part_scope(scope, NULL);
+        }
         free_events(j); /* a new run: its events start again (a subscriber asks from "after": 0) */
         {
             char p[CFG_PATH];

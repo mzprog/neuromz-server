@@ -186,6 +186,13 @@ static const key k_keys[] = {
     {"storage", "client_model_retention", T_TEXT, "keep", 0, 0, NULL, F(client_model_retention),
      "When save=client models are deleted: keep (default: until deleted), downloaded, ttl:HOURS or\n"
      "both (whichever comes first). Client models survive restarts."},
+    {"storage", "version_optimizer_state", T_ENUM, "newest", 0, 0, "newest|every", F(version_optimizer_state),
+     "Which saved versions of a model (MODEL@LABEL) keep the optimizer's state (Adam's moments, twice\n"
+     "the weights' size) beside their weights. newest: only the model's newest version and\n"
+     "MODEL@checkpoint (and the model itself, which training goes on from); when a newer version\n"
+     "is saved, the older ones keep their weights only, unless a waiting or running job uses one\n"
+     "(then once none does). Everything else works with them as before; training from one\n"
+     "starts the optimizer's state from zero, and the job says so. every: every version keeps it."},
     {"storage", "sweep_s", T_INT, "60", 1, NO_MAX, NULL, F(sweep_s),
      "How often, in seconds, the server deletes what the retention policies, partial_upload_hours and\n"
      "[jobs] keep_finished_hours say is due."},
@@ -261,13 +268,24 @@ static const key k_keys[] = {
      "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
      "uncompressed uploads only (the capability upload-zstd is not announced). At most 2048: zstd's\n"
      "largest window is 2^31 bytes."},
-    {"limits", "max_page", T_I64, "1000", MAX_PAGE_LEAST, NO_MAX64, NULL, F(max_page),
+    {"limits", "max_page", T_I64, "1000", 1, NO_MAX64, NULL, F(max_page),
      "The most items one page of a list may hold (models, datasets, jobs, batches, users,\n"
-     "projects): a list request's limit may be 1 to this, and one without a limit gets its default\n"
-     "(1000 for models and datasets, 100 for the others). At least 1000: older 2.x clients ask for\n"
-     "1000 items in one request, and some of their lists read one page only. A page is one answer:\n"
-     "the client reads it within a payload's 262144 values (PROTOCOL.md §4.2), so a page of many\n"
-     "large items (models with many layers) may be more than a client can read."},
+     "projects; server.info says it as limits.max_page): a list request with a larger limit gets a\n"
+     "page of this many, with \"next\" for the rest, and one without a limit gets its default\n"
+     "(1000 for models and datasets, 100 for the others), or this when it is smaller. A client of\n"
+     "round 4a or older (its HELLO does not say wide_sizes) asks for 1000 items in one request and\n"
+     "may read one page only: it keeps a page of up to 1000 whatever this is. A page is one answer:\n"
+     "the client reads it within its payload's values (max_payload_values; 262144 unless its HELLO\n"
+     "says more), so a page of many large items (models with many layers) may be more than a\n"
+     "client can read."},
+    {"limits", "max_payload_values", T_I64, "262144", 1, NO_MAX64, NULL, F(max_payload_values),
+     "The most values one request may hold (every key, value and container counts one; a str or\n"
+     "bin is one however long: PROTOCOL.md §4.2), told to clients in WELCOME. What the server sends\n"
+     "a client stays within what the client's HELLO says it reads: 262144 unless it says more."},
+    {"limits", "max_payload_depth", T_I64, "32", 1, NO_MAX64, NULL, F(max_payload_depth),
+     "The deepest a request's containers may nest (the top map is 1), told to clients in WELCOME;\n"
+     "what the server sends a client stays within what its HELLO says (32 unless it says more).\n"
+     "Each level is read by one more call on a connection's thread's stack (some 200 bytes)."},
     {"limits", "max_epochs", T_INT, "10000", 1, NO_MAX, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
     {"limits", "max_generate_count", T_INT, "64", 1, NO_MAX, NULL, F(max_generate_count),
@@ -445,11 +463,6 @@ static int set_value(server_config *c, size_t k, const char *v, char **msg) {
         errno = 0;
         n = strtoll(v, &end, 10);
         if (!*v || *end || errno || n < K->lo || n > K->hi) {
-            if (*v && !*end && !errno && n < K->lo && K->lo == MAX_PAGE_LEAST && !strcmp(K->name, "max_page"))
-                return BAD(text("[%s] %s: must be %d or more, got '%s': older 2.x clients ask for %d items of a list "
-                                "in one request, and would be refused (or, reading one page only, show part of the "
-                                "list) with a smaller page",
-                                K->section, K->name, MAX_PAGE_LEAST, v, MAX_PAGE_LEAST));
             if (K->hi == NO_MAX || K->hi == NO_MAX64)
                 return BAD(text("[%s] %s: must be an integer of at least %lld (at most %lld), got '%s'", K->section,
                             K->name, K->lo, K->hi, v));

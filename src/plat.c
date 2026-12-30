@@ -526,6 +526,42 @@ long long plat_file_stamp(const char *path) {
 #endif
 }
 
+/* (round 5e) which file a path is (its volume and its number there), how many names it has (hard links) and its
+ * size: what deleting a name really frees. 0 = it exists */
+int plat_file_id(const char *path, plat_fid *out) {
+    memset(out, 0, sizeof *out);
+#if defined(_WIN32)
+    {
+        wchar_t *wp = wpath(path);
+        HANDLE h = wp ? CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, NULL)
+                      : INVALID_HANDLE_VALUE;
+        BY_HANDLE_FILE_INFORMATION fi;
+        BOOL ok;
+        free(wp);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        ok = GetFileInformationByHandle(h, &fi);
+        CloseHandle(h);
+        if (!ok) return -1;
+        out->dev = fi.dwVolumeSerialNumber;
+        out->ino = ((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow;
+        out->links = (int64_t)fi.nNumberOfLinks;
+        out->size = (int64_t)(((uint64_t)fi.nFileSizeHigh << 32) | fi.nFileSizeLow);
+        return 0;
+    }
+#else
+    {
+        struct stat st;
+        if (stat(path, &st)) return -1;
+        out->dev = (uint64_t)st.st_dev;
+        out->ino = (uint64_t)st.st_ino;
+        out->links = (int64_t)st.st_nlink;
+        out->size = (int64_t)st.st_size;
+        return 0;
+    }
+#endif
+}
+
 int plat_exists(const char *path) {
 #if defined(_WIN32)
     wchar_t *wp = wpath(path);

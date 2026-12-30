@@ -749,12 +749,21 @@ static void test_limits(void) {
                                 "batch_reserve_s = 0\n",
                             "t.conf", err, sizeof err) == 0 &&
           c.max_page == 5000000000LL && c.generate_attempts == 1 && c.kept_samples == 0 && c.batch_reserve_s == 0);
-    /* (round 5d) at least 1000, the page older 2.x clients ask for in one request: 999 and 0 refused, saying why */
-    CHECK(config_parse_text(&c, "[limits]\nmax_page = 999\n", "t.conf", err, sizeof err) != 0 &&
-          strstr(err, "max_page: must be 1000 or more, got '999': older 2.x clients ask for 1000 items"));
+    /* (round 5e) any from 1: only a round-4a client keeps a page of 1000 (api.c); 0 refused */
+    CHECK(config_parse_text(&c, "[limits]\nmax_page = 999\n", "t.conf", err, sizeof err) == 0 && c.max_page == 999);
+    CHECK(config_parse_text(&c, "[limits]\nmax_page = 1\n", "t.conf", err, sizeof err) == 0 && c.max_page == 1);
     CHECK(config_parse_text(&c, "[limits]\nmax_page = 0\n", "t.conf", err, sizeof err) != 0 &&
-          strstr(err, "max_page: must be 1000 or more, got '0'"));
+          strstr(err, "max_page"));
     CHECK(config_parse_text(&c, "[limits]\nmax_page = 1000\n", "t.conf", err, sizeof err) == 0 && c.max_page == 1000);
+    /* (round 5e) a payload's values and depth: 262144 and 32 by default, any from 1; the optimizer state of versions */
+    CHECK(config_load(&c, "t_limits.conf", NULL, 0, err, sizeof err) == 0 && c.max_payload_values == 262144 &&
+          c.max_payload_depth == 32 && !strcmp(c.version_optimizer_state, "newest"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_payload_values = 10000000\nmax_payload_depth = 100\n[storage]\n"
+                                "version_optimizer_state = every\n", "t.conf", err, sizeof err) == 0 &&
+          c.max_payload_values == 10000000 && c.max_payload_depth == 100 && !strcmp(c.version_optimizer_state, "every"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_payload_depth = 0\n", "t.conf", err, sizeof err) != 0);
+    CHECK(config_parse_text(&c, "[storage]\nversion_optimizer_state = some\n", "t.conf", err, sizeof err) != 0 &&
+          strstr(err, "newest|every"));
     CHECK(config_parse_text(&c, "[limits]\ngenerate_attempts = 0\n", "t.conf", err, sizeof err) != 0);
     CHECK(config_parse_text(&c, "[network]\nlisten_backlog = 4\nshutdown_wait_s = 0\n[auth]\nmax_lockout_s = 7\n"
                                 "failure_records = 3\n[compute]\nidle_check_s = 2\n[storage]\nsweep_s = 5\n"

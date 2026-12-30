@@ -190,20 +190,35 @@ cpu_threads, max_vram_mb, gpu_reserve_mb, gpu_uncounted_mb, idle_check_s, gpu_id
 model_cache_mb, model_cache_idle_minutes · `[storage]` models_dir,
 datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
 allowed_save, quota_per_user_mb,
-dataset_retention, model_retention, client_model_retention, sweep_s, partial_upload_hours · `[jobs]`
+dataset_retention, model_retention, client_model_retention, sweep_s, partial_upload_hours,
+version_optimizer_state · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir, stop_wait_s,
 kept_samples, batch_reserve_s, resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
 max_message_mb, max_inflight_per_connection, upload_zstd_window_mb,
-max_epochs, max_page, generate_attempts · `[trace]` enabled,
+max_epochs, max_page, max_payload_values, max_payload_depth, generate_attempts · `[trace]` enabled,
 max_events · `[logging]` level, file, audit_file. Comments start with `#` or
 `;` at the start of a line; after a value only `#` (after a space) starts
 one.
 
-`[limits] max_page`, the most items in one page of a list, is 1000 or more
-(default 1000). Older 2.x clients ask for 1000 items in one request, and
-some of their lists read one page only, so a smaller page would refuse
-them or show them part of a list: the server does not start with a value
-below 1000, and says why.
+`[limits] max_page`, the most items in one page of a list, is 1 or more
+(default 1000). A list request that asks for more gets a page of
+`max_page` items and `next` for the rest, which the clients follow;
+`server.info` says it (`limits.max_page`). A client of round 4a or older
+asks for 1000 items in one request, and some of its lists read one page
+only, so it keeps a page of up to 1000 whatever `max_page` is.
+`[limits] max_payload_values` (262144) and `max_payload_depth` (32): the
+most values, and the deepest nesting, of one request. An answer never
+holds more than the client says it reads (those numbers unless its HELLO
+says more).
+
+`[storage] version_optimizer_state`: `newest` (the default) keeps the
+optimizer's state (three times the weights with Adam) only in a model, its
+newest saved version and `MODEL@checkpoint`; when a newer version is saved,
+the older ones are rewritten with their weights only, unless a waiting or
+running job names one. `every` keeps every version's state. A plan's parts
+(`jobs.split_rows`, `split_mb`) are cut when their stage runs and deleted
+after it read them: a split dataset takes its size and one part on the
+disk.
 
 **Upgrading from the HTTP stage of early development**: its HTTP-only keys
 (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,

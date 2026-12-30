@@ -7,6 +7,11 @@
  * its header in every part), and a stage takes as many parts in a row as fit within those limits (with "stages" too:
  * never two datasets in one). Data that fits in one stage is one job, as without a plan.
  *
+ * (2.3.0's round 5e: split-on-demand) The plan only finds the cut points: each stage's part (one a dataset, the parts
+ * it takes in a row made one) is cut from its dataset just before the stage reads it, and deleted once it is read, so
+ * that a dataset takes its own size and one part on the disk. A plan made before keeps its parts, datasets NAME.p01
+ * ..., as they are.
+ *
  * The stages share one learning-rate schedule: the warmup at the start of the plan, the decay over all of its
  * updates to the end of the last stage. Each stage has its share of it (nmz_train_opts schedule_from and
  * schedule_span), by the size of its data. Each stage saves its result as MODEL@stageN, N counting on from the
@@ -23,13 +28,18 @@
 
 #include "jobs_internal.h"
 
-static plat_mutex g_plan_mu = PLAT_MUTEX_INIT; /* one plan at a time: its stage numbers, its parts */
+static plat_mutex g_plan_mu = PLAT_MUTEX_INIT; /* one plan at a time: its stage numbers */
 
 typedef struct piece {
     char name[NAME_N];   /* the dataset it trains on: a part, or the dataset itself */
     long long bytes; /* its size */
     long long rows;  /* CSV: its rows (the header not counted); text: 0 */
     int source;      /* its dataset in the request's list */
+    /* (round 5e: split-on-demand) a part: cut from its dataset when its stage runs, its header's bytes (the file's
+     * first) then seg bytes from offset; its content's SHA-256 */
+    int cut;
+    long long offset, seg, header;
+    char sha[65];
 } piece;
 
 typedef struct source {
@@ -37,6 +47,7 @@ typedef struct source {
     char format[16];
     long long bytes, rows;
     int parts; /* 1: trained whole */
+    char sha[65]; /* (round 5e) its content, when it is cut */
 } source;
 
 typedef struct plan {
@@ -45,6 +56,18 @@ typedef struct plan {
     source *s;
     int n_s;
 } plan;
+
+static int add_piece(plan *pl, const char *name, long long bytes, long long rows, int src, api_error *e);
+
+/* (round 5e) a part found by its cut points: from offset, seg bytes, after the file's header bytes */
+static int add_cut(plan *pl, long long offset, long long seg, long long header, long long rows, int src, api_error *e) {
+    if (add_piece(pl, "", header + seg, rows, src, e)) return -1;
+    pl->p[pl->n - 1].cut = 1;
+    pl->p[pl->n - 1].offset = offset;
+    pl->p[pl->n - 1].seg = seg;
+    pl->p[pl->n - 1].header = header;
+    return 0;
+}
 
 static int add_piece(plan *pl, const char *name, long long bytes, long long rows, int src, api_error *e) {
     if (pl->n == pl->cap) {
@@ -55,6 +78,7 @@ static int add_piece(plan *pl, const char *name, long long bytes, long long rows
         pl->cap = cap;
     }
     if (strlen(name) >= sizeof pl->p[pl->n].name) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
+    memset(&pl->p[pl->n], 0, sizeof pl->p[pl->n]);
     strcpy(pl->p[pl->n].name, name); /* (checked: it fits) */
     pl->p[pl->n].bytes = bytes;
     pl->p[pl->n].rows = rows;
@@ -147,76 +171,33 @@ static int count_lines(const char *path, long long *lines, gtext *l1, gtext *l2)
     return 0;
 }
 
-/* a part written: stored as the dataset `name` (kept as it is when it holds the same bytes: the same data split
- * again) */
-static int store_part(const char *project, const user *u, const char *name, const char *format, const char *tmp,
-                      const char *sha, api_error *e) {
-    char have[NAME_N];
-    int created;
-    if (!store_dataset_sha(project, name, have) && !strcmp(have, sha)) {
-        plat_remove(tmp);
-        return 0;
-    }
-    if (store_put_dataset(project, name, u, format, NULL, tmp, 1, &created, NULL, e)) {
-        plat_remove(tmp);
-        return -1;
-    }
-    plat_remove(tmp); /* (moved away when stored) */
-    return 0;
-}
-
-/* the dataset `src` cut into k parts of about equal size (and rows), NAME.p01 ... */
-static int cut(const char *project, const user *u, plan *pl, int si, const char *path, int k, int header, api_error *e) {
+/* (round 5e: split-on-demand) the dataset's cut points for k parts of about equal size (and rows): text at line
+ * ends (with no line end in reach, at a character's start), CSV by rows with its header in every part. Nothing is
+ * written: each part is cut from the dataset when its stage runs (store_parts_cut). It was cut into datasets
+ * NAME.p01 ... at once, every part kept beside the dataset */
+static int cut(plan *pl, int si, const char *path, int k, int header, api_error *e) {
     source *s = &pl->s[si];
-    int csv = !strcmp(s->format, "csv"), digits = 2, part = 0;
+    int csv = !strcmp(s->format, "csv"), part = 0;
     long long want_b = (s->bytes + k - 1) / k, want_r = csv && s->rows > 0 ? (s->rows - header + k - 1) / k : 0;
-    long long pb = 0, pr = 0, d10;
-    char tmp[CFG_PATH], name[NAME_X], sha[65];
-    gtext head = {NULL, 0, 0}; /* (2.3.0) the header, whole: it was cut at 64 KiB */
-    FILE *in = plat_fopen(path, "rb"), *out = NULL;
-    nmzp_sha256 h;
-    unsigned char dig[32], buf[65536];
+    long long pb = 0, pr = 0, base = 0, start = 0;
+    long long head = 0; /* the header's bytes (the file's first) */
+    FILE *in = plat_fopen(path, "rb");
+    unsigned char buf[65536];
     size_t got, i, from;
-    int at_line_start = 1, in_header = csv && header, r = 0;
-    for (d10 = 100; d10 <= k; d10 *= 10) digits++; /* NAME.p01 .. NAME.p99, then .p001 ... */
+    int at_line_start = 1, in_header = csv && header, r = 0, open = 0;
     if (!in) return api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
-    if (strlen(s->name) + 2 + (size_t)digits > (size_t)store_name_room('d')) { /* (2.3.0: it was 64, fixed) */
-        fclose(in);
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: its name is too long to name its parts (%s.p%0*d: a "
-                        "dataset name has at most %d characters here, the server's file system's limit for a file name "
-                        "with .meta.json)", s->name, s->name, digits, 1, store_name_room('d'));
-    }
-#define OPEN_PART()                                                                                                    \
+#define OPEN_PART(at)                                                                                                  \
     do {                                                                                                               \
-        if (upload_temp_path(project, u->name, tmp, sizeof tmp) || !(out = plat_fopen(tmp, "wb"))) {                   \
-            r = api_fail(e, NMZP_E_INTERNAL, "a part of dataset %s cannot be written", s->name);                       \
-            goto done;                                                                                                 \
-        }                                                                                                              \
-        nmzp_sha256_init(&h);                                                                                          \
-        pb = pr = 0;                                                                                                   \
-        if (head.n) {                                                                                                  \
-            fwrite(head.p, 1, head.n, out);                                                                            \
-            nmzp_sha256_update(&h, head.p, head.n);                                                                    \
-            pb = (long long)head.n;                                                                                    \
-        }                                                                                                              \
+        open = 1;                                                                                                      \
+        start = (at);                                                                                                  \
+        pb = head;                                                                                                     \
+        pr = 0;                                                                                                        \
     } while (0)
 #define CLOSE_PART()                                                                                                   \
     do {                                                                                                               \
-        int bad = ferror(out);                                                                                         \
-        bad |= fclose(out) != 0;                                                                                       \
-        out = NULL;                                                                                                    \
-        if (bad) {                                                                                                     \
-            plat_remove(tmp);                                                                                          \
-            r = api_fail(e, NMZP_E_INTERNAL, "a part of dataset %s cannot be written (disk full?)", s->name);          \
-            goto done;                                                                                                 \
-        }                                                                                                              \
-        nmzp_sha256_final(&h, dig);                                                                                    \
-        nmzp_hex(dig, 32, sha);                                                                                        \
-        if (snprintf(name, sizeof name, "%s.p%0*d", s->name, digits, ++part) >= (int)sizeof name) {                  \
-            r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: its name is too long to name its parts", s->name);    \
-            goto done;                                                                                                 \
-        }                                                                                                              \
-        if (store_part(project, u, name, s->format, tmp, sha, e) || add_piece(pl, name, pb, pr, si, e)) {              \
+        open = 0;                                                                                                      \
+        part++;                                                                                                        \
+        if (add_cut(pl, start, pb - head, head, pr, si, e)) {                                                          \
             r = -1;                                                                                                    \
             goto done;                                                                                                 \
         }                                                                                                              \
@@ -224,11 +205,8 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
     while ((got = fread(buf, 1, sizeof buf, in)) > 0) {
         for (from = 0, i = 0; i < got; i++) {
             int nl = buf[i] == '\n';
-            if (in_header) { /* the header: kept, written at the start of every part */
-                if (gtext_add(&head, buf + i, 1)) {
-                    r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
-                    goto done;
-                }
+            if (in_header) { /* the header: at the start of every part */
+                head++;
                 if (nl) {
                     in_header = 0;
                     from = i + 1;
@@ -237,38 +215,35 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
             }
             /* a part ends at a line's end once it has its share; text with no line end in reach: at a character's
              * start, at the limit's size (a byte that does not continue UTF-8) */
-            if (!out) {
-                OPEN_PART();
+            if (!open) {
+                OPEN_PART(base + (long long)i);
                 from = i;
             }
             if (!nl && !csv && pb + (long long)(i - from) >= want_b + want_b / 2 && (buf[i] & 0xC0) != 0x80 &&
                 part + 1 < k) {
-                fwrite(buf + from, 1, i - from, out);
-                nmzp_sha256_update(&h, buf + from, i - from);
                 pb += (long long)(i - from);
                 CLOSE_PART();
-                OPEN_PART();
+                OPEN_PART(base + (long long)i);
                 from = i;
             }
             at_line_start = nl;
             if (nl) {
                 pr++;
                 if (part + 1 < k && (pb + (long long)(i + 1 - from) >= want_b || (want_r > 0 && pr >= want_r))) {
-                    fwrite(buf + from, 1, i + 1 - from, out);
-                    nmzp_sha256_update(&h, buf + from, i + 1 - from);
                     pb += (long long)(i + 1 - from);
                     CLOSE_PART();
                     from = i + 1;
                 }
             }
         }
-        if (out && got > from) {
-            fwrite(buf + from, 1, got - from, out);
-            nmzp_sha256_update(&h, buf + from, got - from);
-            pb += (long long)(got - from);
-        }
+        if (open && got > from) pb += (long long)(got - from);
+        base += (long long)got;
     }
-    if (out) {
+    if (ferror(in)) {
+        r = api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
+        goto done;
+    }
+    if (open) {
         if (!at_line_start) pr++; /* the last line, without its end */
         CLOSE_PART();
     }
@@ -276,13 +251,37 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
 done:
 #undef OPEN_PART
 #undef CLOSE_PART
-    if (out) {
-        fclose(out);
-        plat_remove(tmp);
+    fclose(in);
+    return r;
+}
+
+/* (round 5e) a part's SHA-256: its header (the file's first bytes), then its bytes from offset */
+static int part_sha(const char *path, const piece *p, char out[65]) {
+    FILE *in = plat_fopen(path, "rb");
+    unsigned char buf[65536], dig[32];
+    nmzp_sha256 h;
+    long long left;
+    int bad = 0;
+    if (!in) return -1;
+    nmzp_sha256_init(&h);
+    for (left = p->header; left > 0 && !bad;) {
+        size_t got = fread(buf, 1, left < (long long)sizeof buf ? (size_t)left : sizeof buf, in);
+        if (!got) bad = 1;
+        nmzp_sha256_update(&h, buf, got);
+        left -= (long long)got;
+    }
+    if (!bad && plat_fseek64(in, p->offset)) bad = 1;
+    for (left = p->seg; left > 0 && !bad;) {
+        size_t got = fread(buf, 1, left < (long long)sizeof buf ? (size_t)left : sizeof buf, in);
+        if (!got) bad = 1;
+        nmzp_sha256_update(&h, buf, got);
+        left -= (long long)got;
     }
     fclose(in);
-    free(head.p);
-    return r;
+    if (bad) return -1;
+    nmzp_sha256_final(&h, dig);
+    nmzp_hex(dig, 32, out);
+    return 0;
 }
 
 /* split_mb in bytes (2.3.0: any; past what a long long holds, as much as it holds) */
@@ -292,7 +291,7 @@ static long long split_bytes(void) {
 }
 
 /* each dataset: whole, or (split) cut into the parts the limits ask for */
-static int pieces(const char *project, const user *u, char (*sets)[NAME_N], int n_sets, int split, int header, plan *pl,
+static int pieces(const char *project, char (*sets)[NAME_N], int n_sets, int split, int header, plan *pl,
                   api_error *e) {
     long long lb = split_bytes(), lr = g_srv.cfg.split_rows;
     int k;
@@ -326,10 +325,8 @@ static int pieces(const char *project, const user *u, char (*sets)[NAME_N], int 
         }
         if (parts > INT_MAX) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: %lld parts is too many (split_mb, "
                                              "split_rows)", s->name, parts);
-        if (parts > 1) {
-            if (store_room(project, u->name, s->bytes, "the parts of the dataset", e) ||
-                cut(project, u, pl, k, path, (int)parts, hdr, e))
-                return -1;
+        if (parts > 1) { /* (round 5e: nothing written now; no room is taken but a part's, when its stage runs) */
+            if (cut(pl, k, path, (int)parts, hdr, e)) return -1;
         } else if (add_piece(pl, s->name, s->bytes, s->rows, k, e)) {
             return -1;
         }
@@ -354,6 +351,59 @@ static int stage_of(const plan *pl, int stages, int split, int *of) {
         of[k] = n - 1;
     }
     return n;
+}
+
+/* (round 5e) the parts a stage takes in a row from one dataset made one part, a dataset trained by one stage whole
+ * (not cut), each part named NAME.p01 ... and its content's SHA-256 found; of follows */
+static int merge_cuts(const char *project, plan *pl, int *of, api_error *e) {
+    int k, m = 0, si;
+    for (k = 0; k < pl->n; k++) {
+        piece *p = &pl->p[k], *q = m ? &pl->p[m - 1] : NULL;
+        if (p->cut && q && q->cut && q->source == p->source && of[m - 1] == of[k] && q->offset + q->seg == p->offset) {
+            q->seg += p->seg;
+            q->bytes += p->seg;
+            q->rows += p->rows;
+            continue;
+        }
+        if (m != k) {
+            pl->p[m] = *p;
+            of[m] = of[k];
+        }
+        m++;
+    }
+    pl->n = m;
+    for (si = 0; si < pl->n_s; si++) {
+        source *s = &pl->s[si];
+        int c = 0, digits = 2, part = 0;
+        long long d10;
+        char path[CFG_PATH], fmt[16], src_sha[65] = "";
+        for (k = 0; k < pl->n; k++) c += pl->p[k].cut && pl->p[k].source == si;
+        if (!c) continue;
+        s->parts = c;
+        if (c == 1) { /* one stage takes it all: trained whole */
+            for (k = 0; k < pl->n; k++)
+                if (pl->p[k].cut && pl->p[k].source == si) {
+                    pl->p[k].cut = 0;
+                    snprintf(pl->p[k].name, sizeof pl->p[k].name, "%s", s->name);
+                    pl->p[k].bytes = s->bytes;
+                }
+            continue;
+        }
+        for (d10 = 100; d10 <= c; d10 *= 10) digits++; /* NAME.p01 .. NAME.p99, then .p001 ... */
+        if (store_dataset_files(project, s->name, path, sizeof path, fmt, sizeof fmt, NULL, 0, e) ||
+            store_dataset_sha(project, s->name, src_sha))
+            return -1;
+        for (k = 0; k < pl->n; k++) {
+            piece *p = &pl->p[k];
+            if (!p->cut || p->source != si) continue;
+            if (snprintf(p->name, sizeof p->name, "%s.p%0*d", s->name, digits, ++part) >= (int)sizeof p->name)
+                return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: its name is too long to name its parts", s->name);
+            if (part_sha(path, p, p->sha))
+                return api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
+        }
+        snprintf(s->sha, sizeof s->sha, "%s", src_sha);
+    }
+    return 0;
 }
 
 /* the number the plan's first stage has: after the model's last MODEL@stageN, and after that of any job still to come
@@ -412,17 +462,36 @@ static nmzp_val *stage_request(const nmzp_val *req, const plan *pl, const int *o
         nmzp_mw_kint(&w, "n", n);
         nmzp_mw_kfloat(&w, "schedule_from", from);
         nmzp_mw_kfloat(&w, "schedule_span", span);
+        for (p = 0, d = 0; p < pl->n; p++) d += of[p] == k && pl->p[p].cut;
+        if (d) { /* (round 5e) the parts it cuts when it runs */
+            nmzp_mw_key(&w, "parts");
+            nmzp_mw_arr(&w);
+            for (p = 0; p < pl->n; p++)
+                if (of[p] == k && pl->p[p].cut) {
+                    const piece *pc = &pl->p[p];
+                    nmzp_mw_map(&w);
+                    nmzp_mw_kstr(&w, "name", pc->name);
+                    nmzp_mw_kstr(&w, "dataset", pl->s[pc->source].name);
+                    nmzp_mw_kint(&w, "offset", pc->offset);
+                    nmzp_mw_kint(&w, "bytes", pc->seg);
+                    nmzp_mw_kint(&w, "header", pc->header);
+                    nmzp_mw_kstr(&w, "sha256", pc->sha);
+                    nmzp_mw_kstr(&w, "source_sha256", pl->s[pc->source].sha);
+                    nmzp_mw_end_map(&w);
+                }
+            nmzp_mw_end_arr(&w);
+        }
         nmzp_mw_end_map(&w);
     }
     nmzp_mw_end_map(&w);
-    if (!nmzp_mw_done(&w)) v = nmzp_decode(b.data, b.len, NULL, 0);
+    if (!nmzp_mw_done(&w)) v = nmzp_decode_ex(b.data, b.len, 0, 0, NULL, 0);
     nmzp_buf_free(&b);
     return v;
 }
 
 /* the id of the job (or batch) an answer describes */
 static int answer_id(const nmzp_buf *b, char *out, size_t n) {
-    nmzp_val *v = nmzp_decode(b->data, b->len, NULL, 0);
+    nmzp_val *v = nmzp_decode_ex(b->data, b->len, 0, 0, NULL, 0);
     const char *id = v ? nmzp_get_str(v, "id") : NULL;
     snprintf(out, n, "%s", id ? id : "");
     nmzp_val_free(v);
@@ -461,12 +530,13 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"labels\" is an array: the version each stage saves, in order");
     if (request_sets(req, &sets, &n_sets, e)) return -1;
     plat_lock(&g_plan_mu);
-    if (pieces(project, u, sets, n_sets, split, header, &pl, e)) goto out;
-    if (!(of = calloc((size_t)pl.n, sizeof *of))) {
+    if (pieces(project, sets, n_sets, split, header, &pl, e)) goto out;
+    if (!(of = calloc((size_t)(pl.n ? pl.n : 1), sizeof *of))) {
         api_fail(e, NMZP_E_INTERNAL, "out of memory");
         goto out;
     }
     n = stage_of(&pl, stages, split, of);
+    if (merge_cuts(project, &pl, of, e)) goto out; /* (round 5e) */
     if (!nmzp_is_nil(labels) && (int)labels->n != n) {
         api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"labels\": %d for a plan of %d stages", (int)labels->n, n);
         goto out;
@@ -602,6 +672,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
     nmzp_mw_kstr(w, "batch", bid[0] ? bid : NULL);
     nmzp_mw_kint(w, "split_mb", split ? g_srv.cfg.split_mb : 0);
     api_size(w, "split_rows", split ? g_srv.cfg.split_rows : 0);
+    if (split) nmzp_mw_kstr(w, "cut", "per_stage"); /* (round 5e: each part cut when its stage runs, deleted after) */
     nmzp_mw_key(w, "datasets");
     nmzp_mw_arr(w);
     for (k = 0; k < pl.n_s; k++) {
@@ -631,6 +702,22 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
                 rows += pl.p[p].rows;
             }
         nmzp_mw_end_arr(w);
+        for (p = 0; p < pl.n && !(of[p] == k && pl.p[p].cut); p++) {
+        }
+        if (p < pl.n) { /* (round 5e) the parts it cuts when it runs */
+            nmzp_mw_key(w, "parts");
+            nmzp_mw_arr(w);
+            for (p = 0; p < pl.n; p++)
+                if (of[p] == k && pl.p[p].cut) {
+                    nmzp_mw_map(w);
+                    nmzp_mw_kstr(w, "name", pl.p[p].name);
+                    nmzp_mw_kstr(w, "dataset", pl.s[pl.p[p].source].name);
+                    nmzp_mw_kint(w, "offset", pl.p[p].offset);
+                    nmzp_mw_kint(w, "bytes", pl.p[p].bytes);
+                    nmzp_mw_end_map(w);
+                }
+            nmzp_mw_end_arr(w);
+        }
         nmzp_mw_kint(w, "bytes", b);
         if (rows) api_size(w, "rows", rows);
         nmzp_mw_kfloat(w, "schedule_from", n > 1 ? from[k] : 0);

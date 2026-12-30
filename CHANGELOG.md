@@ -76,8 +76,62 @@ speaks has its own number (protocol 1,
   `[compute] idle_check_s` (10), `[storage] sweep_s` (60) and
   `partial_upload_hours` (24), `[jobs] stop_wait_s` (10).
 
+- (round 5e) A plan's parts are cut when their stage runs (capability
+  `split-on-demand`): the server cuts a stage's part from its dataset just
+  before the stage reads its data and deletes it once read, so a split
+  dataset takes its own size and one part on the disk (it took twice its
+  size: the file and every part). The parts are cut where they were (line
+  ends, CSV rows with the header in each part). A stage stopped in the middle
+  cuts its part again when it runs again; one read ahead into memory for the
+  next stage is not cut twice. Plans and parts made by an older server
+  (`NAME.p001`) run as they were made. Replacing a dataset whose parts a
+  plan's stages still have to cut is `conflict`.
+- (round 5e) `datasets.delete` takes several names and patterns (`names`,
+  `NAME*`: every dataset whose name starts with NAME; `*` alone is refused,
+  and so is a pattern whose datasets belong to more than one model) or models
+  (`models`: the datasets that trained or validated them; one another model
+  uses is kept and unlinked). A dataset deleted takes its old parts with it,
+  and only a waiting or running job that reads one blocks. `datasets.truncate`
+  deletes every dataset of a project when no job of it waits or runs. A
+  dataset says the models it trained (`models`), linked as jobs train and
+  once from the kept job records at the first start.
+- (round 5e) Deletes say what they really free (capability `delete-preview`):
+  `models.delete`, `datasets.delete` and `datasets.truncate` answer `listed`,
+  `freed` (measured on the disk: a file with a second name, a parsed copy
+  another dataset shares, a file registered by its path free nothing) and
+  `kept`, why bytes stay. `dry_run` deletes nothing and says what would go
+  and which jobs would stop it. `models.delete --latest` says that it frees
+  little: the model becomes a copy of its newest version, which stays. A file
+  that could not be removed (another program holds it open, on Windows) is
+  tried again at every sweep and counted in `server.info`'s
+  `storage.left_bytes`.
+- (round 5e) Older versions keep their weights only (capability
+  `weights-only-versions`, `[storage] version_optimizer_state`, `newest` by
+  default, or `every`): when a newer version is saved, the older ones (not
+  the model, its newest version or `MODEL@checkpoint`, and never one a
+  waiting or running job names) are rewritten without the optimizer's state,
+  a third of their size with Adam. A model of 5 versions (66,561 weights,
+  Adam) takes 2.55 MiB instead of 4.59 MiB. A job that trains from such a
+  file starts the optimizer from zero and says so (`optimizer_state`,
+  `notes`, a `note` event, the log).
+- (round 5e) `[limits] max_payload_values` (262144) and `max_payload_depth`
+  (32): what one request may hold, said in WELCOME (capability
+  `payload-limits`). An answer stays within what the client's HELLO says it
+  reads, the old 262144 values and depth 32 when it says nothing.
+
 ### Changed
 
+- (round 5e) `[limits] max_page` may be less than 1000, and the server starts
+  with it: a list's `limit` above it gets a page of `max_page` items with
+  `next` (it was refused, "limit is 1 to N"), and `server.info` says it as
+  `limits.max_page`. A client of round 4a or older (its HELLO without
+  `wide_sizes`) keeps its page of 1000. A `limit` below 1 is refused as
+  before.
+- (round 5e) A waiting job's `after` names the waiting job just before it on
+  its model, else the one running (it named the running one first). Every
+  stage of a plan named the stage running then, and a client that followed a
+  stage by its events kept that name: stages 67 and 68 said "after j1804"
+  while j1808 (stage 66) ran.
 - A training job that fails while training jobs wait behind it on its model
   (the rest of a plan) is paused with the failure as its reason ("paused: it
   failed (internal): … (`jobs resume ID` runs it again, `jobs cancel ID`
@@ -196,6 +250,10 @@ speaks has its own number (protocol 1,
 
 ### Fixed
 
+- (round 5e) A fresh start hung: the links' backfill took the jobs' lock
+  that the start held (a build of this round only).
+- (round 5e) `jobs.retry` of a job of several datasets kept the content's
+  hash of the first one only.
 - (round 5d) An `ID.progress` left in the jobs folder by an older server
   (which deleted its job and kept the file) was read at the next start as a
   later job given the same id, when that job ended before it wrote its own

@@ -78,6 +78,12 @@ int plat_exists(const char *path);                /* a regular file */
 int plat_is_dir(const char *path);
 long long plat_file_size(const char *path);       /* -1 if absent */
 long long plat_file_stamp(const char *path);      /* (2.3.0) the last write, in µs: 0 if absent */
+/* (round 5e) a file's identity: its volume and number there, its names (hard links) and size; 0 = it exists */
+typedef struct plat_fid {
+    uint64_t dev, ino;
+    int64_t links, size;
+} plat_fid;
+int plat_file_id(const char *path, plat_fid *out);
 long long plat_file_mtime(const char *path);      /* seconds since 1970, -1 if absent */
 int plat_fseek64(FILE *f, long long offset);      /* from the start, past 2 GiB too; 0 = ok */
 long long plat_disk_free(const char *path);       /* bytes free for this process on path's file system, -1 if unknown */

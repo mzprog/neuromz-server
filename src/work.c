@@ -337,6 +337,13 @@ void work_prepared_use(work_prepared *list, const char *job_id) {
     snprintf(t_prep_for, sizeof t_prep_for, "%s", job_id);
 }
 
+int work_prepared_holds(const char *dataset) {
+    const work_prepared *p;
+    for (p = t_prep; p; p = p->next)
+        if (!strcmp(p->dataset, dataset)) return 1;
+    return 0;
+}
+
 void work_prepared_start(const char *job_id) {
     if (job_id && !strcmp(job_id, t_prep_for)) return;
     work_prepared_free(t_prep);
@@ -501,6 +508,8 @@ int work_data_ex(nmz_net *net, const char *dataset, int64_t limit, int header, i
         if (sha[0] && prepared_take(dataset, sha, limit, header, flags & ~WORK_DATA_TRAIN, out)) {
             held = 1;
             dcache_note_source("prepared");
+        } else if (store_part_ensure(t_project, dataset, e)) { /* (round 5e) a part read ahead, then not taken */
+            return -1;
         } else if (table_data(dataset, path, !strcmp(format, "nmzd"), sha, nmz_net_input_size(net), chosen, &sel, &win,
                               windowed, limit, header, inputs_only, out, e)) {
             return -1;

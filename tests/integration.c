@@ -3806,6 +3806,16 @@ static void t_one_epoch(void) {
     }
 }
 
+/* (round 5e) the parts of plans' stages cut now: the .data files of DATASETS/.parts (the default project's) */
+static int parts_on_disk(void) {
+    char sets[1100], dir[1200];
+    int n = 0;
+    path_in(sets, sizeof sets, "datasets");
+    plat_join(dir, sizeof dir, sets, ".parts");
+    if (plat_is_dir(dir)) plat_list_dir(dir, ".data", count_file, &n);
+    return n;
+}
+
 /* 2.2.0 (train-plans): a dataset larger than split_rows is cut into parts, trained as a chain of stages (versions
  * stage1..4, each from the one before: the steps add up) with one learning-rate schedule (the warmup once, then the
  * rate falls to the last stage's end); a second plan's stages go on at stage5; --accumulate's result */
@@ -3854,10 +3864,30 @@ static void t_plans(void) {
         CHECK(nmzp_str(nmzp_at(nmzp_get(it, "datasets"), 0)) && !strcmp(nmzp_str(nmzp_at(nmzp_get(it, "datasets"), 0)), name),
               "stage %d trains on %s", k + 1, name);
     }
+    { /* (round 5e: split-on-demand) nothing cut yet: each part is cut when its stage runs, from the dataset */
+        const nmzp_val *pt = nmzp_get(nmzp_at(items, 1), "parts");
+        CHECK(!strcmp(str_or(plan, "cut", ""), "per_stage") && pt && pt->n == 1 &&
+                  !strcmp(str_or(nmzp_at(pt, 0), "name", ""), "it-plan.p02") &&
+                  !strcmp(str_or(nmzp_at(pt, 0), "dataset", ""), "it-plan"),
+              "the plan cuts per stage: stage 2's part %s of %s", pt ? str_or(nmzp_at(pt, 0), "name", "?") : "?",
+              pt ? str_or(nmzp_at(pt, 0), "dataset", "?") : "?");
+    }
     nmzp_val_free(v);
     v = get("datasets.describe", "name", "it-plan.p02");
-    CHECK(v != NULL, "the part it-plan.p02 is a dataset");
+    CHECK(v == NULL, "the part it-plan.p02 is no dataset of the store (round 5e: cut when its stage runs)");
     nmzp_val_free(v);
+    {
+        int most = 0, w;
+        for (w = 0; w < 400; w++) { /* (the stages are short: looked at while they run) */
+            int on = parts_on_disk();
+            char est[24];
+            if (on > most) most = on;
+            job_state(id[3], est, sizeof est);
+            if (!not_ended(est)) break;
+            nmzp_sleep_ms(5);
+        }
+        CHECK(most <= 1, "never two parts of it-plan on the disk at once (%d seen)", most);
+    }
     for (k = 0; k < 4; k++) {
         v = job_end(id[k]);
         CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "stage %d (%s) succeeded", k + 1, id[k]);
@@ -3871,6 +3901,7 @@ static void t_plans(void) {
     }
     CHECK(st[0] == 10 && st[1] == 20 && st[2] == 30 && st[3] == 40,
           "each stage started from the one before: %lld, %lld, %lld, %lld steps (10 a stage)", st[0], st[1], st[2], st[3]);
+    CHECK(parts_on_disk() == 0, "the plan's end: no part on the disk");
     v = get("models.describe", "name", "it-plan");
     nmzp_get_int(v, "version", &v1);
     nmzp_val_free(v);
@@ -3939,7 +3970,8 @@ static void t_plans(void) {
               "it-plan@stage1 copied as it-copy (10 steps); a taken name and a version as the copy are refused");
         begin(&r, "jobs.train");
         nmzp_mw_kstr(&r.w, "model", "it-copy");
-        nmzp_mw_kstr(&r.w, "dataset", "it-plan.p01");
+        nmzp_mw_kstr(&r.w, "dataset", "it-plan");
+        nmzp_mw_kint(&r.w, "limit", 50); /* (the plan's first part: round 5e keeps no part) */
         nmzp_mw_key(&r.w, "args");
         nmzp_mw_arr(&r.w);
         nmzp_mw_str(&r.w, "--epochs");
@@ -3952,7 +3984,8 @@ static void t_plans(void) {
     /* --accumulate: the result says the update's batch */
     begin(&r, "jobs.train");
     nmzp_mw_kstr(&r.w, "model", "it-plan");
-    nmzp_mw_kstr(&r.w, "dataset", "it-plan.p01");
+    nmzp_mw_kstr(&r.w, "dataset", "it-plan");
+    nmzp_mw_kint(&r.w, "limit", 50); /* (the plan's first part) */
     nmzp_mw_key(&r.w, "args");
     nmzp_mw_arr(&r.w);
     nmzp_mw_str(&r.w, "--epochs");
@@ -4811,15 +4844,14 @@ static void t_limits(void) {
         CHECK(call(g_admin, &r, &v, &e) == 0, "a plan with split on it-wide: %s", nmzp_error_message(&e));
         nmzp_get_int(nmzp_at(nmzp_get(nmzp_get(v, "plan"), "datasets"), 0), "parts", &parts);
         items = nmzp_get(nmzp_get(v, "plan"), "items");
-        for (k = 0; k < (int)parts; k++) {
-            char pn[64];
-            nmzp_val *d;
-            long long sz = 0;
-            snprintf(pn, sizeof pn, "it-wide.p%02d", k + 1);
-            d = get("datasets.describe", "name", pn);
-            nmzp_get_int(d, "size", &sz);
-            sum += sz;
-            nmzp_val_free(d);
+        for (k = 0; items && k < (int)items->n; k++) { /* (round 5e: the parts the stages cut, as the plan says) */
+            const nmzp_val *pt = nmzp_get(nmzp_at(items, (size_t)k), "parts");
+            size_t q;
+            for (q = 0; pt && q < pt->n; q++) {
+                long long sz = 0;
+                nmzp_get_int(nmzp_at(pt, q), "bytes", &sz);
+                sum += sz;
+            }
         }
         CHECK(parts >= 2 && sum == (long long)csv.len + (parts - 1) * (long long)head,
               "%lld parts, each the whole header and its rows: %lld bytes in all (%lu + %lld headers)", parts, sum,
@@ -6761,6 +6793,895 @@ static void setup_xor(void) {
     CHECK(!strcmp(st, "succeeded"), "train it-xor: %s", st);
 }
 
+/* ------------------------------------------------- 2.3.0's round 5e: data and storage */
+#if !defined(_WIN32)
+#include <unistd.h> /* link */
+#endif
+
+/* rows of xor (a,b,y), from `from` on: the same rows give the same bytes */
+static size_t xor_rows(char *out, size_t cap, int rows, int from) {
+    size_t n = 0;
+    int k;
+    n += (size_t)snprintf(out + n, cap - n, "a,b,y\n");
+    for (k = from; k < from + rows && n < cap; k++)
+        n += (size_t)snprintf(out + n, cap - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
+    return n;
+}
+
+/* the lines of the server's log with both needles */
+static int log_count(const char *a, const char *b) {
+    size_t n = 0;
+    char *t = plat_read_file(g_log, (size_t)1 << 30, &n), *p, *line;
+    int c = 0;
+    for (line = t; line && *line; line = p ? p + 1 : NULL) {
+        p = strchr(line, '\n');
+        if (p) *p = '\0';
+        c += strstr(line, a) && (!b || strstr(line, b));
+        if (!p) break;
+    }
+    free(t);
+    return c;
+}
+
+/* a short training job, to its end: its state */
+static const char *train_on(const char *model, const char *dataset, const char *validation, const char *as, int epochs,
+                            char *id, size_t idn) {
+    static char st[24];
+    req r;
+    char e[16];
+    nmzp_val *v;
+    snprintf(e, sizeof e, "%d", epochs);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", model);
+    nmzp_mw_kstr(&r.w, "dataset", dataset);
+    if (validation) nmzp_mw_kstr(&r.w, "validation", validation);
+    if (as) nmzp_mw_kstr(&r.w, "as", as);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, e);
+    nmzp_mw_str(&r.w, "--optimizer");
+    nmzp_mw_str(&r.w, "adam");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id, idn, "a training job");
+    v = id[0] ? job_end(id) : NULL;
+    snprintf(st, sizeof st, "%s", v ? str_or(v, "state", "?") : "none");
+    nmzp_val_free(v);
+    return st;
+}
+
+/* an array of maps (key) has one named name */
+static const nmzp_val *named_in(const nmzp_val *v, const char *key, const char *name) {
+    const nmzp_val *a = nmzp_get(v, key);
+    size_t i;
+    for (i = 0; a && a->type == NMZP_ARRAY && i < a->n; i++)
+        if (!strcmp(str_or(a->items[i], "name", ""), name)) return a->items[i];
+    return NULL;
+}
+
+/* an array of strs has s */
+static int has_str(const nmzp_val *a, const char *s) {
+    size_t i;
+    for (i = 0; a && a->type == NMZP_ARRAY && i < a->n; i++)
+        if (nmzp_str(a->items[i]) && !strcmp(nmzp_str(a->items[i]), s)) return 1;
+    return 0;
+}
+
+static int ds_delete(const char *const *names, const char *const *models, int dry, nmzp_val **v, nmzp_error *e) {
+    req r;
+    int k;
+    begin(&r, "datasets.delete");
+    if (names) {
+        nmzp_mw_key(&r.w, "names");
+        nmzp_mw_arr(&r.w);
+        for (k = 0; names[k]; k++) nmzp_mw_str(&r.w, names[k]);
+        nmzp_mw_end_arr(&r.w);
+    }
+    if (models) {
+        nmzp_mw_key(&r.w, "models");
+        nmzp_mw_arr(&r.w);
+        for (k = 0; models[k]; k++) nmzp_mw_str(&r.w, models[k]);
+        nmzp_mw_end_arr(&r.w);
+    }
+    if (dry) nmzp_mw_kbool(&r.w, "dry_run", 1);
+    *v = NULL;
+    return call(g_admin, &r, v, e);
+}
+
+/* the bytes of the files in one of the test server's folders (models, datasets), not its subfolders */
+static void bytes_one(const char *name, void *ud) {
+    long long *b = (long long *)ud;
+    char p[1300];
+    plat_join(p, sizeof p, (const char *)(b + 1), name);
+    if (plat_file_size(p) > 0 && !plat_is_dir(p)) b[0] += plat_file_size(p);
+}
+
+static long long folder_bytes(const char *what) {
+    union {
+        long long b[1 + 1200 / sizeof(long long)];
+    } u;
+    memset(&u, 0, sizeof u);
+    path_in((char *)(u.b + 1), 1100, what);
+    plat_list_dir((const char *)(u.b + 1), "", bytes_one, u.b);
+    return u.b[0];
+}
+
+/* (round 5e: split-on-demand) a plan cuts each stage's part just before it runs and deletes it after: never two
+ * parts of a dataset on the disk; a stop in the middle of a stage cuts its part again on the resume; an upload over
+ * a dataset whose parts are still to be cut is refused; a plan made the old way (its parts datasets) runs as before */
+static void t_split_demand(void) {
+    static char csv[400 * 24 + 32];
+    char id[8][24], est[24], name[64];
+    size_t n = xor_rows(csv, sizeof csv, 400, 0);
+    int k, most = 0, w, ran = 0;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    const nmzp_val *items;
+    req r;
+    static const char *const args[] = {"--epochs", "400", "--batch", "1", "--no-shuffle", "--target-loss", "0", NULL};
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-sd", "csv", csv, n, NULL), "ok"), "upload it-sd (400 rows)");
+    mc_create("it-sd", "2", "4:tanh", "1:sigmoid", NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-sd");
+    nmzp_mw_kstr(&r.w, "dataset", "it-sd");
+    nmzp_mw_kbool(&r.w, "split", 1);
+    nmzp_mw_kint(&r.w, "checkpoint_every", 1);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; args[k]; k++) nmzp_mw_str(&r.w, args[k]);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan of 8 stages: %s", nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    items = nmzp_get(nmzp_get(v, "plan"), "items");
+    if (!items || items->n != 8) {
+        CHECK(0, "8 stages (%zu)", items ? items->n : 0);
+        nmzp_val_free(v);
+        return;
+    }
+    for (k = 0; k < 8; k++) snprintf(id[k], sizeof id[k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
+    nmzp_val_free(v);
+    v = get("jobs.status", "id", id[7]);
+    {
+        const nmzp_val *pt = nmzp_get(v, "parts");
+        int on = -1;
+        nmzp_get_bool(nmzp_at(pt, 0), "on_disk", &on);
+        CHECK(pt && pt->n == 1 && !strcmp(str_or(nmzp_at(pt, 0), "name", ""), "it-sd.p08") && on == 0,
+              "a waiting stage says its part, not on the disk (%s, on_disk %d)", pt ? str_or(nmzp_at(pt, 0), "name", "?") : "none", on);
+    }
+    nmzp_val_free(v);
+    n = xor_rows(csv, sizeof csv, 400, 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-sd", "csv", csv, n, NULL), "conflict"),
+          "an upload over it-sd while its stages wait to cut their parts: conflict");
+    for (w = 0; w < 6000; w++) { /* stage 3 running: the server stops in the middle of it */
+        int on = parts_on_disk();
+        if (on > most) most = on;
+        job_state(id[2], est, sizeof est);
+        if (!strcmp(est, "running")) {
+            ran = 1;
+            break;
+        }
+        if (!not_ended(est)) break;
+        nmzp_sleep_ms(10);
+    }
+    CHECK(ran, "stage 3 runs (%s)", est);
+    proc_stop(&g_proc);
+    CHECK(log_count(id[2], "cut for its stage") == 1, "stage 3 cut its part once before the stop");
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again in the middle of the plan");
+    for (w = 0; w < 30000; w++) {
+        int on = parts_on_disk();
+        if (on > most) most = on;
+        job_state(id[7], est, sizeof est);
+        if (!not_ended(est)) break;
+        nmzp_sleep_ms(10);
+    }
+    for (k = 0; k < 8; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "stage %d (%s) succeeded: %s", k + 1, id[k], str_err(v));
+        nmzp_val_free(v);
+    }
+    CHECK(log_count(id[2], "cut for its stage") >= 2, "the stage stopped in the middle cut its part again on the resume");
+    CHECK(most <= 1 && parts_on_disk() == 0, "never two parts on the disk (%d at most), none at the end", most);
+    v = get("datasets.describe", "name", "it-sd");
+    CHECK(v && !nmzp_get(v, "parts") && has_str(nmzp_get(v, "models"), "it-sd"),
+          "it-sd: no part left, and it trained it-sd (its \"models\")");
+    nmzp_val_free(v);
+    /* a plan of the old way: its stages train on datasets NAME.p01 ... (as a 5d server cut them), kept as they are */
+    n = xor_rows(csv, sizeof csv, 100, 0);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-old", "csv", csv, n, NULL), "ok"), "upload it-old");
+    n = xor_rows(csv, sizeof csv, 50, 0);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-old.p01", "csv", csv, n, NULL), "ok"), "upload it-old.p01");
+    n = xor_rows(csv, sizeof csv, 50, 50);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-old.p02", "csv", csv, n, NULL), "ok"), "upload it-old.p02");
+    mc_create("it-oldm", "2", "4:tanh", "1:sigmoid", NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-oldm");
+    nmzp_mw_key(&r.w, "datasets");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "it-old.p01");
+    nmzp_mw_str(&r.w, "it-old.p02");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "stages", 1);
+    v = NULL;
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan on the parts of the old way: %s", nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    items = nmzp_get(nmzp_get(v, "plan"), "items");
+    for (k = 0; items && k < (int)items->n && k < 2; k++) {
+        nmzp_val *jv;
+        snprintf(name, sizeof name, "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
+        jv = job_end(name);
+        CHECK(jv && !strcmp(str_or(jv, "state", ""), "succeeded") && !nmzp_get(jv, "parts"),
+              "old-way stage %d succeeded, cutting nothing (%s)", k + 1, str_err(jv));
+        nmzp_val_free(jv);
+    }
+    nmzp_val_free(v);
+    v = get("datasets.describe", "name", "it-old.p01");
+    CHECK(v && !strcmp(str_or(v, "part_of", ""), "it-old") && has_str(nmzp_get(v, "models"), "it-oldm"),
+          "it-old.p01 stays a dataset: a part of it-old, linked to it-oldm");
+    nmzp_val_free(v);
+    v = get("datasets.describe", "name", "it-old");
+    {
+        long long pc = 0;
+        nmzp_get_int(nmzp_get(v, "parts"), "count", &pc);
+        CHECK(v && pc == 2 && has_str(nmzp_get(v, "models"), "it-oldm"), "it-old: its 2 old parts, and linked too (%lld)", pc);
+    }
+    nmzp_val_free(v);
+}
+
+/* (round 5e: datasets-delete-many, delete-preview) datasets.delete by a pattern, by model, by name; parts with their
+ * dataset; only a waiting or running job blocks; dry_run; what it really frees, and why bytes stay; datasets.truncate */
+static void t_datasets_delete(void) {
+    static char csv[200 * 24 + 32];
+    char id[24], p1[1100], p2[1200], cf[1200];
+    size_t n;
+    nmzp_val *v = NULL, *d = NULL;
+    nmzp_error e = {0};
+    const nmzp_val *it;
+    long long listed = 0, freed = 0, before, after;
+    int k;
+    static const char *const sets[] = {"dd-a1", "dd-a2", "dd-b1", "dd-shared", NULL};
+    req r;
+    for (k = 0; sets[k]; k++) {
+        n = xor_rows(csv, sizeof csv, 40 + 10 * k, k);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", sets[k], "csv", csv, n, NULL), "ok"), "upload %s", sets[k]);
+    }
+    mc_create("dd-ma", "2", "4:tanh", "1:sigmoid", NULL);
+    mc_create("dd-mb", "2", "4:tanh", "1:sigmoid", NULL);
+    CHECK(!strcmp(train_on("dd-ma", "dd-a1", "dd-a2", NULL, 1, id, sizeof id), "succeeded"), "dd-ma on dd-a1 (validated on dd-a2)");
+    CHECK(!strcmp(train_on("dd-ma", "dd-shared", NULL, NULL, 1, id, sizeof id), "succeeded"), "dd-ma on dd-shared");
+    CHECK(!strcmp(train_on("dd-mb", "dd-b1", NULL, NULL, 1, id, sizeof id), "succeeded"), "dd-mb on dd-b1");
+    CHECK(!strcmp(train_on("dd-mb", "dd-shared", NULL, NULL, 1, id, sizeof id), "succeeded"), "dd-mb on dd-shared");
+    v = get("datasets.describe", "name", "dd-shared");
+    CHECK(has_str(nmzp_get(v, "models"), "dd-ma") && has_str(nmzp_get(v, "models"), "dd-mb"), "dd-shared trained both models");
+    nmzp_val_free(v);
+    { /* * alone, and a pattern whose datasets belong to two models: refused, naming them */
+        static const char *const all[] = {"*", NULL}, *const dd[] = {"dd-*", NULL};
+        CHECK(ds_delete(all, NULL, 0, &v, &e) != 0 && !strcmp(e.name, "invalid_argument") &&
+                  strstr(nmzp_error_message(&e), "* alone"),
+              "* alone is refused: %s", nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_val_free(v);
+        CHECK(ds_delete(dd, NULL, 0, &v, &e) != 0 && !strcmp(e.name, "invalid_argument") &&
+                  strstr(nmzp_error_message(&e), "dd-ma") && strstr(nmzp_error_message(&e), "dd-mb"),
+              "dd-* belongs to two models: refused, naming them: %s", nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_val_free(v);
+    }
+    { /* a pattern of one model's datasets, as a dry run first: nothing deleted, what it would free said */
+        static const char *const da[] = {"dd-a*", NULL};
+        CHECK(ds_delete(da, NULL, 1, &v, &e) == 0, "dd-a* as a dry run: %s", nmzp_error_message(&e));
+        nmzp_get_int(v, "listed", &listed);
+        nmzp_get_int(v, "freed", &freed);
+        CHECK(named_in(v, "deleted", "dd-a1") && named_in(v, "deleted", "dd-a2") && !named_in(v, "deleted", "dd-b1") &&
+                  listed > 0 && freed >= listed && nmzp_get(v, "blocked"),
+              "the dry run lists dd-a1 and dd-a2: listed %lld, freed %lld", listed, freed);
+        nmzp_val_free(v);
+        d = get("datasets.describe", "name", "dd-a1");
+        CHECK(d != NULL, "a dry run deletes nothing");
+        nmzp_val_free(d);
+    }
+    { /* by model: its datasets go, one another model uses too is kept (unlinked from it) */
+        static const char *const ma[] = {"dd-ma", NULL};
+        CHECK(ds_delete(NULL, ma, 0, &v, &e) == 0, "datasets of dd-ma: %s", nmzp_error_message(&e));
+        it = named_in(v, "unlinked", "dd-shared");
+        CHECK(named_in(v, "deleted", "dd-a1") && named_in(v, "deleted", "dd-a2") && it &&
+                  has_str(nmzp_get(it, "kept_for"), "dd-mb") && !named_in(v, "deleted", "dd-shared"),
+              "dd-a1 and dd-a2 (its validation too) deleted; dd-shared kept for dd-mb, unlinked");
+        it = named_in(v, "models", "dd-ma");
+        {
+            int known = 0;
+            nmzp_get_bool(it, "known", &known);
+            CHECK(it && known, "dd-ma's datasets were known");
+        }
+        nmzp_val_free(v);
+        d = get("datasets.describe", "name", "dd-shared");
+        CHECK(d && !has_str(nmzp_get(d, "models"), "dd-ma") && has_str(nmzp_get(d, "models"), "dd-mb"),
+              "dd-shared: linked to dd-mb only");
+        nmzp_val_free(d);
+        d = get("datasets.describe", "name", "dd-a1");
+        CHECK(d == NULL, "dd-a1 is gone");
+        nmzp_val_free(d);
+    }
+    { /* a model with no known datasets: said */
+        static const char *const none[] = {"dd-nomodel", NULL};
+        CHECK(ds_delete(NULL, none, 1, &v, &e) == 0 && named_in(v, "models", "dd-nomodel") &&
+                  str_or(named_in(v, "models", "dd-nomodel"), "note", NULL),
+              "a model with no dataset known: a note (%s)", str_or(named_in(v, "models", "dd-nomodel"), "note", "none"));
+        nmzp_val_free(v);
+    }
+    { /* by name: a dataset two models use goes for both */
+        static const char *const sh[] = {"dd-shared", NULL};
+        CHECK(ds_delete(sh, NULL, 0, &v, &e) == 0 && named_in(v, "deleted", "dd-shared"), "dd-shared by name: deleted");
+        nmzp_val_free(v);
+    }
+    { /* a dataset with its parts (NAME.pNN, the old way's) */
+        static const char *const pp[] = {"dd-p", NULL};
+        n = xor_rows(csv, sizeof csv, 40, 0);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "dd-p", "csv", csv, n, NULL), "ok") &&
+                  !strcmp(upload(g_admin, "datasets.upload", "dd-p.p01", "csv", csv, n / 2, NULL), "ok") &&
+                  !strcmp(upload(g_admin, "datasets.upload", "dd-p.p02", "csv", csv + n / 2, n - n / 2, NULL), "ok"),
+              "upload dd-p and its parts");
+        CHECK(ds_delete(pp, NULL, 0, &v, &e) == 0 && has_str(nmzp_get(named_in(v, "deleted", "dd-p"), "parts"), "dd-p.p02"),
+              "dd-p deleted with its parts");
+        nmzp_val_free(v);
+        d = get("datasets.describe", "name", "dd-p.p01");
+        CHECK(d == NULL, "its part dd-p.p01 is gone");
+        nmzp_val_free(d);
+    }
+    { /* only a waiting or running job blocks: the dry run names it; the delete is refused; then it goes */
+        static const char *const bb[] = {"dd-b1", NULL};
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "dd-mb");
+        nmzp_mw_kstr(&r.w, "dataset", "dd-b1");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "--epochs");
+        nmzp_mw_str(&r.w, "10000");
+        nmzp_mw_str(&r.w, "--batch");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_str(&r.w, "--target-loss");
+        nmzp_mw_str(&r.w, "0");
+        nmzp_mw_end_arr(&r.w);
+        submit_req(&r, id, sizeof id, "a long job on dd-b1");
+        CHECK(ds_delete(bb, NULL, 1, &v, &e) == 0 && named_in(v, "blocked", "dd-b1") &&
+                  has_str(nmzp_get(named_in(v, "blocked", "dd-b1"), "jobs"), id),
+              "the dry run says job %s blocks dd-b1", id);
+        nmzp_val_free(v);
+        {
+            static const char *const pat[] = {"dd-b*", NULL}, *const mb[] = {"dd-mb", NULL};
+            CHECK(ds_delete(pat, NULL, 1, &v, &e) == 0 && named_in(v, "blocked", "dd-b1"), "a pattern's dry run: blocked too (%s)",
+                  nmzp_error_message(&e));
+            nmzp_error_clear(&e);
+            nmzp_val_free(v);
+            CHECK(ds_delete(NULL, mb, 1, &v, &e) == 0 && named_in(v, "blocked", "dd-b1"), "a model's dry run: blocked too (%s)",
+                  nmzp_error_message(&e));
+            nmzp_error_clear(&e);
+            nmzp_val_free(v);
+        }
+        for (k = 0; k < 2; k++) { /* models.delete of the model it trains, and --latest: a dry run says the job */
+            begin(&r, "models.delete");
+            nmzp_mw_kstr(&r.w, "name", "dd-mb");
+            if (k) nmzp_mw_kbool(&r.w, "latest", 1);
+            nmzp_mw_kbool(&r.w, "dry_run", 1);
+            v = NULL;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "blocked_by", ""), id),
+                  "models.delete%s dd-mb as a dry run while %s trains it: blocked_by %s (%s)", k ? " latest" : "", id,
+                  str_or(v, "blocked_by", "none"), nmzp_error_message(&e));
+            nmzp_error_clear(&e);
+            nmzp_val_free(v);
+            begin(&r, "models.delete");
+            nmzp_mw_kstr(&r.w, "name", "dd-mb");
+            if (k) nmzp_mw_kbool(&r.w, "latest", 1);
+            CHECK(!strcmp(result(g_admin, &r), "conflict"), "then the real call: conflict");
+        }
+        begin(&r, "datasets.truncate");
+        nmzp_mw_kbool(&r.w, "dry_run", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0 && named_in(v, "deleted", "dd-b1") &&
+                  has_str(nmzp_get(nmzp_get(v, "waiting_or_running"), "jobs"), id),
+              "datasets.truncate as a dry run while a job waits or runs: every dataset listed, and the job (%s)",
+              nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_val_free(v);
+        begin(&r, "datasets.truncate");
+        CHECK(!strcmp(result(g_admin, &r), "conflict"), "datasets.truncate while a job waits or runs: conflict");
+        CHECK(ds_delete(bb, NULL, 0, &v, &e) != 0 && !strcmp(e.name, "conflict"), "deleting it: conflict (%s)",
+              nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_val_free(v);
+        begin(&r, "jobs.cancel");
+        nmzp_mw_kstr(&r.w, "id", id);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel it");
+        nmzp_val_free(job_end(id));
+        CHECK(ds_delete(bb, NULL, 0, &v, &e) == 0 && named_in(v, "deleted", "dd-b1"), "then dd-b1 is deleted: %s",
+              nmzp_error_message(&e));
+        nmzp_val_free(v);
+    }
+    { /* what it frees: the same content twice shares its parsed copy (kept, said), then the second frees it; a
+       * file with a second name on the disk frees nothing of it (kept, said) */
+        static const char *const s1[] = {"dd-s1", NULL}, *const s2[] = {"dd-s2", NULL};
+        n = xor_rows(csv, sizeof csv, 60, 0);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "dd-s1", "csv", csv, n, NULL), "ok") &&
+                  !strcmp(upload(g_admin, "datasets.upload", "dd-s2", "csv", csv, n, NULL), "ok"),
+              "upload dd-s1 and dd-s2, the same bytes");
+        CHECK(!strcmp(train_on("dd-mb", "dd-s1", NULL, NULL, 1, id, sizeof id), "succeeded"), "a job parses dd-s1");
+        before = folder_bytes("datasets") + folder_bytes("datasets/.cache");
+        CHECK(ds_delete(s1, NULL, 0, &v, &e) == 0, "delete dd-s1: %s", nmzp_error_message(&e));
+        after = folder_bytes("datasets") + folder_bytes("datasets/.cache");
+        nmzp_get_int(v, "listed", &listed);
+        nmzp_get_int(v, "freed", &freed);
+        {
+            const nmzp_val *kept = nmzp_get(v, "kept");
+            CHECK(kept && kept->n == 1 && strstr(str_or(nmzp_at(kept, 0), "why", ""), "same content") &&
+                      freed == before - after && listed == (long long)n,
+                  "dd-s1: listed %lld, freed %lld (the disk: %lld), its parsed copy kept for dd-s2 (%s)", listed, freed,
+                  before - after, kept && kept->n ? str_or(nmzp_at(kept, 0), "why", "?") : "none");
+        }
+        nmzp_val_free(v);
+        before = folder_bytes("datasets") + folder_bytes("datasets/.cache");
+        CHECK(ds_delete(s2, NULL, 0, &v, &e) == 0, "delete dd-s2: %s", nmzp_error_message(&e));
+        after = folder_bytes("datasets") + folder_bytes("datasets/.cache");
+        nmzp_get_int(v, "freed", &freed);
+        CHECK(freed == before - after && freed > (long long)n, "dd-s2 frees its parsed copy too: %lld (the disk: %lld)",
+              freed, before - after);
+        nmzp_val_free(v);
+#if !defined(_WIN32)
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "dd-h", "csv", csv, n, NULL), "ok"), "upload dd-h");
+        path_in(p1, sizeof p1, "datasets");
+        plat_join(p2, sizeof p2, p1, "dd-h.data");
+        path_in(cf, sizeof cf, "dd-h-link");
+        plat_remove(cf);
+        CHECK(link(p2, cf) == 0, "a second name of dd-h's file");
+        {
+            static const char *const hh[] = {"dd-h", NULL};
+            CHECK(ds_delete(hh, NULL, 0, &v, &e) == 0, "delete dd-h");
+            nmzp_get_int(v, "freed", &freed);
+            nmzp_get_int(v, "listed", &listed);
+            CHECK(freed < listed && nmzp_get(v, "kept") && nmzp_get(v, "kept")->n == 1 &&
+                      strstr(str_or(nmzp_at(nmzp_get(v, "kept"), 0), "why", ""), "hard link"),
+                  "dd-h: its file has a second name: freed %lld of %lld, said", freed, listed);
+            nmzp_val_free(v);
+        }
+        plat_remove(cf);
+#endif
+    }
+    { /* datasets.truncate, with no job waiting or running: a dry run, then every dataset */
+        n = xor_rows(csv, sizeof csv, 30, 0);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "dd-t", "csv", csv, n, NULL), "ok"), "upload dd-t");
+        begin(&r, "datasets.truncate");
+        nmzp_mw_kbool(&r.w, "dry_run", 1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0 && named_in(v, "deleted", "dd-t") &&
+                  nmzp_get(nmzp_get(v, "waiting_or_running"), "jobs") &&
+                  nmzp_get(nmzp_get(v, "waiting_or_running"), "jobs")->n == 0,
+              "datasets.truncate dry run: dd-t listed, no job in the way: %s", nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_val_free(v);
+        d = get("datasets.describe", "name", "dd-t");
+        CHECK(d != NULL, "dd-t is still there");
+        nmzp_val_free(d);
+        /* (not truncated here: the tests after this one use their datasets; accounts_it truncates a project) */
+    }
+}
+
+/* a version keeps its weights only (want 1) or its optimizer state too (want 0), within 30 s */
+static int wait_weights_only(const char *name, int want) {
+    int k, wo = 0;
+    for (k = 0; k < (want ? 300 : 20); k++) {
+        nmzp_val *v = get("models.describe", "name", name);
+        wo = 0;
+        nmzp_get_bool(v, "weights_only", &wo);
+        nmzp_val_free(v);
+        if (want && wo) return 1;
+        if (!want && wo) return 0;
+        nmzp_sleep_ms(100);
+    }
+    return !want;
+}
+
+/* (round 5e: delete-preview) models.delete: what a model or a version really frees (the disk measured), dry_run,
+ * delete --latest's copy */
+static void t_model_freed(void) {
+    char id[24];
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    long long before, after, listed = 0, freed = 0;
+    static char csv[100 * 24 + 32];
+    size_t n = xor_rows(csv, sizeof csv, 100, 0);
+    int k;
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "mf-d", "csv", csv, n, NULL), "ok"), "upload mf-d");
+    mc_create("mf", "2", "16:tanh", "1:sigmoid", NULL);
+    for (k = 1; k <= 3; k++) {
+        char as[16];
+        snprintf(as, sizeof as, "v%d", k);
+        CHECK(!strcmp(train_on("mf", "mf-d", NULL, as, 1, id, sizeof id), "succeeded"), "mf@%s", as);
+    }
+    CHECK(wait_weights_only("mf@v1", 1) && wait_weights_only("mf@v2", 1), "mf@v1 and mf@v2 keep their weights only");
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "mf");
+    nmzp_mw_kbool(&r.w, "dry_run", 1);
+    before = folder_bytes("models");
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.delete mf as a dry run: %s", nmzp_error_message(&e));
+    nmzp_get_int(v, "listed", &listed);
+    nmzp_get_int(v, "freed", &freed);
+    CHECK(listed > 0 && freed >= listed && folder_bytes("models") == before && nmzp_get(v, "deleted")->n >= 4,
+          "the dry run lists mf and 3 versions: listed %lld, freed %lld, nothing deleted", listed, freed);
+    nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "mf@v1");
+    before = folder_bytes("models");
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.delete mf@v1: %s", nmzp_error_message(&e));
+    after = folder_bytes("models");
+    nmzp_get_int(v, "freed", &freed);
+    nmzp_get_int(v, "listed", &listed);
+    CHECK(freed == before - after && freed > listed && listed > 0,
+          "a version frees what it lists (and its metadata): freed %lld, the disk %lld, listed %lld", freed,
+          before - after, listed);
+    nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "mf");
+    nmzp_mw_kbool(&r.w, "latest", 1);
+    nmzp_mw_kbool(&r.w, "dry_run", 1);
+    CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get(v, "kept") && nmzp_get(v, "kept")->n == 1 &&
+              strstr(str_or(nmzp_at(nmzp_get(v, "kept"), 0), "why", ""), "copy of its newest version"),
+          "delete --latest (dry run): mf becomes a copy of its newest version, which stays: said (%s)",
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    begin(&r, "models.delete");
+    nmzp_mw_kstr(&r.w, "name", "mf");
+    before = folder_bytes("models");
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.delete mf (with its versions): %s", nmzp_error_message(&e));
+    after = folder_bytes("models");
+    nmzp_get_int(v, "freed", &freed);
+    CHECK(freed == before - after && freed > 0, "the model and its versions: freed %lld, the disk %lld", freed, before - after);
+    nmzp_val_free(v);
+    v = get("datasets.describe", "name", "mf-d");
+    CHECK(v && !has_str(nmzp_get(v, "models"), "mf"), "the model deleted: mf-d is linked to it no more");
+    nmzp_val_free(v);
+}
+
+static long long size_of_model(const char *name) {
+    long long sz = -1;
+    nmzp_val *v = get("models.describe", "name", name);
+    nmzp_get_int(v, "size", &sz);
+    nmzp_val_free(v);
+    return sz;
+}
+
+/* (round 5e: weights-only-versions) with [storage] version_optimizer_state = newest (the default), the older versions
+ * of a model keep their weights only (a third of the file with Adam); the newest, MODEL@checkpoint and MODEL keep the
+ * optimizer state; a version a waiting job names stays as it is until none does; everything reads a weights-only
+ * version as before, and training a copy of one starts the optimizer from zero and says so. "every" keeps them all */
+static void t_weights_only(void) {
+    char id[24], busy[2][24], pid[24];
+    static char csv[200 * 24 + 32];
+    size_t n = xor_rows(csv, sizeof csv, 200, 0);
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    long long s1, s2, s3, sm, sizes[2][6], steps1, steps2;
+    int k, cfg;
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "wo-d", "csv", csv, n, NULL), "ok"), "upload wo-d");
+    mc_create("wo", "2", "64:tanh", "1:sigmoid", NULL);
+    for (k = 1; k <= 3; k++) {
+        char as[16];
+        snprintf(as, sizeof as, "v%d", k);
+        CHECK(!strcmp(train_on("wo", "wo-d", NULL, as, 1, id, sizeof id), "succeeded"), "wo@%s (Adam)", as);
+    }
+    CHECK(wait_weights_only("wo@v1", 1) && wait_weights_only("wo@v2", 1), "wo@v1 and wo@v2 keep their weights only");
+    CHECK(wait_weights_only("wo@v3", 0) && wait_weights_only("wo", 0), "wo@v3 (the newest) and wo keep the optimizer state");
+    s1 = size_of_model("wo@v1");
+    s2 = size_of_model("wo@v2");
+    s3 = size_of_model("wo@v3");
+    sm = size_of_model("wo");
+    CHECK(s1 > 0 && llabs(s1 - s2) * 20 < s1 && llabs(s3 - sm) * 20 < s3 && s3 > 2 * s1,
+          "the sizes: v1 %lld, v2 %lld (weights only); v3 %lld, wo %lld", s1, s2, s3, sm);
+    steps1 = steps_of("wo@v1");
+    CHECK(steps1 > 0, "a weights-only version downloads and loads (%lld steps)", steps1);
+    begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", "wo@v1");
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 0);
+    nmzp_mw_int(&r.w, 1);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "models.predict on a weights-only version");
+    begin(&r, "models.copy");
+    nmzp_mw_kstr(&r.w, "name", "wo@v1");
+    nmzp_mw_kstr(&r.w, "new_name", "wo-copy");
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "models.copy wo@v1 wo-copy");
+    CHECK(!strcmp(train_on("wo-copy", "wo-d", NULL, NULL, 1, id, sizeof id), "succeeded"), "the copy trains");
+    v = get("jobs.status", "id", id);
+    CHECK(v && !strcmp(str_or(v, "optimizer_state", ""), "reset") && nmzp_get(v, "notes") && nmzp_get(v, "notes")->n == 1,
+          "its job says the optimizer's state started from zero: %s",
+          nmzp_get(v, "notes") ? nmzp_str(nmzp_at(nmzp_get(v, "notes"), 0)) : "no note");
+    nmzp_val_free(v);
+    steps2 = steps_of("wo-copy");
+    CHECK(steps2 > steps1, "the copy went on from the version's weights (%lld > %lld steps)", steps2, steps1);
+    CHECK(!strcmp(train_on("wo", "wo-d", NULL, NULL, 1, id, sizeof id), "succeeded"), "wo itself trains on");
+    v = get("jobs.status", "id", id);
+    CHECK(v && !nmzp_get(v, "optimizer_state"), "wo keeps its optimizer state: no reset");
+    nmzp_val_free(v);
+    { /* a version a waiting job names stays as it is: a predict job on wo@v3 held back while v4 is saved */
+        static const char *const big[] = {"--epochs", "10000", "--batch", "1", "--target-loss", "0", NULL};
+        int b;
+        for (b = 0; b < 2; b++) { /* both workers busy */
+            char nm[24];
+            snprintf(nm, sizeof nm, "wo-busy%d", b);
+            mc_create(nm, "2", "4:tanh", "1:sigmoid", NULL);
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", nm);
+            nmzp_mw_kstr(&r.w, "dataset", "wo-d");
+            nmzp_mw_key(&r.w, "args");
+            nmzp_mw_arr(&r.w);
+            for (k = 0; big[k]; k++) nmzp_mw_str(&r.w, big[k]);
+            nmzp_mw_end_arr(&r.w);
+            submit_req(&r, busy[b], sizeof busy[b], "a long job");
+        }
+        begin(&r, "jobs.predict");
+        nmzp_mw_kstr(&r.w, "model", "wo@v3");
+        nmzp_mw_kstr(&r.w, "dataset", "wo-d");
+        submit_req(&r, pid, sizeof pid, "a predict job on wo@v3");
+        begin(&r, "jobs.pause");
+        nmzp_mw_kstr(&r.w, "id", pid);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "paused");
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "wo");
+        nmzp_mw_kstr(&r.w, "dataset", "wo-d");
+        nmzp_mw_kstr(&r.w, "as", "v4");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "--epochs");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        submit_req(&r, id, sizeof id, "wo@v4");
+        for (b = 0; b < 2; b++) {
+            begin(&r, "jobs.cancel");
+            nmzp_mw_kstr(&r.w, "id", busy[b]);
+            CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel %s", busy[b]);
+        }
+        v = job_end(id);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "wo@v4 saved");
+        nmzp_val_free(v);
+        nmzp_sleep_ms(1500);
+        CHECK(wait_weights_only("wo@v3", 0), "wo@v3 keeps its state while the paused job names it");
+        begin(&r, "jobs.cancel");
+        nmzp_mw_kstr(&r.w, "id", pid);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "cancel the predict job");
+        CHECK(wait_weights_only("wo@v3", 1), "then wo@v3 keeps its weights only");
+    }
+    /* the disk of a model of 5 versions, under both settings (the report's numbers) */
+    for (cfg = 0; cfg < 2; cfg++) {
+        char m[16];
+        proc_stop(&g_proc);
+        CHECK(start_server("storage.version_optimizer_state", cfg ? "every" : "newest") == 0, "the server with %s",
+              cfg ? "every" : "newest");
+        snprintf(m, sizeof m, "wo5-%s", cfg ? "every" : "newest");
+        mc_create(m, "2", "256:tanh", "256:tanh", "1:sigmoid"); /* (66,561 weights: 0.5 MiB) */
+        for (k = 1; k <= 5; k++) {
+            char as[16], ver[40];
+            snprintf(as, sizeof as, "v%d", k);
+            CHECK(!strcmp(train_on(m, "wo-d", NULL, as, 1, id, sizeof id), "succeeded"), "%s@%s", m, as);
+            snprintf(ver, sizeof ver, "%s@v%d", m, k);
+            (void)ver;
+        }
+        if (!cfg) {
+            char ver[40];
+            snprintf(ver, sizeof ver, "%s@v4", m);
+            CHECK(wait_weights_only(ver, 1), "newest: %s keeps its weights only", ver);
+        } else {
+            nmzp_sleep_ms(1500);
+        }
+        sizes[cfg][0] = size_of_model(m);
+        for (k = 1; k <= 5; k++) {
+            char ver[40];
+            snprintf(ver, sizeof ver, "%s@v%d", m, k);
+            sizes[cfg][k] = size_of_model(ver);
+            if (cfg) CHECK(wait_weights_only(ver, 0), "every: %s keeps its state", ver);
+        }
+        printf("  disk of a model and 5 versions, %s: model %lld, v1..v5 %lld %lld %lld %lld %lld, total %lld\n",
+               cfg ? "every" : "newest", sizes[cfg][0], sizes[cfg][1], sizes[cfg][2], sizes[cfg][3], sizes[cfg][4],
+               sizes[cfg][5], sizes[cfg][0] + sizes[cfg][1] + sizes[cfg][2] + sizes[cfg][3] + sizes[cfg][4] + sizes[cfg][5]);
+    }
+    CHECK(llabs(sizes[0][5] - sizes[1][5]) * 100 < sizes[1][5] && sizes[0][1] * 2 < sizes[1][1],
+          "newest takes less: v1 %lld against %lld (v5 %lld and %lld)", sizes[0][1], sizes[1][1], sizes[0][5], sizes[1][5]);
+    v = get("server.info", NULL, NULL);
+    CHECK(v && !strcmp(str_or(nmzp_get(v, "storage"), "version_optimizer_state", ""), "every"),
+          "server.info says the setting");
+    nmzp_val_free(v);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server as before");
+    nmzp_error_clear(&e);
+}
+
+/* (round 5e: payload-limits) [limits] max_payload_values and max_payload_depth: what one request may hold, said in
+ * WELCOME; an answer stays within what the client's HELLO says it reads (the defaults when it says nothing) */
+static void t_payload_limits(void) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    nmzp_client c;
+    char id[24];
+    int k, rc;
+    uint64_t mv = 0;
+    int64_t md = 0;
+    static char csv[40 * 24 + 32];
+    size_t n = xor_rows(csv, sizeof csv, 40, 0);
+    /* a default server: a client refuses to send a request past 262144 values (the WELCOME's) */
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "pl");
+    nmzp_mw_key(&r.w, "tags");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 300000; k++) nmzp_mw_str(&r.w, "t");
+    nmzp_mw_end_arr(&r.w);
+    rc = call(g_admin, &r, &v, &e);
+    CHECK(rc != 0 && strstr(nmzp_error_message(&e), "262144 values"), "300000 values to a default server: refused (%s)",
+          nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    proc_stop(&g_proc);
+    g_extra2 = "limits.max_payload_depth=64";
+    CHECK(start_server("limits.max_payload_values", "1000000") == 0, "the server takes 1000000 values and depth 64");
+    g_extra2 = NULL;
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "pl-d", "csv", csv, n, NULL), "ok"), "upload pl-d");
+    mc_create("pl", "2", "4:tanh", "1:sigmoid", NULL);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    nmzp_client_set_limits(&c, 2000000, 100); /* this client reads up to 2000000 values */
+    c.timeout_ms = 120000;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "pl");
+    nmzp_mw_kstr(&r.w, "dataset", "pl-d");
+    nmzp_mw_key(&r.w, "tags");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 300000; k++) nmzp_mw_str(&r.w, "t");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_end_map(&r.w);
+    v = NULL;
+    rc = nmzp_call(&c, &r.b, &v, &e);
+    nmzp_buf_free(&r.b);
+    nmzp_client_limits_out(&c, &mv, &md);
+    CHECK(rc == 0 && mv == 1000000 && md == 64, "a job of 300000 tags, sent (the WELCOME said %llu values, depth %lld): %s",
+          (unsigned long long)mv, (long long)md, nmzp_error_message(&e));
+    snprintf(id, sizeof id, "%s", str_or(v, "id", ""));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    /* its status: 300000 values and more, read by this client; refused to a client that said nothing */
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    nmzp_mw_end_map(&r.w);
+    v = NULL;
+    rc = nmzp_call(&c, &r.b, &v, &e);
+    nmzp_buf_free(&r.b);
+    CHECK(rc == 0 && nmzp_get(v, "tags") && nmzp_get(v, "tags")->n == 300000, "this client reads its status whole: %s",
+          nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    nmzp_client_free(&c);
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    v = NULL;
+    rc = call(g_admin, &r, &v, &e);
+    CHECK(rc != 0 && !strcmp(e.name, "payload_too_large") && strstr(nmzp_error_message(&e), "262144"),
+          "a client that did not say it reads more: payload_too_large (%s)", nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    nmzp_val_free(job_end(id)); /* (a short job) */
+    begin(&r, "jobs.delete"); /* (a list of jobs with it holds more than a default client reads: the later tests') */
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete the job of 300000 tags");
+    /* depth: 40 levels to the server of 64 (an unknown key), then 70 refused by it */
+    for (k = 0; k < 2; k++) {
+        int d, depth = k ? 70 : 40;
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        nmzp_client_set_limits(&c, 0, 200);
+        begin(&r, "server.info");
+        nmzp_mw_key(&r.w, "deep");
+        for (d = 1; d < depth; d++) nmzp_mw_arr(&r.w);
+        for (d = 1; d < depth; d++) nmzp_mw_end_arr(&r.w);
+        nmzp_mw_end_map(&r.w);
+        v = NULL;
+        rc = nmzp_call(&c, &r.b, &v, &e);
+        nmzp_buf_free(&r.b);
+        CHECK(k ? rc != 0 && strstr(nmzp_error_message(&e), "64") : rc == 0, "a request %d levels deep to a server of 64: %s",
+              depth, rc ? nmzp_error_message(&e) : "ok");
+        nmzp_error_clear(&e);
+        nmzp_val_free(v);
+        nmzp_client_free(&c);
+    }
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server as before");
+}
+
+/* (round 5e: 7a) "after" in a waiting stage's status names the stage just before it, at every look, and so never
+ * changes while it waits: a state told once by an event stays right (it named the stage that ran then, and a
+ * client that follows a stage by its events showed "after j1804" while j1808 ran) */
+static void t_after_live(void) {
+    static char csv[200 * 24 + 32];
+    size_t n = xor_rows(csv, sizeof csv, 200, 0);
+    char id[4][24], est[24];
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    const nmzp_val *items;
+    int k, w, wrong = 0, looked = 0;
+    static const char *const args[] = {"--epochs", "1500", "--batch", "1", "--target-loss", "0", NULL};
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "al-d", "csv", csv, n, NULL), "ok"), "upload al-d");
+    mc_create("al", "2", "4:tanh", "1:sigmoid", NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "al");
+    nmzp_mw_kstr(&r.w, "dataset", "al-d");
+    nmzp_mw_kbool(&r.w, "split", 1);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; args[k]; k++) nmzp_mw_str(&r.w, args[k]);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a plan of 4 stages: %s", nmzp_error_message(&e));
+    items = nmzp_get(nmzp_get(v, "plan"), "items");
+    CHECK(items && items->n == 4, "4 stages");
+    for (k = 0; items && k < 4 && k < (int)items->n; k++)
+        snprintf(id[k], sizeof id[k], "%.23s", str_or(nmzp_at(items, (size_t)k), "job", ""));
+    nmzp_val_free(v);
+    for (w = 0; w < 20000; w++) {
+        for (k = 1; k < 4; k++) {
+            v = get("jobs.status", "id", id[k]);
+            if (!strcmp(str_or(v, "state", ""), "queued")) {
+                looked++;
+                if (nmzp_get_str(v, "after") && strcmp(nmzp_get_str(v, "after"), id[k - 1])) { /* (none: the
+                                                     * one before just ended, and it starts next) */
+                    wrong++;
+                    if (wrong < 5) printf("  stage %d after %s, not %s\n", k + 1, str_or(v, "after", "-"), id[k - 1]);
+                }
+            }
+            nmzp_val_free(v);
+        }
+        job_state(id[3], est, sizeof est);
+        if (!not_ended(est)) break;
+        nmzp_sleep_ms(20);
+    }
+    CHECK(looked > 0 && !wrong, "a waiting stage is \"after\" the stage just before it, at every look (%d looks, %d not)",
+          looked, wrong);
+    for (k = 0; k < 4; k++) {
+        v = job_end(id[k]);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "stage %d succeeded", k + 1);
+        nmzp_val_free(v);
+    }
+    nmzp_error_clear(&e);
+}
+
+
+/* (round 5e) the server starts on a fresh folder (the links' backfill runs once: it once took the jobs' lock twice and
+ * hung there), and again with kept job records, with and without the backfill done before */
+static void t_start_again(void) {
+    static char csv[40 * 24 + 32];
+    char id[24], sets[1100], mark[1200];
+    size_t n = xor_rows(csv, sizeof csv, 40, 0);
+    int k, before;
+    nmzp_val *v;
+    CHECK(server_alive(), "the server started on a fresh folder");
+    CHECK(log_count("linked from the kept job records", NULL) >= 1, "the backfill ran at the fresh start");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "sa-d", "csv", csv, n, NULL), "ok"), "upload sa-d");
+    mc_create("sa", "2", "4:tanh", "1:sigmoid", NULL);
+    CHECK(!strcmp(train_on("sa", "sa-d", NULL, NULL, 1, id, sizeof id), "succeeded"), "a job record kept");
+    path_in(sets, sizeof sets, "datasets");
+    plat_join(mark, sizeof mark, sets, ".models-linked");
+    for (k = 0; k < 2; k++) { /* k 0: the backfill to do again (its mark removed), k 1: done */
+        proc_stop(&g_proc);
+        if (!k) plat_remove(mark);
+        before = log_count("linked from the kept job records", NULL);
+        CHECK(start_server(NULL, NULL) == 0 && server_alive(), "the server starts again with job records (%s)",
+              k ? "the backfill done" : "the backfill to do");
+        CHECK(log_count("linked from the kept job records", NULL) == before + !k, "the backfill ran %s", k ? "no more" : "again");
+        v = get("datasets.describe", "name", "sa-d");
+        CHECK(v && has_str(nmzp_get(v, "models"), "sa"), "sa-d trained sa (its \"models\")");
+        nmzp_val_free(v);
+        v = get("jobs.status", "id", id);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "the job record read back");
+        nmzp_val_free(v);
+    }
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     const char *only = NULL;
@@ -6849,7 +7770,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(only, "no_fixed_limits")) t_no_fixed_limits();
         else if (!strcmp(only, "wide_sizes")) setup_xor(), t_wide_sizes();
         else if (!strcmp(only, "memory_plan")) t_memory_plan();
-        else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes or memory_plan "
+        else if (!strcmp(only, "start_again")) t_start_again(); /* (round 5e) */
+        else if (!strcmp(only, "split_demand")) t_split_demand();
+        else if (!strcmp(only, "datasets_delete")) t_datasets_delete();
+        else if (!strcmp(only, "model_freed")) t_model_freed();
+        else if (!strcmp(only, "weights_only")) t_weights_only();
+        else if (!strcmp(only, "payload_limits")) t_payload_limits();
+        else if (!strcmp(only, "after_live")) t_after_live();
+        else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes, "
+                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits or after_live "
                      "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
@@ -6897,6 +7826,7 @@ int main(int argc, char **argv) {
     }
     setup_xor();
     t_protocol_version();
+    t_start_again();
     t_malformed();
     t_concurrent_clients();
     t_inflight();
@@ -6926,6 +7856,12 @@ int main(int argc, char **argv) {
     t_train_updates();
     t_rename_newest();
     t_plans();
+    t_split_demand();
+    t_datasets_delete();
+    t_model_freed();
+    t_weights_only();
+    t_payload_limits();
+    t_after_live();
     t_one_epoch();
     t_train_resume();
     t_crash_resume();
