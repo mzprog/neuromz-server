@@ -883,7 +883,7 @@ void run_job(job *j) {
     char kept_from[24] = "";
     prefetch pf;
     nmz_parts_opts po;
-    nmz_train_opts o;
+    nmz_train_opts o = nmz_train_defaults(); /* (owns nothing until work_options gives it steps: freed at done) */
     nmz_train_result res;
     nmzp_val *req = NULL;
     char path[CFG_PATH], used[8], storage[8], want[8];
@@ -1295,6 +1295,7 @@ failed:
     else fail_job(j, &e);
     plat_unlock(&g_mu);
 done:
+    nmz_train_opts_free(&o); /* (2.3.0's round 5d) the lr steps the job's options gave, the library's lists */
     if (requeue) {
         plat_lock(&g_mu);
         j->state = J_QUEUED;

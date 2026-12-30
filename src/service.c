@@ -15,9 +15,8 @@
 static const char *g_port_file;
 
 static void port_writer(void *arg) {
-    int i;
     (void)arg;
-    for (i = 0; i < 600 && !g_srv.stop; i++) { /* the listener binds within a moment */
+    while (!g_srv.stop) { /* the listener binds within a moment (2.3.0: however long the start takes; it was 30 s) */
         int port = conn_port();
         if (port > 0) {
             char text[16];

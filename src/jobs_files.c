@@ -58,8 +58,8 @@ int request_sets(const nmzp_val *req, char (**out)[NAME_N], int *n, api_error *e
     *n = 0;
     if (!nmzp_is_nil(a)) {
         if (one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" or \"datasets\", not both");
-        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > 10000)
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"datasets\" is an array of 1 to 10000 dataset names");
+        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > INT_MAX) /* (2.3.0: any number; it was 10000 at most) */
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"datasets\" is an array of one or more dataset names");
         if (!(*out = calloc(a->n, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
         for (k = 0; k < a->n; k++) {
             const char *nm = nmzp_str(nmzp_at(a, k));
@@ -231,7 +231,7 @@ static void write_record(job *j, int sync) { /* lock held */
         nmzp_jw_kint(&w, "resume_batch", j->resume_batch);
     }
     if (j->n_samples) {
-        int k;
+        size_t k;
         nmzp_jw_key(&w, "samples");
         nmzp_jw_arr(&w);
         for (k = 0; k < j->n_samples; k++) {

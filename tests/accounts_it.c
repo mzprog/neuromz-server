@@ -170,7 +170,7 @@ typedef struct who {
 static void client_for(nmzp_client *c, const who *w) {
     nmzp_client_init(c, "127.0.0.1", g_port, w->token);
     if (w->user) nmzp_client_login(c, w->user, w->password);
-    snprintf(c->name, sizeof c->name, "server_accounts_it");
+    nmzp_client_program(c, "server_accounts_it", NULL);
     c->timeout_ms = 120000;
 }
 
@@ -1025,6 +1025,66 @@ static void t_jobs(void) {
         nmzp_sleep_ms(250);
     }
     CHECK(n == 0, "the queue drains");
+    { /* (2.3.0) the page's limit is [limits] max_page (it was 1000, fixed): past 1000 by default refused, then a page
+       * of 3000 */
+        long long total = 0;
+        const nmzp_val *items;
+        nmzp_error e = {0};
+        nmzp_client c;
+        begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 1001);
+        client_for(&c, &g_alice);
+        res = call_on(&c, &r, NULL, &e);
+        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 to 1000"),
+              "a limit of 1001 by default: %s (%s)", res, nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_client_free(&c);
+        proc_stop(&g_proc);
+        { /* (round 5d) max_page is at least 1000, the page older 2.x clients ask for in one request: 999 does not
+           * start, saying why; 1000 does, and a limit below 1 is still refused */
+            int code = run_once("users", "--set", "limits.max_page=999", NULL);
+            CHECK(code != 0 && file_has("once.out", "max_page: must be 1000 or more, got '999'") &&
+                      file_has("once.out", "older 2.x clients ask for 1000 items"),
+                  "max_page 999 refuses to start, saying why (exit %d)", code);
+        }
+        CHECK(start("users", "limits.max_page=1000") == 0, "the server starts with max_page 1000");
+        client_for(&c, &g_alice);
+        begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 1000);
+        res = call_on(&c, &r, NULL, NULL);
+        CHECK(!strcmp(res, "ok"), "a limit of 1000 with max_page 1000 (%s)", res);
+        begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 0);
+        res = call_on(&c, &r, NULL, &e);
+        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 to 1000"),
+              "a limit of 0: %s (%s)", res, nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_client_free(&c);
+        proc_stop(&g_proc);
+        CHECK(start("users", "limits.max_page=3000") == 0, "the server starts with max_page 3000");
+        client_for(&c, &g_alice);
+        begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 3000);
+        res = call_on(&c, &r, &v, NULL);
+        nmzp_get_int(v, "total", &total);
+        items = nmzp_get(v, "items");
+        CHECK(!strcmp(res, "ok") && items && total >= g_njobs &&
+                  (long long)items->n == (total < 3000 ? total : 3000) && !nmzp_get_str(v, "next") == (total <= 3000),
+              "jobs.list with a limit of 3000: %zu of %lld jobs in one page", items ? items->n : 0, total);
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "jobs.list");
+        nmzp_mw_kint(&r.w, "limit", 3001);
+        res = call_on(&c, &r, NULL, &e);
+        CHECK(!strcmp(res, "bad_request") && strstr(nmzp_error_message(&e), "limit is 1 to 3000"),
+              "a limit of 3001: %s (%s)", res, nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        nmzp_client_free(&c);
+        begin(&r, "users.list");
+        nmzp_mw_kint(&r.w, "limit", 2000);
+        res = call_as(&g_root, &r, NULL);
+        CHECK(!strcmp(res, "ok"), "users.list takes a limit of 2000 (%s)", res);
+    }
     /* a restart in the middle of the queue: a long job running, two waiting */
     proc_stop(&g_proc);
     CHECK(start("users", "jobs.max_concurrent=1") == 0, "the server starts again with one worker");

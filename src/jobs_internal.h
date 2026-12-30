@@ -28,7 +28,6 @@ struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while t
 #define JOB_FILE_EXT {".json", ".events", ".out.csv", ".progress"}
 enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_PROGRESS, JOB_FILES };
 
-#define JOB_SAMPLES 10         /* the samples a job keeps (the newest) */
 #define JOB_SAMPLE_LENGTH 200  /* a sample's characters (tokens) when the request does not say (2.3.0: of any number;
                                 * it was at most 4000) */
 
@@ -60,14 +59,15 @@ typedef struct job {
      * run from the start); resumes = how many times */
     int resume_epoch, resumes;
     int64_t resume_batch;
-    /* --sample: a short text generated from the model after each epoch (each stage: at its end), the last ones kept */
+    /* --sample: a short text generated from the model after each epoch (each stage: at its end), the last [jobs]
+     * kept_samples kept (2.3.0: config; it was 10, fixed) */
     char *sample_prime;
     int64_t sample_length; /* (2.3.0: any; it was at most 4000) */
     struct job_sample {
         int epoch;
         char *text;
-    } samples[JOB_SAMPLES];
-    int n_samples;
+    } *samples;
+    size_t n_samples, cap_samples;
     int64_t run_batch;  /* the run's mini-batch (rows) and the mini-batches an update (the result says them) */
     int run_accumulate;
     long long ph_done, ph_total;  /* evaluating, validating: the samples measured of the pass's                */
@@ -186,7 +186,7 @@ void gpu_save(void);
 double *gpu_slot(char kind, const char *name);
 int gpu_exhausted(const job *j);
 void num_or_null(nmzp_mw *w, const char *k, double v, int have);
-long long steps_total(const job *j);
+int64_t steps_total(const job *j); /* (an int64_t since 2.3.0's round 5d: it was a long long) */
 void job_object(const job *j, nmzp_mw *w);
 void job_phase(const job *j, nmzp_mw *w);
 void warning_objects(const job *j, int bits, nmzp_mw *w); /* "warnings": [...] of those bits */

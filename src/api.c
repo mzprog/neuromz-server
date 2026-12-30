@@ -4,6 +4,7 @@
  * reaches the library, the operation runs, and its answer
  * goes out: one RESPONSE, a download (RESPONSE, DATA, END), a subscription
  * (RESPONSE, EVENTs), or an ERROR with the protocol's code. */
+#include <float.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -63,9 +64,21 @@ const char *api_error_name(const api_error *e) {
 
 static NMZS_TLS size_note t_wide; /* the first size of data past 2^31-1 written on this thread since the last take */
 
+static char k_size_key[] = "size"; /* the name when a copy of the key could not be made (never freed) */
+
+void api_size_note_free(size_note *n) {
+    if (!n) return;
+    if (n->key != k_size_key) free(n->key);
+    n->key = NULL;
+    n->v = 0;
+}
+
 void api_size_seen(const char *what, long long v) {
-    if (t_wide.key[0] || (v <= NMZP_NARROW_MAX && v >= -NMZP_NARROW_MAX - 1)) return;
-    snprintf(t_wide.key, sizeof t_wide.key, "%s", what && *what ? what : "size");
+    const char *k = what && *what ? what : "size";
+    size_t len = strlen(k);
+    if (t_wide.key || (v <= NMZP_NARROW_MAX && v >= -NMZP_NARROW_MAX - 1)) return;
+    if ((t_wide.key = malloc(len + 1)) != NULL) memcpy(t_wide.key, k, len + 1);
+    else t_wide.key = k_size_key;
     t_wide.v = v;
 }
 
@@ -92,16 +105,17 @@ void api_size_item(nmzp_mw *w, const char *what, long long v) {
 
 void api_size_take(size_note *out) {
     if (out) *out = t_wide;
+    else api_size_note_free(&t_wide);
     memset(&t_wide, 0, sizeof t_wide);
 }
 
 void api_size_again(const size_note *n) {
-    if (n && n->key[0]) api_size_seen(n->key, n->v);
+    if (n && n->key) api_size_seen(n->key, n->v);
 }
 
 static void scan_val(const nmzp_val *v, const char *key, const char *const *skip) {
     size_t i;
-    if (!v || t_wide.key[0]) return;
+    if (!v || t_wide.key) return;
     for (i = 0; skip && key && skip[i]; i++)
         if (!strcmp(key, skip[i])) return; /* (and what it holds) */
     if (v->type == NMZP_INT) api_size_seen(key, v->i);
@@ -112,7 +126,7 @@ static void scan_val(const nmzp_val *v, const char *key, const char *const *skip
 void api_size_scan(const void *mp, size_t n, const char *const *skip) {
     char err[64];
     nmzp_val *v;
-    if (!mp || !n || t_wide.key[0]) return;
+    if (!mp || !n || t_wide.key) return;
     if ((v = nmzp_decode(mp, n, err, sizeof err)) != NULL) {
         scan_val(v, NULL, skip);
         nmzp_val_free(v);
@@ -124,7 +138,8 @@ void api_size_raw(nmzp_mw *w, const char *key, const void *mp, size_t n, const c
         size_note keep = t_wide;
         memset(&t_wide, 0, sizeof t_wide);
         api_size_scan(mp, n, skip);
-        if (t_wide.key[0]) {
+        if (t_wide.key) {
+            api_size_note_free(&t_wide);
             t_wide = keep;
             return;
         }
@@ -137,9 +152,9 @@ void api_size_raw(nmzp_mw *w, const char *key, const void *mp, size_t n, const c
 
 int api_size_refuse(const size_note *n, api_error *e) {
     return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
-                    "the answer's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read (its "
-                    "HELLO did not say wide_sizes): it needs a newer NeuroMZ (2.3 or later)",
-                    n->key, n->v);
+                    "the answer's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read: the "
+                    "client's HELLO did not say wide_sizes",
+                    n->key ? n->key : "size", n->v);
 }
 
 /* (2.3.0) a request that changes something, from a client without wide_sizes: what it would make is checked
@@ -148,16 +163,19 @@ static NMZS_TLS int t_narrow;
 
 static int refuse_change(const char *whose, api_error *e) {
     size_note n;
+    int r;
     api_size_take(&n);
-    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
-                    "the %s's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read (its HELLO "
-                    "did not say wide_sizes): nothing was changed; it needs a newer NeuroMZ (2.3 or later)",
-                    whose, n.key, n.v);
+    r = api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
+                    "the %s's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read: nothing "
+                    "was changed; the client's HELLO did not say wide_sizes",
+                    whose, n.key ? n.key : "size", n.v);
+    api_size_note_free(&n);
+    return r;
 }
 
 int api_commit_check(nmz_net *net, api_error *e) {
     if (!t_narrow) return 0;
-    if (net && !t_wide.key[0]) { /* the description the answer will carry, noted */
+    if (net && !t_wide.key) { /* the description the answer will carry, noted */
         nmzp_buf b;
         nmzp_mw w;
         nmzp_buf_init(&b);
@@ -167,7 +185,7 @@ int api_commit_check(nmz_net *net, api_error *e) {
         nmzp_mw_end_map(&w);
         nmzp_buf_free(&b);
     }
-    return t_wide.key[0] ? refuse_change("answer", e) : 0;
+    return t_wide.key ? refuse_change("answer", e) : 0;
 }
 
 /* a request's numbers that are not sizes of data (§4.5): bytes, offsets, seeds, times, ids of events, settings'
@@ -182,9 +200,11 @@ static const char *const k_request_not_sizes[] = {
  * says why not */
 static int size_check(const request *rq, api_error *e) {
     size_note n;
+    int r = 0;
     api_size_take(&n);
-    if (!n.key[0] || conn_wide_sizes(rq->conn)) return 0;
-    return api_size_refuse(&n, e);
+    if (n.key && !conn_wide_sizes(rq->conn)) r = api_size_refuse(&n, e);
+    api_size_note_free(&n);
+    return r;
 }
 
 /* ------------------------------------------------------- the helpers */
@@ -250,12 +270,14 @@ int api_project(const request *rq, int role, char project[NAME_N], api_error *e)
     return 0;
 }
 
-/* a list's page: "limit" (1..1000, default def) and "cursor" (an answer's "next") */
+/* a list's page: "limit" (1..[limits] max_page, default def, at most 1000: 2.3.0: max_page was 1000, fixed, and is
+ * at least 1000) and "cursor" (an answer's "next") */
 static int page_args(const request *rq, int64_t def, int64_t *limit, const char **cursor, api_error *e) {
     long long l = def;
     const nmzp_val *c = nmzp_get(rq->args, "cursor");
-    if (!nmzp_is_nil(nmzp_get(rq->args, "limit")) && (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > 1000))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to 1000");
+    if (!nmzp_is_nil(nmzp_get(rq->args, "limit")) &&
+        (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > g_srv.cfg.max_page))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to %lld", (long long)g_srv.cfg.max_page);
     if (!nmzp_is_nil(c) && !nmzp_str(c)) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
     *limit = (int64_t)l;
     *cursor = nmzp_str(c);
@@ -527,6 +549,10 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_end_arr(w);
 }
 
+/* a device info's text: "" for none (2.3.0's round 5d: they are pointers; one zeroed, never filled, is NULL: after a
+ * release without a look before it, or a query that failed early) */
+#define DI_TEXT(s) ((s) ? (s) : "")
+
 static void backend_mp(nmzp_mw *w, const char *name) {
     nmz_device_info di;
     int cuda = !strcmp(name, "cuda") && g_srv.cuda_usable, released = 0;
@@ -541,7 +567,7 @@ static void backend_mp(nmzp_mw *w, const char *name) {
     }
     if (released) {
         nmzp_mw_kbool(w, "available", 1);
-        nmzp_mw_kstr(w, "device", di.device);
+        nmzp_mw_kstr(w, "device", DI_TEXT(di.device));
         if (di.cc_major > 0) { /* from the last look, like the total */
             char cc[16];
             snprintf(cc, sizeof cc, "%d.%d", di.cc_major, di.cc_minor);
@@ -561,17 +587,17 @@ static void backend_mp(nmzp_mw *w, const char *name) {
          * computes), and cuDNN from the last look (it is loaded once per process, so what that look saw
          * still holds; no GPU work has run since, or the GPU would not be released) */
         nmzp_mw_kstr(w, "gpu_driver", nmz_gpu_driver_name(nmz_gpu_driver_get()));
-        nmzp_mw_kstr(w, "cudnn", di.cudnn[0] ? di.cudnn : NULL);
-        if (!di.cudnn[0])
+        nmzp_mw_kstr(w, "cudnn", DI_TEXT(di.cudnn)[0] ? DI_TEXT(di.cudnn) : NULL);
+        if (!DI_TEXT(di.cudnn)[0])
             nmzp_mw_kstr(w, "cudnn_reason",
-                         di.cudnn_reason[0] ? di.cudnn_reason : "not known: no look at the GPU before its release");
+                         DI_TEXT(di.cudnn_reason)[0] ? DI_TEXT(di.cudnn_reason) : "not known: no look at the GPU before its release");
         nmzp_mw_kint(w, "cudnn_convs", (long long)di.cudnn_convs);
     } else if (nmz_backend_query(name, &di) != NMZ_OK) {
         nmzp_mw_kbool(w, "available", 0);
-        nmzp_mw_kstr(w, "reason", di.note);
+        nmzp_mw_kstr(w, "reason", DI_TEXT(di.note));
     } else {
         nmzp_mw_kbool(w, "available", 1);
-        nmzp_mw_kstr(w, "device", di.device);
+        nmzp_mw_kstr(w, "device", DI_TEXT(di.device));
         if (di.mem_total) {
             char cc[16];
             work_gpu_remember_cc(di.cc_major, di.cc_minor); /* kept for after a release */
@@ -588,9 +614,9 @@ static void backend_mp(nmzp_mw *w, const char *name) {
             nmzp_mw_kint(w, "thread_states_busy", di.thread_states_busy);
             nmzp_mw_kfloat(w, "thread_states_mb", (double)di.mem_thread_states / 1048576.0);
             /* the GPU driver of requests that name none, and cuDNN */
-            nmzp_mw_kstr(w, "gpu_driver", di.gpu_driver[0] ? di.gpu_driver : "native");
-            nmzp_mw_kstr(w, "cudnn", di.cudnn[0] ? di.cudnn : NULL);
-            if (!di.cudnn[0]) nmzp_mw_kstr(w, "cudnn_reason", di.cudnn_reason);
+            nmzp_mw_kstr(w, "gpu_driver", DI_TEXT(di.gpu_driver)[0] ? DI_TEXT(di.gpu_driver) : "native");
+            nmzp_mw_kstr(w, "cudnn", DI_TEXT(di.cudnn)[0] ? DI_TEXT(di.cudnn) : NULL);
+            if (!DI_TEXT(di.cudnn)[0]) nmzp_mw_kstr(w, "cudnn_reason", DI_TEXT(di.cudnn_reason));
             nmzp_mw_kint(w, "cudnn_convs", (long long)di.cudnn_convs);
         } else {
             nmzp_mw_kint(w, "threads", di.threads);
@@ -1331,8 +1357,9 @@ static int gen_head(gen_stream *gs) {
     if (gs->window) api_size(&w, "window", gs->window);
     if (gs->ref) cache_fields(&w, gs->ref);
     nmzp_mw_end_map(&w);
+    api_size_note_free(&gs->note);
     api_size_take(&gs->note);
-    if (gs->note.key[0] && !conn_wide_sizes(gs->rq->conn)) {
+    if (gs->note.key && !conn_wide_sizes(gs->rq->conn)) {
         nmzp_buf_free(&head);
         gs->refused = 1;
         return 1;
@@ -1391,10 +1418,13 @@ static int gen_finish(gen_stream *gs, int failed, api_error *e) {
     {
         size_note n;
         api_size_take(&n);
-        if (n.key[0] && !conn_wide_sizes(rq->conn)) { /* the ERROR ends the stream instead of END (§4.5) */
+        if (n.key && !conn_wide_sizes(rq->conn)) { /* the ERROR ends the stream instead of END (§4.5) */
             nmzp_buf_free(&end);
-            return api_size_refuse(&n, e), 1;
+            api_size_refuse(&n, e);
+            api_size_note_free(&n);
+            return 1;
         }
+        api_size_note_free(&n);
     }
     r = conn_send(rq->conn, NMZP_END, 0, rq->id, end.data, end.len) ? -1 : 0;
     nmzp_buf_free(&end);
@@ -1424,6 +1454,7 @@ static int op_generate_stream(request *rq, api_error *e) {
     if (!mcache_load(proj, name, path, stamp, gs.used, &net, &ref, e)) {
         gs.ref = &ref;
         r = gen_finish(&gs, work_generate_stream(net, rq->args, gen_piece, &gs, &gs.window, e) != 0, e);
+        api_size_note_free(&gs.note);
         /* a generation the client stopped ended cleanly (the library resets the net): the net stays usable */
         mcache_done(&ref, net, keep, r == 0 || rq->abort || gs.gone || (!gs.started && request_error(e)));
     }
@@ -1491,6 +1522,7 @@ static int op_chat_turn(request *rq, api_error *e) {
     }
     nmz_gpu_driver_set_thread(chat_driver(cs)); /* (work_device_done puts the server's back) */
     r = gen_finish(&gs, work_chat_turn(net, gen, rq->args, gen_piece, &gs, &gs.reused, &gs.cached, e) != 0, e);
+    api_size_note_free(&gs.note);
     work_device_done();
     chat_give_back(cs);
     return r;
@@ -2010,7 +2042,7 @@ static int set_generation(nmz_net *net, const nmzp_val *a, api_error *e) {
         nmz_net_set_gen_length(net, (int64_t)d);
     }
     if (!nmzp_is_nil(nmzp_get(a, "temperature"))) {
-        if (!nmzp_get_num(a, "temperature", &d) || !(d >= 0) || d > 1000)
+        if (!nmzp_get_num(a, "temperature", &d) || !(d >= 0) || d > FLT_MAX) /* (a float's: it was at most 1000) */
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"temperature\" is a number > 0 (0: none)");
         nmz_net_set_gen_temperature(net, (float)d);
     }
@@ -2073,7 +2105,10 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
         nmz_train_opts o = *nmz_net_train_config(net);
         nmz_norm n = NMZ_NORM_NONE;
         int bad = (nmzp_get(rq->args, "options") || nmzp_get(rq->args, "args")) && work_options(rq->args, &o, e);
-        if (!bad) *nmz_net_train_config(net) = o; /* then the settings by name */
+        /* then the settings by name. (2.3.0's round 5d) stored as the library says, its steps copied into the net's
+         * lists; o's own steps (lr_steps given here) are freed, the net's are not o's */
+        if (!bad && nmz_net_set_train_config(net, &o) != NMZ_OK) bad = api_fail(e, NMZP_E_INTERNAL, "%s", nmz_last_error());
+        nmz_train_opts_free(&o);
         if (bad || (settings && set_training(net, settings, e))) {
             /* the library's message */
         } else if (norm && (nmz_norm_parse(norm, &n) != NMZ_OK || nmz_net_set_normalization(net, n) != NMZ_OK)) {
@@ -2198,15 +2233,12 @@ done:
 
 /* ------------------------------------------------------------- images */
 
-#define IMAGES_PER_CALL 10000
-
-/* "hashes": a list of SHA-256 (64 lowercase hex digits), at most IMAGES_PER_CALL */
+/* "hashes": a list of SHA-256 (64 lowercase hex digits), of any number (2.3.0: it was at most 10 000 a call) */
 static int image_hashes(const request *rq, const nmzp_val **out, api_error *e) {
     const nmzp_val *v = nmzp_get(rq->args, "hashes");
     char p[CFG_PATH];
     size_t k;
-    if (!v || v->type != NMZP_ARRAY || v->n > IMAGES_PER_CALL)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"hashes\" is a list of at most %d SHA-256 (hex)", IMAGES_PER_CALL);
+    if (!v || v->type != NMZP_ARRAY) return api_fail(e, NMZP_E_BAD_REQUEST, "\"hashes\" is a list of SHA-256 (hex)");
     for (k = 0; k < v->n; k++)
         if (!nmzp_str(v->items[k]) || store_image_path("default", nmzp_str(v->items[k]), p, sizeof p))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"hashes\": item %zu is not a SHA-256 (64 lowercase hex digits)", k + 1);
@@ -2230,42 +2262,54 @@ static int op_images_missing(request *rq, nmzp_mw *w, api_error *e) {
     return 0;
 }
 
-/* images.upload: the stream is the images' files one after another ("sizes"), each checked against its "hashes" */
+/* images.upload: the stream is the images' files one after another ("sizes"), each checked against its "hashes" and
+ * read one at a time (2.3.0: of any number and size; they were at most 10 000 files and 256 MiB a call, read whole) */
 static int op_images_upload(request *rq, nmzp_mw *w, api_error *e) {
     const nmzp_val *v, *sz = nmzp_get(rq->args, "sizes");
     char proj[NAME_N], hex[65];
-    size_t k, at = 0, n = 0;
+    size_t k;
     long long total = 0;
-    char *data = NULL;
+    FILE *f;
     if (api_project(rq, ROLE_TRAINER, proj, e) || image_hashes(rq, &v, e)) return -1;
     if (!sz || sz->type != NMZP_ARRAY || sz->n != v->n)
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"sizes\" is a list of the images' sizes in bytes, one per hash");
     for (k = 0; k < sz->n; k++) {
         long long b;
-        /* (2.3.0) an image as large as the call's 256 MiB (PROTOCOL.md §12): it was at most 64 MiB */
-        if (sz->items[k]->type != NMZP_INT || (b = sz->items[k]->i) <= 0 || b > (256ll << 20))
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sizes\": item %zu is not a size of 1 byte to 256 MiB", k + 1);
+        if (sz->items[k]->type != NMZP_INT || (b = sz->items[k]->i) <= 0 || b > LLONG_MAX - total)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sizes\": item %zu is not a size of 1 byte or more", k + 1);
         total += b;
     }
-    if (total != plat_file_size(rq->file) || total > (256ll << 20))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "the stream is the images' files, %lld bytes (at most 256 MiB a call)", total);
-    if (!(data = plat_read_file(rq->file, (size_t)total, &n)) || n != (size_t)total) {
-        free(data);
-        return api_fail(e, NMZP_E_INTERNAL, "cannot read the uploaded images");
-    }
-    for (k = 0; k < v->n; at += (size_t)sz->items[k]->i, k++) {
-        size_t b = (size_t)sz->items[k]->i;
-        nmzp_sha256_hex(data + at, b, hex);
-        if (strcmp(hex, nmzp_str(v->items[k])) || b < 8 || memcmp(data + at, "\x89PNG\r\n\x1a\n", 8)) {
+    if (total != plat_file_size(rq->file))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "the stream is the images' files, %lld bytes", total);
+    if (!(f = plat_fopen(rq->file, "rb"))) return api_fail(e, NMZP_E_INTERNAL, "cannot read the uploaded images");
+    for (k = 0; k < v->n; k++) {
+        long long b = sz->items[k]->i;
+        double avail = (double)nmz_memory_available();
+        unsigned char *data = (double)b <= avail && (uint64_t)b <= SIZE_MAX ? malloc((size_t)b) : NULL;
+        if (!data) { /* the memory check, the only bound on an image */
+            fclose(f);
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "image %zu (%.1f MiB) needs more memory than the %.1f MiB available",
+                            k + 1, (double)b / 1048576.0, avail / 1048576.0);
+        }
+        if (fread(data, 1, (size_t)b, f) != (size_t)b) {
             free(data);
+            fclose(f);
+            return api_fail(e, NMZP_E_INTERNAL, "cannot read the uploaded images");
+        }
+        nmzp_sha256_hex(data, (size_t)b, hex);
+        if (strcmp(hex, nmzp_str(v->items[k])) || b < 8 || memcmp(data, "\x89PNG\r\n\x1a\n", 8)) {
+            free(data);
+            fclose(f);
             return api_fail(e, NMZP_E_INTEGRITY, "image %zu is not the PNG file of its hash", k + 1);
         }
-        if (store_put_image(proj, hex, data + at, b)) {
+        if (store_put_image(proj, hex, data, (size_t)b)) {
             free(data);
+            fclose(f);
             return api_fail(e, NMZP_E_INTERNAL, "cannot store the images");
         }
+        free(data);
     }
-    free(data);
+    fclose(f);
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "stored", (long long)v->n);
     nmzp_mw_end_map(w);
@@ -2331,17 +2375,15 @@ static int op_import_upload(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 /* a relative path of an import's file: names of letters, digits, '.', '_' and '-' separated by '/', none "." or
- * "..", at most 4 deep; "." alone too when dot_ok */
+ * "..", as deep as the system's path takes (2.3.0: it was at most 4 deep); "." alone too when dot_ok */
 static int rel_ok(const char *s, int dot_ok) {
-    int depth = 0;
     size_t i, n = s ? strlen(s) : 0, start = 0;
     if (!n || n >= CFG_PATH) return 0; /* (a path of the system's length at most: it was 300 bytes) */
     if (dot_ok && !strcmp(s, ".")) return 1;
     for (i = 0; i <= n; i++) {
         if (i == n || s[i] == '/') {
             size_t m = i - start;
-            if (!m || (m == 1 && s[start] == '.') || (m == 2 && s[start] == '.' && s[start + 1] == '.') || ++depth > 4)
-                return 0;
+            if (!m || (m == 1 && s[start] == '.') || (m == 2 && s[start] == '.' && s[start + 1] == '.')) return 0;
             start = i + 1;
             continue;
         }
@@ -2697,8 +2739,9 @@ static int op_batch_create(request *rq, nmzp_mw *w, api_error *e) {
     const char *label;
     long long jobs = 0;
     if (api_project(rq, ROLE_TRAINER, proj, e) || str_or_nil(rq, "label", &label, e)) return -1;
-    if (!nmzp_is_nil(nmzp_get(rq->args, "jobs")) && (!nmzp_get_int(rq->args, "jobs", &jobs) || jobs < 1 || jobs > 100000))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"jobs\" is the number of jobs the batch will have: an int, 1..100000");
+    /* (2.3.0: any number; it was at most 100000: what the queue and the held jobs take is the bound) */
+    if (!nmzp_is_nil(nmzp_get(rq->args, "jobs")) && (!nmzp_get_int(rq->args, "jobs", &jobs) || jobs < 1))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"jobs\" is the number of jobs the batch will have: an int, 1 or more");
     nmzp_mw_map(w);
     nmzp_mw_key(w, "batch");
     if (jobs_batch_create(proj, label, (int64_t)jobs, &rq->u, w, e)) return -1;
@@ -2945,7 +2988,7 @@ void api_run(request *rq) {
     if (t_narrow) scan_val(rq->args, NULL, k_request_not_sizes); /* (2.3.0) a size it carries itself */
     if (!o) {
         api_fail(&e, NMZP_E_UNKNOWN_OPERATION, "no operation '%s'", rq->op);
-    } else if (t_wide.key[0]) {
+    } else if (t_wide.key) {
         refuse_change("request", &e);
     } else if (o->stream) {
         r = o->stream(rq, &e);
@@ -2987,7 +3030,7 @@ void api_run(request *rq) {
     t_narrow = 0;
     if (!done && !gone) conn_send_error(rq->conn, rq->id, &e);
     log_line(e.code && e.code >= 500 && e.code < 600 && e.code != NMZP_E_UNAVAILABLE ? LOG_ERROR : LOG_INFO, "request",
-             "session=%s id=%lu user=%s op=%s result=%s bytes=%llu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,
+             "session=%s id=%" PRIu32 " user=%s op=%s result=%s bytes=%llu ms=%.1f%s%s", rq->session, rq->id,
              log_quote(rq->u.name), rq->op, gone ? "gone" : done ? "ok" : api_error_name(&e),
              (unsigned long long)(rq->streamed ? rq->streamed : out.len), /* a stream's bytes, or the answer's */
              (nmzp_clock() - t0) * 1000, e.code && !done ? " message=" : "", e.code && !done ? log_quote(api_error_text(&e)) : "");

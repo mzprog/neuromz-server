@@ -20,10 +20,11 @@ typedef struct chat_session {
     double last;  /* when it was last used (nmzp_clock) */
     int busy;     /* a turn is generating */
     int closed;   /* closed while busy: freed when the turn ends */
+    struct chat_session *gone_next; /* close_where's list of those to free */
 } chat_session;
 
 static chat_session **g_chats;
-static int g_nchats, g_capchats;
+static size_t g_nchats, g_capchats; /* (2.3.0: size_t; they were int) */
 static plat_mutex g_cmu = PLAT_MUTEX_INIT;
 
 static void session_free(chat_session *s) {
@@ -35,7 +36,7 @@ static void session_free(chat_session *s) {
 }
 
 /* remove entry i (lock held); the session is returned for the caller to free outside the lock */
-static chat_session *take_at(int i) {
+static chat_session *take_at(size_t i) {
     chat_session *s = g_chats[i];
     g_chats[i] = g_chats[--g_nchats];
     return s;
@@ -45,7 +46,8 @@ int chat_open(const char *conn, const char *owner, nmz_net *net, const char *dev
               api_error *e) {
     chat_session *s;
     unsigned char r[16];
-    int i, mine = 0, limit = g_srv.cfg.chat_sessions_per_user;
+    size_t i;
+    int64_t mine = 0, limit = g_srv.cfg.chat_sessions_per_user;
     if (!(s = calloc(1, sizeof *s))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
     if (nmz_gen_session_new(net, &s->gen) != NMZ_OK) {
         free(s);
@@ -66,13 +68,13 @@ int chat_open(const char *conn, const char *owner, nmz_net *net, const char *dev
         s->net = NULL; /* the caller's */
         session_free(s);
         return api_fail(e, NMZP_E_QUOTA_EXCEEDED,
-                        "you have %d chat sessions open, the most this server allows ([chat] sessions_per_user = %d): "
+                        "you have %" PRId64 " chat sessions open, the most this server allows ([chat] sessions_per_user = %" PRId64 "): "
                         "end one (chat.close) first",
                         mine, limit);
     }
     if (g_nchats == g_capchats) {
-        int cap = g_capchats ? 2 * g_capchats : 16;
-        chat_session **p = realloc(g_chats, (size_t)cap * sizeof *p);
+        size_t cap = g_capchats ? 2 * g_capchats : 16;
+        chat_session **p = cap <= SIZE_MAX / sizeof *p ? realloc(g_chats, cap * sizeof *p) : NULL;
         if (!p) {
             plat_unlock(&g_cmu);
             s->net = NULL;
@@ -96,7 +98,7 @@ int chat_open(const char *conn, const char *owner, nmz_net *net, const char *dev
 
 /* the session `id` of this connection, marked busy: NULL with the error set */
 static chat_session *find(const char *id, const char *conn, api_error *e) {
-    int i;
+    size_t i;
     for (i = 0; i < g_nchats; i++)
         if (!strcmp(g_chats[i]->id, id) && !strcmp(g_chats[i]->conn, conn)) return g_chats[i];
     api_fail(e, NMZP_E_NOT_FOUND, "no chat session '%s' on this connection (it ended: chat.close, idle for [chat] "
@@ -136,7 +138,7 @@ void chat_give_back(chat_session *s) {
 }
 
 /* out of the table, and freed now or (busy) when its turn ends; lock held */
-static chat_session *unlink_session(int i) {
+static chat_session *unlink_session(size_t i) {
     chat_session *s = take_at(i);
     if (s->busy) {
         s->closed = 1;
@@ -147,7 +149,7 @@ static chat_session *unlink_session(int i) {
 
 int chat_close(const char *id, const char *conn, api_error *e) {
     chat_session *s, *gone = NULL;
-    int i;
+    size_t i;
     plat_lock(&g_cmu);
     if (!(s = find(id, conn, e))) {
         plat_unlock(&g_cmu);
@@ -164,27 +166,25 @@ int chat_close(const char *id, const char *conn, api_error *e) {
 
 /* every session of `conn` (closed), or (conn NULL) every one unused since before `idle_before` */
 static void close_where(const char *conn, double idle_before, const char *why) {
-    chat_session *gone[64];
-    int i, n = 0, more = 1;
-    while (more) {
-        more = 0;
-        n = 0;
-        plat_lock(&g_cmu);
-        for (i = 0; i < g_nchats;) {
-            chat_session *s = g_chats[i];
-            if ((conn && !strcmp(s->conn, conn)) || (!conn && !s->busy && s->last < idle_before)) {
-                if (n == 64) {
-                    more = 1;
-                    break;
-                }
-                log_line(LOG_INFO, "chat", "session=%s chat=%s message=%s", s->conn, s->id, log_quote(why));
-                if ((gone[n] = unlink_session(i))) n++;
-                continue; /* the last entry moved to i */
+    chat_session *gone = NULL, *g; /* (2.3.0: a list; it was 64 at a time) */
+    size_t i;
+    plat_lock(&g_cmu);
+    for (i = 0; i < g_nchats;) {
+        chat_session *s = g_chats[i];
+        if ((conn && !strcmp(s->conn, conn)) || (!conn && !s->busy && s->last < idle_before)) {
+            log_line(LOG_INFO, "chat", "session=%s chat=%s message=%s", s->conn, s->id, log_quote(why));
+            if ((g = unlink_session(i))) {
+                g->gone_next = gone;
+                gone = g;
             }
-            i++;
+            continue; /* the last entry moved to i */
         }
-        plat_unlock(&g_cmu);
-        for (i = 0; i < n; i++) session_free(gone[i]);
+        i++;
+    }
+    plat_unlock(&g_cmu);
+    while ((g = gone)) { /* freed outside the lock */
+        gone = g->gone_next;
+        session_free(g);
     }
 }
 

@@ -226,6 +226,13 @@ static const key k_keys[] = {
      "... and of at most this many rows of a CSV dataset (text is cut by size). 0 = no limit by rows."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
+    {"jobs", "kept_samples", T_I64, "10", 0, NO_MAX64, NULL, F(kept_samples),
+     "The texts a training job with --sample keeps (one after each epoch, or each stage), the newest:\n"
+     "they are in its record and in jobs.status. 0 = every one."},
+    {"jobs", "batch_reserve_s", T_I64, "600", 0, NO_MAX64, NULL, F(batch_reserve_s),
+     "A batch created with its number of jobs (`batch create --jobs N`) keeps room in the queue for\n"
+     "them this many seconds after it is made: long enough to submit them, and a batch whose jobs\n"
+     "never come does not hold the room for good. 0 = no room kept."},
     {"jobs", "stop_wait_s", T_INT, "10", 0, NO_MAX, NULL, F(stop_wait_s),
      "At a stop, the most seconds the subscriptions to jobs (jobs.subscribe) get to send the jobs' end and\n"
      "close, before the jobs' records are freed. Under systemd the unit's TimeoutStopSec must be longer\n"
@@ -254,11 +261,21 @@ static const key k_keys[] = {
      "its file's size, if smaller) while it decodes. 128 = what `zstd --long=27` writes. 0 = take\n"
      "uncompressed uploads only (the capability upload-zstd is not announced). At most 2048: zstd's\n"
      "largest window is 2^31 bytes."},
+    {"limits", "max_page", T_I64, "1000", MAX_PAGE_LEAST, NO_MAX64, NULL, F(max_page),
+     "The most items one page of a list may hold (models, datasets, jobs, batches, users,\n"
+     "projects): a list request's limit may be 1 to this, and one without a limit gets its default\n"
+     "(1000 for models and datasets, 100 for the others). At least 1000: older 2.x clients ask for\n"
+     "1000 items in one request, and some of their lists read one page only. A page is one answer:\n"
+     "the client reads it within a payload's 262144 values (PROTOCOL.md §4.2), so a page of many\n"
+     "large items (models with many layers) may be more than a client can read."},
     {"limits", "max_epochs", T_INT, "10000", 1, NO_MAX, NULL, F(max_epochs),
      "The most epochs a job may run (its own options and the model's stored configuration)."},
     {"limits", "max_generate_count", T_INT, "64", 1, NO_MAX, NULL, F(max_generate_count),
      "The most texts or images one generate request may ask for (count): they are made while\n"
      "the request waits, on one of the server's threads. A larger count is refused at once."},
+    {"limits", "generate_attempts", T_I64, "50", 1, NO_MAX64, NULL, F(generate_attempts),
+     "A model of one item a line (names) generates distinct items: it tries at most this many times\n"
+     "the items asked for (count), and answers with what it found (attempts says how many tries)."},
     {"chat", "sessions_per_user", T_INT, "4", 0, NO_MAX, NULL, F(chat_sessions_per_user),
      "Chat sessions (chat.open) one user may have open at once: each holds a loaded model and its\n"
      "attention cache between turns on its device (one on the GPU keeps the GPU until it ends).\n"
@@ -428,6 +445,11 @@ static int set_value(server_config *c, size_t k, const char *v, char **msg) {
         errno = 0;
         n = strtoll(v, &end, 10);
         if (!*v || *end || errno || n < K->lo || n > K->hi) {
+            if (*v && !*end && !errno && n < K->lo && K->lo == MAX_PAGE_LEAST && !strcmp(K->name, "max_page"))
+                return BAD(text("[%s] %s: must be %d or more, got '%s': older 2.x clients ask for %d items of a list "
+                                "in one request, and would be refused (or, reading one page only, show part of the "
+                                "list) with a smaller page",
+                                K->section, K->name, MAX_PAGE_LEAST, v, MAX_PAGE_LEAST));
             if (K->hi == NO_MAX || K->hi == NO_MAX64)
                 return BAD(text("[%s] %s: must be an integer of at least %lld (at most %lld), got '%s'", K->section,
                             K->name, K->lo, K->hi, v));

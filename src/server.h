@@ -45,7 +45,7 @@ typedef struct server {
     volatile int stop;
     long long started;
     int cuda_usable;
-    char cuda_reason[256];
+    const char *cuda_reason; /* why CUDA is not usable, whole ("" when it is; 2.3.0: it was cut at 255 bytes) */
     char default_device[8]; /* what "auto" resolves to: cpu or cuda */
 } server;
 
@@ -88,13 +88,15 @@ const char *api_error_name(const api_error *e);
  * subscription ends with it). Byte sizes of streams and files and times are not sizes of data: they are written as
  * they are. */
 typedef struct size_note {
-    char key[40]; /* the size's name: its key ("" = none) */
+    char *key; /* the size's name: its key, whole (NULL = none; 2.3.0: it was cut at 39 bytes): api_size_note_free */
     long long v;
 } size_note;
+void api_size_note_free(size_note *n); /* its key (n zeroed); a taken note is the caller's */
 void api_size(nmzp_mw *w, const char *key, long long v);       /* key: v, noted */
 void api_size_item(nmzp_mw *w, const char *what, long long v); /* v, an array's item, noted as what */
 void api_size_seen(const char *what, long long v);            /* noted only (a size inside a text the answer carries) */
-void api_size_take(size_note *out);      /* the first size past 2^31-1 noted on this thread since the last take */
+void api_size_take(size_note *out);      /* the first size past 2^31-1 noted on this thread since the last take (out:
+                                          * the caller's to free; NULL: forgotten) */
 void api_size_again(const size_note *n); /* a stored answer's or event's note, noted again where it goes now */
 /* the ints of a stored map (an encoded map an answer or event carries as it is: a model's description, a job's
  * result, an event's data), noted as sizes; the members named in skip (NULL-terminated, or NULL), and what they
@@ -202,7 +204,7 @@ void accounts_shutdown(void);
 int accounts_users_mode(void);  /* [auth] mode users or both: accounts, passwords, projects */
 int accounts_tokens_mode(void); /* tokens or both: the tokens file is read */
 /* §5.5: the CHALLENGE for name (an unknown name gets a fake salt, the same every time) */
-void accounts_challenge(const char *name, unsigned char salt[16], unsigned long *iterations);
+void accounts_challenge(const char *name, unsigned char salt[16], uint32_t *iterations);
 /* the PROOF: 1 = right (u filled; server_key for proof_s) */
 int accounts_check_password(const char *name, const unsigned char ns[32], const unsigned char nc[32],
                             const unsigned char proof[32], user *u, unsigned char server_key[32]);

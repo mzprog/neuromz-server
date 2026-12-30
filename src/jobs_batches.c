@@ -394,9 +394,10 @@ static int is_last(const job *j, int k) { /* lock held */
  * batch event carries a size past 2^31-1, noted on this thread since the last take (or found in ev). 1: *note says
  * which */
 static int too_wide(const sub_sink *s, const jevent *ev, size_note *note) {
+    api_size_note_free(note); /* (one noted before: not this one's) */
     if (ev && !s->wide) api_size_scan(ev->data, ev->n, k_not_sizes);
     api_size_take(note);
-    return note->key[0] && !s->wide;
+    return note->key && !s->wide;
 }
 
 int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, api_error *e) {
@@ -406,7 +407,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     int64_t sent_seq = -1;
     int sent = 0, r = 0;
     double last_send, last_batch = 0;
-    size_note wide;
+    size_note wide = {NULL, 0};
     plat_lock(&g_mu);
     j = find(id);
     if (!j || !visible(j, u)) {
@@ -433,7 +434,9 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
         nmzp_buf_free(&head);
         nmzp_buf_free(&b);
         snprintf(e->job, sizeof e->job, "%.23s", id);
-        return api_size_refuse(&wide, e), 1;
+        api_size_refuse(&wide, e);
+        api_size_note_free(&wide);
+        return 1;
     }
     plat_unlock(&g_mu);
     if (nmzp_mw_done(&w) || s->send(s->user, NMZP_RESPONSE, NMZP_MORE, head.data, head.len)) r = -1;
@@ -500,6 +503,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     plat_cond_broadcast(&g_events);
     plat_unlock(&g_mu);
     nmzp_buf_free(&b);
+    if (r != 3) api_size_note_free(&wide); /* (a live batch event's noted size, not sent: forgotten) */
     if (r == 2) {
         snprintf(e->job, sizeof e->job, "%.23s", id);
         if (g_stopping) api_fail(e, NMZP_E_SHUTTING_DOWN, "the server is stopping: job %s continues after the restart", id);
@@ -509,6 +513,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     if (r == 3) { /* the subscription ends with the refusal (§4.5) */
         snprintf(e->job, sizeof e->job, "%.23s", id);
         api_size_refuse(&wide, e);
+        api_size_note_free(&wide);
         return 1;
     }
     if (r == 1) api_fail(e, NMZP_E_CANCELLED, "unsubscribed");

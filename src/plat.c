@@ -11,6 +11,7 @@
 #include "plat.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -874,15 +875,15 @@ int plat_test_fail(const char *point) {
  * meanwhile, as the clock's next second, comes in the middle). Never set in use */
 void plat_test_pause(const char *point) {
     static int read_env;
-    static long ms;
-    static char want[64];
+    static int64_t ms; /* (an int64_t since 2.3.0's round 5d: it was a long) */
+    static char want[64]; /* (tests only: the points' names are short) */
     if (!read_env) {
         const char *e = getenv("NMZS_TEST_PAUSE"), *colon = e ? strrchr(e, ':') : NULL;
         read_env = 1;
         if (e && colon && (size_t)(colon - e) < sizeof want) {
             memcpy(want, e, (size_t)(colon - e));
             want[colon - e] = '\0';
-            ms = atol(colon + 1);
+            ms = strtoll(colon + 1, NULL, 10);
         }
     }
     if (!want[0] || strcmp(point, want) || ms <= 0) return;
@@ -891,8 +892,8 @@ void plat_test_pause(const char *point) {
 #else
     {
         struct timespec t;
-        t.tv_sec = ms / 1000;
-        t.tv_nsec = (ms % 1000) * 1000000L;
+        t.tv_sec = (time_t)(ms / 1000);
+        t.tv_nsec = (long)(ms % 1000) * 1000000L; /* (timespec's own type) */
         nanosleep(&t, NULL);
     }
 #endif
@@ -989,8 +990,8 @@ static int write_file(const char *path, const void *p, size_t n, int sync) {
      * the wrong file */
     size_t tn = strlen(path) + 64;
     char *tmp = malloc(tn);
-    static unsigned long counter;
-    unsigned long k;
+    static uint64_t counter; /* (2.3.0's round 5d: 64-bit; it was an unsigned long, 32 bits on Windows) */
+    uint64_t k;
     const char *base;
     int r;
     if (!tmp) return -1;
@@ -1001,11 +1002,11 @@ static int write_file(const char *path, const void *p, size_t n, int sync) {
     base = base ? base + 1 : path;
     /* a unique temporary name next to the target, then an atomic replace */
 #if defined(_WIN32)
-    k = (unsigned long)InterlockedIncrement((volatile LONG *)&counter);
-    snprintf(tmp, tn, "%s.%lu.%lu.tmp", path, (unsigned long)GetCurrentProcessId(), k);
+    k = (uint64_t)InterlockedIncrement64((volatile LONG64 *)&counter);
+    snprintf(tmp, tn, "%s.%lu.%" PRIu64 ".tmp", path, (unsigned long)GetCurrentProcessId(), k);
 #else
     k = __sync_add_and_fetch(&counter, 1);
-    snprintf(tmp, tn, "%s.%lu.%lu.tmp", path, (unsigned long)getpid(), k);
+    snprintf(tmp, tn, "%s.%lld.%" PRIu64 ".tmp", path, (long long)getpid(), k);
 #endif
     r = write_file_as(path, tmp, p, n, sync);
     if (r) { /* (2.3.0) a name its file system takes, but not with the temporary's ending (a long model or dataset

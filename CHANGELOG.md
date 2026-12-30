@@ -56,8 +56,9 @@ speaks has its own number (protocol 1,
   whole; to a client that does not (NeuroMZ 2.2 and older 2.3.0-dev
   programs), an answer, a stream's head or END, or an event that would
   carry one is refused instead with `payload_too_large`, naming the size
-  and that the client needs NeuroMZ 2.3 or later (a subscription ends with
-  it). A request that changes something (`models.create`, `set`, `step`,
+  and what the client lacks ("the client's HELLO did not say wide_sizes";
+  round 5c's text said it needed NeuroMZ 2.3 or later, which read wrongly
+  from a 2.3.0-dev client; a subscription ends with it). A request that changes something (`models.create`, `set`, `step`,
   `grow`, `import`, a job, a setting, …) from such a client is refused
   before it changes anything when it carries such a size itself or when
   its answer would: a refused request leaves the server as it was.
@@ -156,6 +157,30 @@ speaks has its own number (protocol 1,
   names, the job's tags and the client's name are text of any length in
   memory. Counts, page limits, event ids, versions and sequence numbers are
   `int64_t` (`long` is 32-bit on Windows).
+- (2.3.0, no fixed limits, round 5d) The rest of the fixed limits: a list's
+  page is `[limits] max_page` (1000, as before, and at least 1000: older
+  2.x clients ask for 1000 items in one request and some read one page
+  only, so the server does not start with less, saying why; the client
+  reads a page within a payload's 262144 values), the sample texts a job keeps `[jobs]
+  kept_samples` (10; 0 = every one), how long a batch announced with its
+  number of jobs keeps its room `[jobs] batch_reserve_s` (600 s), and the
+  tries of a names model for distinct items `[limits] generate_attempts` (50
+  an item). Gone (the memory check is the only guard): the 10000 datasets of
+  a job, the 100000 jobs of `batches.create`, an import path's depth of 4,
+  the 10000 images and 256 MiB of an `images.upload` (it now reads one image
+  at a time, each checked against the memory available) and of an
+  `images.missing`, the 1024 images of a diffusion model's `models.generate`
+  (`max_generate_count` is its limit), the 16 stop texts of a generation
+  (the library takes any number), `repetition_penalty` at most 100 and a
+  diffusion `guidance` at most 100 (any finite value from 1, and from 0), an
+  image model's `noise` at most 255 (any finite sigma above 0), `temperature` at most 1000 (any finite
+  float above 0), and the 32 owners a pass of the held jobs remembered as
+  not fitting (past them, each was asked again). A plan's header rule reads
+  a CSV field of any length, as the library's (a number of 64 characters or
+  more made a first row of data a header). A user's name of any length is
+  whole in a `forbidden` message (it was cut at 300 bytes) and a size's key
+  in a `payload_too_large` one (it was cut at 39). An older server still
+  refuses past those limits.
 - A running job's progress (each epoch, each sample text) is written to its
   `ID.progress` without waiting for the disk; `ID.json` is synced at every
   change of state and with every checkpoint, as before. A job of many short
@@ -170,6 +195,19 @@ speaks has its own number (protocol 1,
   `systemctl edit`).
 
 ### Fixed
+
+- (round 5d) An `ID.progress` left in the jobs folder by an older server
+  (which deleted its job and kept the file) was read at the next start as a
+  later job given the same id, when that job ended before it wrote its own
+  progress: after a restart it showed as the deleted job (another model,
+  another state). The start now uses `ID.progress` only when it is the same
+  job as `ID.json` (the same id, sequence number, creation time, type,
+  project, owner and model) and removes one that is not, and a new job
+  removes an `ID.progress` of its id before it writes its record. README:
+  what to do when going back to an older server (delete the jobs folder's
+  `*.progress` with the server stopped, before the older one starts).
+  `tests/downgrade.sh` runs a job, stops this server suddenly and cleanly,
+  deletes the job on an older one, and checks both.
 
 - With several jobs training at once, each one's `train_host_mb` log line
   gave the highest host memory of all of them together (one counter for the

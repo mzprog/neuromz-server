@@ -123,7 +123,7 @@ static void time_or_nil(nmzp_mw *w, const char *k, long long t) {
     else nmzp_mw_knil(w, k);
 }
 
-long long steps_total(const job *j) { return j->batches > 0 && j->epochs > 0 ? (long long)j->epochs * j->batches : 0; }
+int64_t steps_total(const job *j) { return j->batches > 0 && j->epochs > 0 ? (int64_t)j->epochs * j->batches : 0; }
 
 /* (2.3.0) a job's sizes of data, counts of mini-batches among them, are noted as they are written (§4.5); its stored
  * maps' members that are not are these */
@@ -269,7 +269,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_end_map(w);
     }
     if (j->sample_prime) { /* --sample: the prime, and the texts made so far (the newest last) */
-        int k;
+        size_t k;
         nmzp_mw_key(w, "sample");
         nmzp_mw_map(w);
         nmzp_mw_kstr(w, "prime", j->sample_prime);
@@ -405,6 +405,7 @@ void push_state(job *j, const char *type) { /* lock held */
     job_object(j, &w);
     api_size_take(NULL);
     api_size_again(&keep);
+    api_size_note_free(&keep);
     if (!nmzp_mw_done(&w)) push_event(j, type, b.data, b.len);
     nmzp_buf_free(&b);
     write_job(j);
@@ -471,17 +472,39 @@ void job_text(char **text, const char *fmt, ...) {
 
 /* the samples go (a job freed, or run again from its start) */
 void drop_samples(job *j) {
-    int k;
+    size_t k;
     for (k = 0; k < j->n_samples; k++) free(j->samples[k].text);
-    j->n_samples = 0;
+    free(j->samples);
+    j->samples = NULL;
+    j->n_samples = j->cap_samples = 0;
 }
 
-/* a sample made at epoch: kept, the oldest going past JOB_SAMPLES (lock held) */
+/* the k oldest samples go */
+static void drop_oldest(job *j, size_t k) {
+    size_t i;
+    for (i = 0; i < k && i < j->n_samples; i++) free(j->samples[i].text);
+    memmove(j->samples, j->samples + i, (j->n_samples - i) * sizeof j->samples[0]);
+    j->n_samples -= i;
+}
+
+/* a sample made at epoch: kept (text is the job's), the oldest going past [jobs] kept_samples (0: every one; 2.3.0,
+ * it was 10, fixed); out of memory, the oldest makes room for it (lock held) */
 void add_sample(job *j, int epoch, char *text) {
-    if (j->n_samples == JOB_SAMPLES) {
-        free(j->samples[0].text);
-        memmove(j->samples, j->samples + 1, (JOB_SAMPLES - 1) * sizeof j->samples[0]);
-        j->n_samples--;
+    size_t keep = (size_t)g_srv.cfg.kept_samples;
+    if (keep && j->n_samples >= keep) drop_oldest(j, j->n_samples - keep + 1);
+    if (j->n_samples == j->cap_samples) {
+        size_t nc = j->cap_samples ? j->cap_samples * 2 : 8;
+        struct job_sample *ns =
+            nc > j->cap_samples && nc <= SIZE_MAX / sizeof *ns ? realloc(j->samples, nc * sizeof *ns) : NULL;
+        if (ns) {
+            j->samples = ns;
+            j->cap_samples = nc;
+        } else if (j->n_samples) {
+            drop_oldest(j, 1);
+        } else {
+            free(text);
+            return;
+        }
     }
     j->samples[j->n_samples].epoch = epoch;
     j->samples[j->n_samples++].text = text;
@@ -721,9 +744,12 @@ static void held_text(job *j, const api_error *e) {
 void promote(void) {
     job *j;
     int64_t last = 0;
-    int n = 0, nb = 0, k;
-    const job *blocked[32]; /* an owner and project whose next held job did not fit: neither do its later ones */
+    size_t n = 0, nb = 0, k;
+    const job **blocked; /* an owner and project whose next held job did not fit: neither do its later ones (2.3.0:
+                          * every one; past 32, they were asked again) */
     for (j = g_jobs; j; j = j->next) n += j->state == J_HELD;
+    if (!n) return;
+    blocked = n <= SIZE_MAX / sizeof *blocked ? malloc(n * sizeof *blocked) : NULL; /* (none: each is asked) */
     while (n-- > 0) {
         job *first = NULL;
         api_error e;
@@ -739,13 +765,14 @@ void promote(void) {
         if (queue_room(first->project, first->owner, 0, &e)) {
             held_text(first, &e); /* the reason as it is now */
             api_error_clear(&e);
-            if (nb < 32) blocked[nb++] = first;
+            if (blocked) blocked[nb++] = first;
             continue;
         }
         first->state = J_QUEUED;
         job_text(&first->waiting, NULL);
         push_state(first, "state");
     }
+    free(blocked);
 }
 
 static NMZS_TLS int t_worker; /* this worker's number, 1 ... (0: not a worker) */
@@ -929,6 +956,24 @@ static nmzp_json *read_record(const char *path) {
     return o;
 }
 
+/* (2.3.0) ID.json and ID.progress are the records of one job: the same id, sequence number, creation time, type,
+ * project, owner and model (the id alone is given again once every job is deleted) */
+static int same_job(const nmzp_json *a, const nmzp_json *b) {
+    static const char *const strs[] = {"id", "type", "project", "owner", "model", NULL};
+    static const char *const nums[] = {"seq", "created", NULL};
+    int k;
+    for (k = 0; strs[k]; k++) {
+        const char *x = nmzp_json_get_str(a, strs[k]), *y = nmzp_json_get_str(b, strs[k]);
+        if (!x != !y || (x && strcmp(x, y))) return 0;
+    }
+    for (k = 0; nums[k]; k++) {
+        double x = 0, y = 0;
+        int hx = nmzp_json_get_num(a, nums[k], &x), hy = nmzp_json_get_num(b, nums[k], &y);
+        if (hx != hy || x != y) return 0;
+    }
+    return nmzp_json_get_str(a, "id") != NULL;
+}
+
 static void load_job(const char *file, void *ud) {
     char path[CFG_PATH];
     nmzp_json *o;
@@ -943,8 +988,11 @@ static void load_job(const char *file, void *ud) {
         double w0 = 0, w1 = 0;
         nmzp_json *p;
         if (!job_file(nmzp_json_get_str(o, "id"), ".progress", pp, sizeof pp) && (p = read_record(pp)) != NULL) {
-            if (nmzp_json_get_str(p, "id") && !strcmp(nmzp_json_get_str(p, "id"), nmzp_json_get_str(o, "id")) &&
-                nmzp_json_get_num(o, "writes", &w0) && nmzp_json_get_num(p, "writes", &w1) && w1 > w0) {
+            if (!same_job(o, p)) { /* (2.3.0) another job's, of the same id: an older server deleted it and left
+                                    * its ID.progress, and the id was given again. Never this job's: removed */
+                nmzp_json_free(p);
+                plat_remove(pp);
+            } else if (nmzp_json_get_num(o, "writes", &w0) && nmzp_json_get_num(p, "writes", &w1) && w1 > w0) {
                 nmzp_json_free(o); /* (an older server's ID.json has no writes: its own is the newest) */
                 o = p;
             } else {
@@ -1533,10 +1581,11 @@ static int64_t held_of(const char *owner) {
     return n;
 }
 
-/* a batch's announced jobs keep their room for 10 minutes after it is made: long enough to submit them, and a
- * batch whose jobs never come does not hold the room for good */
-#define RESERVE_S 600
-static int reserving(const batch *b) { return b->expected > 0 && nmzp_now() - b->created < RESERVE_S; }
+/* a batch's announced jobs keep their room for [jobs] batch_reserve_s after it is made (2.3.0: config; it was 10
+ * minutes, fixed): long enough to submit them, and a batch whose jobs never come does not hold the room for good */
+static int reserving(const batch *b) {
+    return b->expected > 0 && nmzp_now() - b->created < g_srv.cfg.batch_reserve_s;
+}
 
 static int64_t reserved_of(const char *owner, const batch *skip) {
     const batch *b;
@@ -1784,7 +1833,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
             return free(sets), free(vsets), api_fail(e, NMZP_E_BAD_REQUEST, "gpu_driver is native or cudnn");
     }
     if (!strcmp(device, "cuda") && !g_srv.cuda_usable)
-        return free(sets), free(vsets), api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason);
+        return free(sets), free(vsets), api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s", g_srv.cuda_reason ? g_srv.cuda_reason : "");
     if (!save) save = g_srv.cfg.default_save;
     if (strcmp(save, "server") && strcmp(save, "client")) return free(sets), free(vsets), api_fail(e, NMZP_E_BAD_REQUEST, "save must be server or client");
     if (!strcmp(save, "server") ? !g_srv.cfg.allow_server : !g_srv.cfg.allow_client)
@@ -1815,10 +1864,12 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     if ((norm_from && store_dataset_files(project, norm_from, path, sizeof path, format, sizeof format, labels, sizeof labels, e)) ||
         (train && work_options(req, &probe, e))) { /* the options are checked now, applied by the worker */
+        nmz_train_opts_free(&probe); /* (2.3.0's round 5d: the steps it parsed are its own) */
         free(sets);
         free(vsets);
         return -1;
     }
+    nmz_train_opts_free(&probe); /* (its numbers stay readable: max_epochs below) */
     max_epochs = settings_int(project, u->name, SET_MAX_EPOCHS);
     if (nmzp_get(nmzp_get(req, "options"), "epochs") && probe.max_epochs > max_epochs)
         return free(sets), free(vsets), api_fail(e, NMZP_E_INVALID_ARGUMENT, "epochs %d is more than project %s allows (max_epochs %lld)", probe.max_epochs,
@@ -1940,6 +1991,11 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     j->order = (double)j->seq;
     j->plan_making = t_plan_making;
     snprintf(j->id, sizeof j->id, "j%" PRId64, j->seq);
+    { /* (2.3.0) an ID.progress of an earlier job of this id (an older server deleted that job and left it): gone
+       * before this job's first ID.json, so a restart never reads it as this job */
+        char pp[CFG_PATH];
+        if (!job_file(j->id, ".progress", pp, sizeof pp)) plat_remove(pp);
+    }
     if (hold(j, e)) { /* a job that will write the model claims it (one writer at a time) */
         snprintf(e->job, sizeof e->job, "%s", j->id);
         plat_unlock(&g_mu);
@@ -2037,12 +2093,12 @@ int jobs_list_json(const char *project, const char *state, const char *batch_id,
             job_object(j, w);
         } else { /* (2.3.0) a client before 2.3 gets the list: a job with a size past 2^31-1 without that size */
             size_note n;
-            api_size_take(&n); /* (none before: the answer so far has no size) */
+            api_size_take(NULL); /* (none before: the answer so far has no size) */
             nmzp_buf_init(&one);
             nmzp_mw_init(&ow, &one);
             job_object(j, &ow);
             api_size_take(&n);
-            if (n.key[0]) {
+            if (n.key) {
                 nmzp_buf_clear(&one);
                 nmzp_mw_init(&ow, &one);
                 api_size_leave_out(1);
@@ -2050,6 +2106,7 @@ int jobs_list_json(const char *project, const char *state, const char *batch_id,
                 api_size_leave_out(0);
                 api_size_take(NULL);
             }
+            api_size_note_free(&n);
             if (nmzp_mw_done(&ow)) w->bad = 1; /* (out of memory: the answer says so) */
             else nmzp_mw_raw(w, one.data, one.len);
             nmzp_buf_free(&one);
@@ -2218,7 +2275,8 @@ static int retry_fits(const job *j, api_error *e) {
     *c = *j; /* (a copy read once: what it points to stays the job's) */
     retry_reset(c);
     c->state = J_QUEUED;
-    c->n_samples = 0;
+    c->n_samples = c->cap_samples = 0;
+    c->samples = NULL;
     c->refused = c->err_msg = NULL;
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);

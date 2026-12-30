@@ -15,6 +15,10 @@
 /* a text key's value (CFG_TEXT: "" for none) */
 #define CFG_TEXT(s) ((s) ? (const char *)(s) : "")
 
+/* (2.3.0's round 5d) the least [limits] max_page: the page every 2.x client asks for in one request (1.2's fixed
+ * page limit, PROTOCOL.md §7.5); a wire constant of older clients, kept */
+#define MAX_PAGE_LEAST 1000
+
 typedef struct server_config {
     /* [network] */
     char *bind; /* (2.3.0) any length: it was 63 bytes (a host name has up to 253) */
@@ -51,11 +55,16 @@ typedef struct server_config {
     int64_t split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
     int stop_wait_s; /* (2.3.0) was 10 s, fixed */
+    int64_t kept_samples;   /* (2.3.0) the --sample texts a job keeps, the newest (0: every one): it was 10, fixed */
+    int64_t batch_reserve_s; /* (2.3.0) how long a batch's announced jobs keep their room: it was 600 s, fixed */
     /* [limits] */
     int max_frame_mb, max_inflight, max_epochs, max_generate_count;
+    int64_t generate_attempts; /* (2.3.0) the tries for each distinct item asked for: it was 50, fixed */
     int64_t max_message_mb; /* a request or an answer larger than a frame, as a stream (§8.3): at most this; 0 = none
                              * (2.3.0: any size, a stream's is 64-bit; it was at most 4096) */
     int upload_zstd_window_mb; /* the largest window a compressed upload may ask for; 0 = no compressed uploads */
+    int64_t max_page; /* (2.3.0) the most items of a list's page (a request's "limit"): it was 1000, fixed; at
+                       * least MAX_PAGE_LEAST */
     /* [compute] the model cache: MiB of loaded models kept for inference (0 = none), minutes unused before one goes */
     int64_t model_cache_mb;
     int model_cache_idle_minutes;

@@ -23,7 +23,7 @@ typedef struct a_user {
     char name[NAME_N], default_project[NAME_N];
     int admin, has_pw;
     unsigned char salt[16], stored_key[32], server_key[32];
-    unsigned long iterations;
+    uint32_t iterations; /* (the protocol's u32: an unsigned long before 2.3.0's round 5d) */
     long long created;
 } a_user;
 
@@ -303,9 +303,10 @@ static int load(char *err, size_t errn) {
             snprintf(u.default_project, sizeof u.default_project, "%s",
                      nmzp_json_get_str(o, "default_project") ? nmzp_json_get_str(o, "default_project") : "");
             if (!unhex_into(nmzp_json_get_str(o, "salt"), u.salt, 16) && nmzp_json_get_num(o, "iterations", &d) &&
+                d >= 1 && d <= (double)NMZP_PW_MAX_ITERATIONS &&
                 !unhex_into(nmzp_json_get_str(o, "stored_key"), u.stored_key, 32) &&
                 !unhex_into(nmzp_json_get_str(o, "server_key"), u.server_key, 32)) {
-                u.iterations = (unsigned long)d;
+                u.iterations = (uint32_t)d;
                 u.has_pw = 1;
             }
             if (GROW(g_users, g_nu, 1)) g_users[g_nu++] = u;
@@ -589,7 +590,7 @@ int accounts_create_admin(const char *name, const char *password, char *err, siz
     }
     {
         nmzp_pw_key k;
-        u->iterations = (unsigned long)g_srv.cfg.password_iterations;
+        u->iterations = (uint32_t)g_srv.cfg.password_iterations;
         nmzp_pw_keys(password, strlen(password), u->salt, 16, u->iterations, &k);
         memcpy(u->stored_key, k.stored_key, 32);
         memcpy(u->server_key, k.server_key, 32);
@@ -627,7 +628,7 @@ static void fake(const char *name, const char *label, unsigned char *out, size_t
     memcpy(out, mac, n);
 }
 
-void accounts_challenge(const char *name, unsigned char salt[16], unsigned long *iterations) {
+void accounts_challenge(const char *name, unsigned char salt[16], uint32_t *iterations) {
     a_user *u;
     plat_lock(&g_mu);
     u = find_user(name);
@@ -636,7 +637,7 @@ void accounts_challenge(const char *name, unsigned char salt[16], unsigned long 
         *iterations = u->iterations;
     } else { /* an unknown name, or one without a password: the same answer every time */
         fake(name, "neuromz fake salt", salt, 16);
-        *iterations = (unsigned long)g_srv.cfg.password_iterations;
+        *iterations = (uint32_t)g_srv.cfg.password_iterations;
     }
     plat_unlock(&g_mu);
 }
@@ -675,7 +676,7 @@ int accounts_check_password(const char *name, const unsigned char ns[32], const 
                             const unsigned char proof[32], user *u, unsigned char server_key[32]) {
     a_user *a;
     unsigned char salt[16], stored[32];
-    unsigned long it;
+    uint32_t it;
     int known, ok;
     plat_lock(&g_mu);
     a = find_user(name);
@@ -687,7 +688,7 @@ int accounts_check_password(const char *name, const unsigned char ns[32], const 
     } else { /* the same work for a name that cannot log in: a StoredKey nobody has a preimage of */
         fake(name, "neuromz fake salt", salt, 16);
         fake(name, "neuromz fake key", stored, 32);
-        it = (unsigned long)g_srv.cfg.password_iterations;
+        it = (uint32_t)g_srv.cfg.password_iterations;
     }
     ok = nmzp_pw_check(stored, ns, nc, salt, 16, it, name, proof) && known;
     if (ok) {
@@ -928,12 +929,13 @@ static int need_users(api_error *e) {
 
 static int is_admin(const request *rq) { return (rq->u.perms & PERM_ADMIN) != 0; }
 
-/* paging over names (sorted): limit and cursor of the request */
+/* paging over names (sorted): limit (1..[limits] max_page, default 100; 2.3.0: max_page was 1000, fixed, and is at
+ * least 1000) and cursor of the request */
 static int page_args(const request *rq, int64_t *limit, const char **cursor, api_error *e) {
     long long l = 100;
     const nmzp_val *c = nmzp_get(rq->args, "cursor");
-    if (nmzp_get(rq->args, "limit") && (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > 1000))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to 1000");
+    if (nmzp_get(rq->args, "limit") && (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > g_srv.cfg.max_page))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to %lld", (long long)g_srv.cfg.max_page);
     if (!nmzp_is_nil(c) && !nmzp_str(c)) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
     *limit = (int64_t)l;
     *cursor = nmzp_str(c);
@@ -982,13 +984,13 @@ static int read_verifier(const request *rq, a_user *a, api_error *e) {
                         "server_key (bin, 32 bytes each), computed by the client (PROTOCOL §12.7)"),
                -1;
     if (it < g_srv.cfg.password_iterations || it > (long long)NMZP_PW_MAX_ITERATIONS)
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "this server takes %d to %lu PBKDF2 iterations, got %lld",
-                        g_srv.cfg.password_iterations, (unsigned long)NMZP_PW_MAX_ITERATIONS, it),
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "this server takes %d to %lld PBKDF2 iterations, got %lld",
+                        g_srv.cfg.password_iterations, (long long)NMZP_PW_MAX_ITERATIONS, it),
                -1;
     memcpy(a->salt, salt, 16);
     memcpy(a->stored_key, sk, 32);
     memcpy(a->server_key, vk, 32);
-    a->iterations = (unsigned long)it;
+    a->iterations = (uint32_t)it;
     a->has_pw = 1;
     return 1;
 }

@@ -65,15 +65,20 @@ static int add_piece(plan *pl, const char *name, long long bytes, long long rows
 
 /* a CSV field is a number (the library's rule: what strtod reads whole, spaces around it allowed) */
 static int field_number(const char *p, size_t n) {
-    char buf[64], *end;
+    char small[64], *buf, *end;
+    int r;
     while (n && (*p == ' ' || *p == '\t')) p++, n--;
     while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\r')) n--;
-    if (!n || n >= sizeof buf) return 0;
+    if (!n) return 0;
+    /* (2.3.0's round 5d: a field of any length; one of 64 bytes or more was never a number) */
+    if (!(buf = n < sizeof small ? small : malloc(n + 1))) return 0;
     memcpy(buf, p, n);
     buf[n] = '\0';
     errno = 0;
     strtod(buf, &end);
-    return *end == '\0';
+    r = *end == '\0';
+    if (buf != small) free(buf);
+    return r;
 }
 
 /* is a CSV's first line a header, by the library's auto rule: a first row of no numbers at all, or a field that is

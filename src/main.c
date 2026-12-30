@@ -173,7 +173,8 @@ int server_run(int service_mode) {
     /* the devices: CUDA is probed once; "auto" means it if usable */
     memset(&di, 0, sizeof di);
     g_srv.cuda_usable = nmz_backend_query("cuda", &di) == NMZ_OK;
-    snprintf(g_srv.cuda_reason, sizeof g_srv.cuda_reason, "%s", g_srv.cuda_usable ? "" : di.note);
+    /* (the library keeps its texts to the end; a query that failed early may leave none) */
+    g_srv.cuda_reason = g_srv.cuda_usable ? "" : di.note ? di.note : "not available";
     if (!strcmp(g_srv.cfg.backend, "cuda") && !g_srv.cuda_usable) {
         log_line(LOG_ERROR, "start", "message=%s reason=%s", log_quote("[compute] backend = cuda, but CUDA is not usable"),
                  log_quote(g_srv.cuda_reason));
@@ -215,7 +216,7 @@ int server_run(int service_mode) {
              "max_concurrent=%d config=%s",
              SERVER_VERSION, log_quote(server_build_id()), NMZP_PROTOCOL, NMZ_VERSION_STRING, log_quote(nmz_build_id()),
              g_srv.default_device,
-             g_srv.cuda_usable ? log_quote(di.device) : log_quote(g_srv.cuda_reason),
+             g_srv.cuda_usable ? log_quote(di.device ? di.device : "") : log_quote(g_srv.cuda_reason),
              g_srv.cfg.auth_enabled ? g_srv.cfg.mode : "off",
              auth_count(), g_srv.cfg.max_concurrent,
              log_quote(g_srv.cfg.n_files ? g_srv.cfg.files[g_srv.cfg.n_files - 1] : "(defaults)"));

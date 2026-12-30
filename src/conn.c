@@ -207,8 +207,8 @@ static int read_frame(conn *c, nmzp_buf *rx, int handshake, nmzp_frame_head *h, 
         if (r < 0) {
             char msg[200];
             if (code == NMZP_E_FRAME_TOO_LARGE)
-                snprintf(msg, sizeof msg, "a frame of %lu bytes; the limit is %lu", (unsigned long)h->length,
-                         (unsigned long)(handshake ? NMZP_HANDSHAKE_MAX : c->max_in));
+                snprintf(msg, sizeof msg, "a frame of %" PRIu32 " bytes; the limit is %" PRIu32, h->length,
+                         (uint32_t)(handshake ? NMZP_HANDSHAKE_MAX : c->max_in));
             else if (code == NMZP_E_UNKNOWN_FRAME)
                 snprintf(msg, sizeof msg, "frame type 0x%02x is not one of the protocol's", (unsigned)h->type);
             else
@@ -373,7 +373,7 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
             nmzp_auth_proof(key, 1, ns, nc, ps); /* proof_s: the server holds the key too */
         } else { /* §5.5: CHALLENGE, PROOF */
             unsigned char salt[16], proof[32], server_key[32];
-            unsigned long it;
+            uint32_t it;
             const char *name = login; /* (2.3.0: whole; a name was copied into 65 bytes) */
             nmzp_val *pv;
             size_t pn = 0;
@@ -586,7 +586,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     plat_lock(&c->mu);
     if (find_req(c, h->id)) {
         plat_unlock(&c->mu);
-        snprintf(msg, sizeof msg, "request id %lu is already in flight", (unsigned long)h->id);
+        snprintf(msg, sizeof msg, "request id %" PRIu32 " is already in flight", h->id);
         return fatal(c, NMZP_E_PROTOCOL, msg);
     }
     busy = c->n_inflight >= g_srv.cfg.max_inflight;
@@ -630,11 +630,12 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         return 0;
     }
     perm = api_permission(op);
-    if ((c->u.perms & perm) != perm) {
-        snprintf(msg, sizeof msg, "%s may not do %s (needs %s)", c->u.name, op,
-                 perm & PERM_ADMIN ? "admin" : perm & PERM_TRAIN ? "train" : "read");
+    if ((c->u.perms & perm) != perm) { /* (2.3.0: whole; a long user name cut it at 299 bytes) */
+        char *m = str_printf("%s may not do %s (needs %s)", c->u.name, op,
+                             perm & PERM_ADMIN ? "admin" : perm & PERM_TRAIN ? "train" : "read");
         nmzp_val_free(v);
-        send_code(c, h->id, NMZP_E_FORBIDDEN, msg, NULL, 0);
+        send_code(c, h->id, NMZP_E_FORBIDDEN, m ? m : "not allowed (out of memory)", NULL, 0);
+        free(m);
         return 0;
     }
     if (stream) {

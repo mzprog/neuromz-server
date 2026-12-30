@@ -690,6 +690,20 @@ static void test_chat_sessions(void) {
         CHECK(chat_open("c3", u2, chat_net(), "cpu", -1, x, sizeof x, &e) == 0); /* not the first's third */
         chat_conn_closed("c3");
     }
+    { /* (round 5d) a connection's 70 sessions all end with it (they were freed 64 at a time) */
+        char x[40], first[40] = "";
+        int k, ok = 1;
+        g_srv.cfg.chat_sessions_per_user = 100;
+        for (k = 0; k < 70; k++) ok &= chat_open("c4", "cat", chat_net(), "cpu", -1, k ? x : first, sizeof x, &e) == 0;
+        CHECK(ok);
+        chat_conn_closed("c4");
+        CHECK(!chat_take(first, "c4", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
+        CHECK(!chat_take(x, "c4", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND);
+        for (k = 0; k < 2; k++) ok &= chat_open("c5", "cat", chat_net(), "cpu", -1, x, sizeof x, &e) == 0;
+        CHECK(ok); /* none of the 70 is counted any more */
+        chat_conn_closed("c5");
+        g_srv.cfg.chat_sessions_per_user = 2;
+    }
     CHECK(!chat_take(id1, "c2", &n2, &gen, &e) && e.code == NMZP_E_NOT_FOUND); /* not from another connection */
     s = chat_take(id1, "c1", &n2, &gen, &e);
     CHECK(s && n2 && gen && !strcmp(chat_device(s), "cpu") && chat_driver(s) == -1);
@@ -729,6 +743,19 @@ static void test_limits(void) {
     CHECK(config_load(&c, "t_limits.conf", NULL, 0, err, sizeof err) == 0);
     CHECK(c.listen_backlog == 128 && c.shutdown_wait_s == 15 && c.idle_check_s == 10 && c.sweep_s == 60 &&
           c.partial_upload_hours == 24 && c.stop_wait_s == 10 && c.max_lockout_s == 86400 && c.failure_records == 1024);
+    /* (round 5d) the page limit, the sample texts kept, a batch's room, a names model's tries: the old fixed values */
+    CHECK(c.max_page == 1000 && c.kept_samples == 10 && c.batch_reserve_s == 600 && c.generate_attempts == 50);
+    CHECK(config_parse_text(&c, "[limits]\nmax_page = 5000000000\ngenerate_attempts = 1\n[jobs]\nkept_samples = 0\n"
+                                "batch_reserve_s = 0\n",
+                            "t.conf", err, sizeof err) == 0 &&
+          c.max_page == 5000000000LL && c.generate_attempts == 1 && c.kept_samples == 0 && c.batch_reserve_s == 0);
+    /* (round 5d) at least 1000, the page older 2.x clients ask for in one request: 999 and 0 refused, saying why */
+    CHECK(config_parse_text(&c, "[limits]\nmax_page = 999\n", "t.conf", err, sizeof err) != 0 &&
+          strstr(err, "max_page: must be 1000 or more, got '999': older 2.x clients ask for 1000 items"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_page = 0\n", "t.conf", err, sizeof err) != 0 &&
+          strstr(err, "max_page: must be 1000 or more, got '0'"));
+    CHECK(config_parse_text(&c, "[limits]\nmax_page = 1000\n", "t.conf", err, sizeof err) == 0 && c.max_page == 1000);
+    CHECK(config_parse_text(&c, "[limits]\ngenerate_attempts = 0\n", "t.conf", err, sizeof err) != 0);
     CHECK(config_parse_text(&c, "[network]\nlisten_backlog = 4\nshutdown_wait_s = 0\n[auth]\nmax_lockout_s = 7\n"
                                 "failure_records = 3\n[compute]\nidle_check_s = 2\n[storage]\nsweep_s = 5\n"
                                 "partial_upload_hours = 1\n[jobs]\nstop_wait_s = 0\n",
@@ -865,7 +892,7 @@ static void test_limits(void) {
     }
     /* training options: a value of 271 bytes (a value was at most 62 bytes) and more than 100 of them */
     {
-        char steps[400] = "", *line;
+        char steps[1000] = "", *line; /* (round 5d: 40 steps, past the library's old 16) */
         nmzp_buf b;
         nmzp_mw w;
         nmzp_val *req;
@@ -873,7 +900,7 @@ static void test_limits(void) {
         api_error e = {0};
         int k;
         g_srv.cfg.max_epochs = 10000; /* (the server's bound on epochs, checked last) */
-        for (k = 0; k < 16; k++) snprintf(steps + strlen(steps), sizeof steps - strlen(steps), "%s0.0%07dx%d", k ? "," : "", 1234567 + k, 10 + k);
+        for (k = 0; k < 40; k++) snprintf(steps + strlen(steps), sizeof steps - strlen(steps), "%s0.0%07dx%d", k ? "," : "", 1234567 + k, 10 + k);
         nmzp_buf_init(&b);
         nmzp_mw_init(&w, &b);
         nmzp_mw_map(&w);
@@ -884,10 +911,11 @@ static void test_limits(void) {
         nmzp_mw_end_map(&w);
         nmzp_mw_end_map(&w);
         req = nmzp_decode(b.data, b.len, err, sizeof err);
-        CHECK(strlen(steps) > 200 && req && work_options(req, &o, &e) == 0 && o.n_lr_steps == 16);
+        CHECK(strlen(steps) > 200 && req && work_options(req, &o, &e) == 0 && o.n_lr_steps == 40);
         line = work_train_describe(&o);
-        CHECK(line && strstr(line, " x10") && strstr(line, " x25")); /* the first step and the last, in the whole line */
+        CHECK(line && strstr(line, " x10") && strstr(line, " x49")); /* the first step and the last, in the whole line */
         free(line);
+        nmz_train_opts_free(&o); /* (the library's lists of the steps: since round 5d the options own them) */
         nmzp_val_free(req);
         nmzp_buf_free(&b);
         /* "args" of 300 entries (they were at most 256) */
@@ -946,23 +974,26 @@ static void test_sizes(void) {
     api_size(&w, "rows", 2147483647LL);
     api_size(&w, "cols", -2147483648LL);
     api_size_take(&n);
-    CHECK(!n.key[0]); /* 2^31-1 and -2^31 fit */
+    CHECK(!n.key); /* 2^31-1 and -2^31 fit */
     api_size(&w, "rows", 2147483648LL);
     api_size(&w, "cols", 4294967298LL);
     api_size_take(&n);
-    CHECK(!strcmp(n.key, "rows") && n.v == 2147483648LL);
+    CHECK(n.key && !strcmp(n.key, "rows") && n.v == 2147483648LL);
+    api_size_note_free(&n);
     api_size_take(&n);
-    CHECK(!n.key[0]); /* (taken) */
+    CHECK(!n.key); /* (taken) */
     nmzp_mw_key(&w, "shape");
     nmzp_mw_arr(&w);
     api_size_item(&w, "shape", 1);
     api_size_item(&w, "shape", -2147483649LL);
     nmzp_mw_end_arr(&w);
     api_size_take(&n);
-    CHECK(!strcmp(n.key, "shape") && n.v == -2147483649LL);
+    CHECK(n.key && !strcmp(n.key, "shape") && n.v == -2147483649LL);
     api_size_again(&n);
+    api_size_note_free(&n);
     api_size_take(&n);
-    CHECK(!strcmp(n.key, "shape") && n.v == -2147483649LL);
+    CHECK(n.key && !strcmp(n.key, "shape") && n.v == -2147483649LL);
+    api_size_note_free(&n);
     nmzp_mw_end_map(&w);
     nmzp_buf_free(&b);
     /* a stored map: its ints are sizes, but for the members skipped (times, seeds) and what they hold */
@@ -978,10 +1009,11 @@ static void test_sizes(void) {
     nmzp_mw_end_map(&w);
     api_size_scan(b.data, b.len, skip);
     api_size_take(&n);
-    CHECK(!n.key[0]); /* times and seeds are no sizes */
+    CHECK(!n.key); /* times and seeds are no sizes */
     api_size_scan(b.data, b.len, NULL);
     api_size_take(&n);
-    CHECK(!strcmp(n.key, "created") && n.v == 5000000000LL);
+    CHECK(n.key && !strcmp(n.key, "created") && n.v == 5000000000LL);
+    api_size_note_free(&n);
     nmzp_buf_free(&b);
     nmzp_buf_init(&b);
     nmzp_mw_init(&w, &b);
@@ -996,13 +1028,24 @@ static void test_sizes(void) {
     nmzp_mw_end_map(&w);
     api_size_scan(b.data, b.len, skip);
     api_size_take(&n);
-    CHECK(!strcmp(n.key, "inputs") && n.v == 4294967296LL); /* a size inside a list of maps */
+    CHECK(n.key && !strcmp(n.key, "inputs") && n.v == 4294967296LL); /* a size inside a list of maps */
     nmzp_buf_free(&b);
     /* the refusal: payload_too_large, which size, and what the client needs */
     CHECK(api_size_refuse(&n, &e) != 0 && e.code == NMZP_E_PAYLOAD_TOO_LARGE && e.message &&
-          strstr(e.message, "\"inputs\" is 4294967296") && strstr(e.message, "wide_sizes") &&
-          strstr(e.message, "2.3 or later"));
+          strstr(e.message, "\"inputs\" is 4294967296") &&
+          strstr(e.message, "the client's HELLO did not say wide_sizes") && !strstr(e.message, "2.3"));
     api_error_clear(&e);
+    api_size_note_free(&n);
+    { /* (2.3.0) the size's key whole in the message, however long (it was cut at 39 bytes) */
+        char key[301];
+        memset(key, 'k', 300);
+        key[300] = '\0';
+        api_size_seen(key, 3000000000LL);
+        api_size_take(&n);
+        CHECK(n.key && strlen(n.key) == 300 && api_size_refuse(&n, &e) != 0 && e.message && strstr(e.message, key));
+        api_error_clear(&e);
+        api_size_note_free(&n);
+    }
     {
         /* models.parameters: a tensor's head, today's u32 layout when it fits and u64 rank, shape and columns kept
          * when wide (PROTOCOL §12.2) */
@@ -1025,12 +1068,13 @@ static void test_sizes(void) {
         api_size_take(NULL);
         kb = api_keep_bin(k1, 3, &wd);
         api_size_take(&n);
-        CHECK(kb && wd == 0 && kb[4] == 0xff && kb[7] == 0x7f && kb[8] == 3 && !n.key[0]);
+        CHECK(kb && wd == 0 && kb[4] == 0xff && kb[7] == 0x7f && kb[8] == 3 && !n.key);
         free(kb);
         kb = api_keep_bin(k2, 2, &wd);
         CHECK(kb && wd == 1 && kb[0] == 0xff && kb[7] == 0xff && kb[8] == 0 && kb[11] == 0x80 && kb[12] == 0);
         api_size_take(&n);
-        CHECK(!strcmp(n.key, "n_keep") && n.v == 2147483648LL);
+        CHECK(n.key && !strcmp(n.key, "n_keep") && n.v == 2147483648LL);
+        api_size_note_free(&n);
         free(kb);
     }
 }

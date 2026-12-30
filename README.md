@@ -192,12 +192,18 @@ datasets_dir, cache_dir, dataset_cache_mb, dataset_roots, default_save,
 allowed_save, quota_per_user_mb,
 dataset_retention, model_retention, client_model_retention, sweep_s, partial_upload_hours · `[jobs]`
 max_concurrent, queue_size, max_held, max_held_per_user, keep_finished_hours, dir, stop_wait_s,
-resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
+kept_samples, batch_reserve_s, resume_interrupted, gpu_minutes_per_day · `[limits]` max_frame_mb,
 max_message_mb, max_inflight_per_connection, upload_zstd_window_mb,
-max_epochs · `[trace]` enabled,
+max_epochs, max_page, generate_attempts · `[trace]` enabled,
 max_events · `[logging]` level, file, audit_file. Comments start with `#` or
 `;` at the start of a line; after a value only `#` (after a space) starts
 one.
+
+`[limits] max_page`, the most items in one page of a list, is 1000 or more
+(default 1000). Older 2.x clients ask for 1000 items in one request, and
+some of their lists read one page only, so a smaller page would refuse
+them or show them part of a list: the server does not start with a value
+below 1000, and says why.
 
 **Upgrading from the HTTP stage of early development**: its HTTP-only keys
 (`keep_alive_s`, `cors_origins`, `max_json_kb`, `header_timeout_s`,
@@ -496,6 +502,25 @@ B`; a project's trainers delete their own, its owners every one), or for
 `keep_finished_hours` when that is set above 0. A job is `preparing` while it reads its model and data
 (the time so far is in `jobs show`), then `running`; a GPU budget counts
 from there. Predict jobs report rows done, importance jobs passes.
+
+**The jobs folder** holds, for each job, `ID.json` (its record), `ID.events`,
+a predict job's `ID.out.csv`, and while a training job runs `ID.progress`:
+its record as each epoch left it, written without waiting for the disk
+(2.3.0). A clean stop removes `ID.progress`; after a sudden stop (a crash,
+a power cut) the server reads the newer of the two at its next start.
+**Going back to an older server** (2.2, or a 2.3.0-dev one from before
+`ID.progress`): stop this one, then delete the jobs folder's `*.progress`
+files before the older server starts. The folder is `[jobs] dir`, by
+default `jobs` in the state folder: `rm /var/lib/neuromz/jobs/*.progress`
+for the service on Linux, `del "%ProgramData%\NeuroMZ\jobs\*.progress"` on
+Windows.
+An older server never reads them, so nothing is lost but the progress of a
+job running at a sudden stop since its last synced write, which the older
+server cannot see anyway: the job goes on from its checkpoint. Without the
+step, an older server that deletes such a job leaves its `ID.progress`
+behind for good. This server ignores and removes an `ID.progress` that is
+not of the job of its `ID.json`, so one left behind is never read as a later
+job of the same id.
 Jobs on one model run in the order they were submitted: a later one waits
 (`jobs show`: "waiting for j124"), and when an earlier training job fails or is
 cancelled the same owner's later training jobs on that model are cancelled, saying which job (other
@@ -721,8 +746,8 @@ A NeuroMZ 2.2 program (or an older 2.3.0-dev one) keeps some of them in 32
 bits, so the server sends such a size past 2^31 − 1 only to a client whose
 HELLO says `"wide_sizes": true`; to any other, the request that would carry
 one is refused with `payload_too_large` ("the answer's "batch" is
-4294967301, past 2^31-1 (2147483647), which this client cannot read …: it
-needs a newer NeuroMZ (2.3 or later)"), and a subscription or a stream ends
+4294967301, past 2^31-1 (2147483647), which this client cannot read: the
+client's HELLO did not say wide_sizes"), and a subscription or a stream ends
 with it. A request that changes something is refused before it changes
 anything ("… nothing was changed; …"), when it carries such a size itself
 or when its answer would: the server is left as it was. That covers a model's description (`models.list`, `describe`,
@@ -771,6 +796,11 @@ carry 64-bit numbers and say `"wide": true`, for a client with `wide_sizes`.
 * `example_config` — the server reads `dist/server.conf.example` without an
   error (`--print-config --config dist/server.conf.example`); the unit test
   checks that what `--example-config` prints parses and gives the defaults.
+* `tests/downgrade.sh NEW_SERVER OLD_SERVER CLI DIR EXAMPLES` (by hand: it
+  needs an older server) — a job stopped suddenly and cleanly on this
+  server, deleted on an older one: what it leaves in the jobs folder, a
+  later job of the same id read back as itself, and the step above for a
+  downgrade leaving nothing behind.
 
 CI (GitHub Actions) builds with warnings as errors on GCC, Clang and MSVC,
 runs everything under ASan + UBSan on Linux (with a longer fuzz phase and

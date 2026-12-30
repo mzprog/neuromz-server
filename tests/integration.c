@@ -42,6 +42,7 @@ static char g_dir[1024], g_server[1024], g_conf[1024], g_port_file[1100], g_log[
 static int g_port;
 static const char *g_admin = "it-admin-token-0123456789abcdef";
 static const char *g_reader = "it-reader-token-0123456789abcdef";
+static const char *g_long_reader = "it-long-reader-token-0123456789ab"; /* (a reader of a 250-character name) */
 static proc g_proc;
 
 #define CHECK(cond, ...)                                                                                               \
@@ -56,6 +57,8 @@ static proc g_proc;
     } while (0)
 
 static void path_in(char *out, size_t n, const char *name) { plat_join(out, n, g_dir, name); }
+
+static const char *g_extra2; /* a second --set KEY=VALUE for the next starts (NULL: none) */
 
 static int start_server(const char *extra_key, const char *extra_value) {
     char models[1100], sets[1100], tokens[1100];
@@ -116,6 +119,10 @@ static int start_server(const char *extra_key, const char *extra_value) {
         argv[a++] = "--set";
         argv[a++] = kv;
     }
+    if (g_extra2) {
+        argv[a++] = "--set";
+        argv[a++] = g_extra2;
+    }
     argv[a] = NULL;
     {
         char out[1100];
@@ -173,7 +180,7 @@ static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
     if (!e) e = &tmp;
     nmzp_mw_end_map(&r->w);
     nmzp_client_init(&c, "127.0.0.1", g_port, token);
-    snprintf(c.name, sizeof c.name, "server_it");
+    nmzp_client_program(&c, "server_it", NULL);
     c.timeout_ms = 120000;
     rc = nmzp_call(&c, &r->b, v, e);
     nmzp_client_free(&c);
@@ -1732,7 +1739,7 @@ static int call_sized(int wide, req *r, nmzp_val **v, nmzp_error *e) {
     int rc;
     nmzp_mw_end_map(&r->w);
     nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
-    snprintf(c.name, sizeof c.name, "server_it");
+    nmzp_client_program(&c, "server_it", NULL);
     c.timeout_ms = 120000;
     c.wide_sizes_in = wide;
     rc = nmzp_call(&c, &r->b, v, e);
@@ -1746,7 +1753,9 @@ static int wide_refusal(const nmzp_error *e, const char *key, const char *value)
     const char *m = nmzp_error_message(e);
     char want[80];
     snprintf(want, sizeof want, "\"%s\" is %s", key, value);
-    return e->code == NMZP_E_PAYLOAD_TOO_LARGE && m && strstr(m, want) && strstr(m, "wide_sizes") && strstr(m, "2.3");
+    /* (round 5d) it names what the client lacks, not a version: a 2.3.0-dev client may lack it too */
+    return e->code == NMZP_E_PAYLOAD_TOO_LARGE && m && strstr(m, want) &&
+           strstr(m, "the client's HELLO did not say wide_sizes") && !strstr(m, "2.3");
 }
 
 /* the subscription's head (as nmzp_call_events gives it), then it is left */
@@ -2636,6 +2645,53 @@ static void t_generate_stream(void) {
         CHECK(t && strlen(t) == 4 + got.len && !memcmp(t + 4, got.data, got.len), "the streamed text is the whole one's");
     }
     nmzp_val_free(v);
+    { /* (2.3.0's round 5d) any number of stop texts, as the library takes (they were at most 16): 40, the last "dog",
+       * end the text as the two did */
+        int q;
+        begin(&r, "models.generate");
+        nmzp_mw_kstr(&r.w, "name", "it-prose");
+        nmzp_mw_kstr(&r.w, "prime", "the ");
+        nmzp_mw_kint(&r.w, "length", 60);
+        nmzp_mw_kint(&r.w, "seed", 7);
+        nmzp_mw_kfloat(&r.w, "top_p", 0.9);
+        nmzp_mw_kfloat(&r.w, "repetition_penalty", 1.2);
+        nmzp_mw_key(&r.w, "stop");
+        nmzp_mw_arr(&r.w);
+        for (q = 0; q < 39; q++) nmzp_mw_str(&r.w, "zz");
+        nmzp_mw_str(&r.w, "dog");
+        nmzp_mw_end_arr(&r.w);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) == 0, "models.generate with 40 stop texts: %s", nmzp_error_message(&e));
+        {
+            const nmzp_val *tx = nmzp_get(v, "texts");
+            const char *t = tx && tx->n == 1 ? nmzp_str(tx->items[0]) : NULL;
+            CHECK(t && strlen(t) == 4 + got.len && !memcmp(t + 4, got.data, got.len), "40 stop texts end it as the two did");
+        }
+        nmzp_val_free(v);
+    }
+    { /* (2.3.0's round 5d) repetition_penalty: any finite value of 1 or more, as the library takes (at most 100
+       * before): 1000 generates; below 1 is still refused */
+        double pen[2] = {1000, 0.5};
+        int q;
+        for (q = 0; q < 2; q++) {
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "it-prose");
+            nmzp_mw_kstr(&r.w, "prime", "the ");
+            nmzp_mw_kint(&r.w, "length", 20);
+            nmzp_mw_kint(&r.w, "seed", 7);
+            nmzp_mw_kfloat(&r.w, "repetition_penalty", pen[q]);
+            v = NULL;
+            if (!q) {
+                const nmzp_val *tx;
+                CHECK(call(g_admin, &r, &v, &e) == 0 && (tx = nmzp_get(v, "texts")) && tx->n == 1,
+                      "models.generate with repetition_penalty 1000: %s", nmzp_error_message(&e));
+            } else
+                CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_BAD_REQUEST &&
+                          strstr(nmzp_error_message(&e), "repetition_penalty must be a finite number of 1 or more"),
+                      "repetition_penalty 0.5: %s", nmzp_error_message(&e));
+            nmzp_val_free(v);
+        }
+    }
     { /* more texts than max_generate_count (64): refused at once, saying the limit */
         begin(&r, "models.generate");
         nmzp_mw_kstr(&r.w, "name", "it-prose");
@@ -3120,6 +3176,48 @@ static void t_hold_limits(void) {
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
     nmzp_error_clear(&e);
+}
+
+/* (2.3.0) [jobs] batch_reserve_s: how long an announced batch keeps its room (it was 10 minutes, fixed). With 1 s, a
+ * second batch that does not fit beside the first's room fits once that second has passed */
+static void t_batch_reserve(void) {
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    char first[24] = "", second[24] = "";
+    req r;
+    int k;
+    proc_stop(&g_proc);
+    g_extra2 = "jobs.batch_reserve_s=1";
+    CHECK(start_server("jobs.max_held_per_user", "1") == 0, "the server starts with batch_reserve_s 1, max_held_per_user 1");
+    g_extra2 = NULL;
+    set_user_queue("2");
+    for (k = 0; k < 3; k++) { /* a batch of 3 (2 queued, 1 held fit), one more at once (refused), one after 1.5 s */
+        if (k == 2) nmzp_sleep_ms(1500);
+        begin(&r, "batches.create");
+        nmzp_mw_kstr(&r.w, "label", "it-reserve");
+        nmzp_mw_kint(&r.w, "jobs", 3);
+        v = NULL;
+        if (k == 1) {
+            CHECK(call(g_admin, &r, &v, &e) != 0 && !strcmp(e.name, "queue_full"),
+                  "a second batch of 3 at once: its room is the first's (%s)", e.name);
+        } else {
+            CHECK(call(g_admin, &r, &v, &e) == 0, "a batch of 3 %s: made (%s)", k ? "after 1.5 s" : "",
+                  nmzp_error_message(&e));
+            snprintf(k ? second : first, sizeof first, "%s",
+                     nmzp_get_str(nmzp_get(v, "batch"), "id") ? nmzp_get_str(nmzp_get(v, "batch"), "id") : "");
+        }
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+    }
+    for (k = 0; k < 2; k++) {
+        begin(&r, "batches.delete");
+        nmzp_mw_kstr(&r.w, "id", k ? second : first);
+        if ((k ? second : first)[0]) result(g_admin, &r);
+        else nmzp_buf_free(&r.b);
+    }
+    set_user_queue(NULL);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
 }
 
 /* held jobs move into the queue as soon as a restart has restored it, when the restart left room
@@ -3874,6 +3972,38 @@ static void t_plans(void) {
               "backward passes over 50 rows (5 updates; %lld steps)", b, a, steps_of("it-plan"));
     }
     nmzp_val_free(v);
+    v = NULL;
+    { /* (2.3.0's round 5d) a plan's header rule reads a field of any length, as the library's: a first row whose
+       * first field is a number of 80 characters is data (it was taken for a header: 99 rows, not 100) */
+        char big[100 * 90 + 32], num[96];
+        long long rows = 0;
+        size_t q = 0;
+        memset(num, '0', 80);
+        num[0] = '0', num[1] = '.', num[79] = '1', num[80] = '\0';
+        q += (size_t)snprintf(big + q, sizeof big - q, "%s,1,0\n", num);
+        for (k = 1; k < 100; k++) q += (size_t)snprintf(big + q, sizeof big - q, "%d,%d,%d\n", k & 1, (k >> 1) & 1, k & 1);
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-plan-long", "csv", big, q, NULL), "ok"), "upload it-plan-long");
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-plan");
+        nmzp_mw_kstr(&r.w, "dataset", "it-plan-long");
+        nmzp_mw_kbool(&r.w, "split", 1);
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_str(&r.w, "--epochs");
+        nmzp_mw_str(&r.w, "1");
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_admin, &r, &v, &e) == 0 &&
+                  nmzp_get_int(nmzp_at(nmzp_get(nmzp_get(v, "plan"), "datasets"), 0), "rows", &rows) && rows == 100,
+              "a first row with a number of 80 characters is data: %lld rows (%s)", rows, nmzp_error_message(&e));
+        if (nmzp_get_str(nmzp_get(v, "plan"), "batch")) {
+            begin(&r, "batches.cancel");
+            nmzp_mw_kstr(&r.w, "id", nmzp_get_str(nmzp_get(v, "plan"), "batch"));
+            result(g_admin, &r);
+        }
+        jobs = nmzp_get(v, "jobs");
+        for (k = 0; jobs && k < (int)jobs->n; k++) nmzp_val_free(job_end(str_or(nmzp_at(jobs, (size_t)k), "id", "")));
+        nmzp_val_free(v);
+    }
     nmzp_error_clear(&e);
 }
 
@@ -4351,6 +4481,86 @@ static void t_epoch_sync(void) {
     }
 }
 
+/* (2.3.0) an ID.progress of another job of the same id (an older server deleted that job and left the file; the id
+ * was given again once every job was gone) is never read as this job: an existing job's is ignored and removed at
+ * the start, and a new job of that id removes it before its first ID.json. Before, the newer "writes" won: after a
+ * restart, the new job read back as the deleted one (another model, another state) */
+static void stale_progress(const char *id, long long seq) {
+    char jobs[1100], path[1200], name[64], text[600];
+    path_in(jobs, sizeof jobs, "jobs");
+    snprintf(name, sizeof name, "%s.progress", id);
+    plat_join(path, sizeof path, jobs, name);
+    snprintf(text, sizeof text,
+             "{\"id\": \"%s\", \"writes\": 1000000, \"type\": \"train\", \"seq\": %lld, \"project\": \"\", "
+             "\"owner\": \"admin\", \"model\": \"it-stale-ghost\", \"dataset\": \"it-stale-ghost\", \"state\": "
+             "\"running\", \"created\": 1000, \"epoch\": 7, \"epochs\": 9}\n",
+             id, seq);
+    CHECK(plat_write_file(path, text, strlen(text)) == 0, "a stale %s of another job", name);
+}
+
+static int progress_file_there(const char *id) {
+    char jobs[1100], path[1200], name[64];
+    path_in(jobs, sizeof jobs, "jobs");
+    snprintf(name, sizeof name, "%s.progress", id);
+    plat_join(path, sizeof path, jobs, name);
+    return plat_file_size(path) >= 0;
+}
+
+static void t_stale_progress(void) {
+    const char *csv = "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
+    char a[24] = "", b[24] = "", next[24];
+    long long seq;
+    nmzp_val *v;
+    req r;
+    CHECK(cancel_unended() == 0, "no job of an earlier test runs beside it");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-stale", "csv", csv, strlen(csv), NULL), "ok"), "upload it-stale");
+    make_xor("it-stale", NULL);
+    submit("it-stale", "it-stale", 3, 0, "cpu", a, sizeof a);
+    v = job_end(a);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "job %s succeeded", a);
+    nmzp_val_free(v);
+    seq = atoll(a + 1);
+    snprintf(next, sizeof next, "j%lld", seq + 1); /* (a is the newest: the next job after a restart is this) */
+    proc_stop(&g_proc);
+    stale_progress(a, seq);
+    stale_progress(next, seq + 1);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts with the stale files");
+    v = get("jobs.status", "id", a);
+    CHECK(v && !strcmp(str_or(v, "model", ""), "it-stale") && !strcmp(str_or(v, "state", ""), "succeeded"),
+          "%s reads back as itself (%s, %s), not as the stale file's job", a, v ? str_or(v, "model", "?") : "gone",
+          v ? str_or(v, "state", "?") : "");
+    nmzp_val_free(v);
+    CHECK(!progress_file_there(a), "%s.progress of another job is removed at the start", a);
+    proc_stop(&g_proc);
+    plat_setenv("NMZS_TEST_FAIL", "train_batch:1"); /* (a job that ends before it writes its own progress) */
+    CHECK(start_server(NULL, NULL) == 0, "the server starts, to fail the next job at its first mini-batch");
+    plat_setenv("NMZS_TEST_FAIL", "");
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "it-stale");
+    nmzp_mw_kstr(&r.w, "dataset", "it-stale");
+    nmzp_mw_kstr(&r.w, "device", "cpu");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, b, sizeof b, "a new job of the stale file's id");
+    CHECK(!strcmp(b, next), "the new job has the stale file's id: %s (%s)", b, next);
+    v = job_end(b);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "failed"), "%s failed before its own progress", b);
+    nmzp_val_free(v);
+    CHECK(!progress_file_there(next), "the new job removed %s.progress", next);
+    stale_progress(next, seq + 1); /* again, as if a crash came between the two: the start ignores it */
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    v = get("jobs.status", "id", next);
+    CHECK(v && !strcmp(str_or(v, "model", ""), "it-stale") && !strcmp(str_or(v, "state", ""), "failed"),
+          "after a restart, %s reads back as itself (%s, %s)", next, v ? str_or(v, "model", "?") : "gone",
+          v ? str_or(v, "state", "?") : "");
+    nmzp_val_free(v);
+    CHECK(!progress_file_there(next), "and the stale %s.progress is gone", next);
+}
+
 /* (2.3.0) no-fixed-limits: a HELLO's client name and version of any length (they were at most 64 and 32 bytes),
  * logged whole; the rest (tags, validations, an import's files, names) is the conformance suite's */
 static void t_no_fixed_limits(void) {
@@ -4364,6 +4574,21 @@ static void t_no_fixed_limits(void) {
     CHECK(welcome[0] && health[0], "a HELLO with a client name of 300 bytes and a version of 200: welcomed (%s, %s)",
           welcome[0] ? welcome : "no WELCOME", health[0] ? health : "no answer");
     CHECK(log_has(client, version), "the log names the client and its version whole");
+    { /* (2.3.0) what a user may not do, with a name of 250 characters: the message whole (it was cut at 299 bytes) */
+        req r;
+        nmzp_val *v = NULL;
+        nmzp_error e = {0};
+        char want[400];
+        memset(want, 'r', 250);
+        snprintf(want + 250, sizeof want - 250, " may not do jobs.train (needs train)");
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "it-none");
+        nmzp_mw_kstr(&r.w, "dataset", "it-none");
+        CHECK(call(g_long_reader, &r, &v, &e) != 0 && !strcmp(e.name, "forbidden") && !strcmp(nmzp_error_message(&e), want),
+              "a reader of a 250-character name: forbidden, the message whole (%zu bytes)", strlen(nmzp_error_message(&e)));
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+    }
 }
 
 static void t_structure(void) {
@@ -5136,7 +5361,7 @@ static void t_gpu_chat(void) {
         long long reused = -1, cached = -1, reused2 = -1, cached2 = -1;
         double mb[4] = {-1, -1, -1, -1}; /* the library's GPU memory: opened, after each turn, closed */
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
-        snprintf(c.name, sizeof c.name, "server_it");
+        nmzp_client_program(&c, "server_it", NULL);
         c.timeout_ms = 120000;
         begin(&r, "chat.open");
         nmzp_mw_kstr(&r.w, "name", "it-chat");
@@ -5191,7 +5416,7 @@ static void t_gpu_chat(void) {
         nmzp_error e = {0};
         int k;
         nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
-        snprintf(c.name, sizeof c.name, "server_it");
+        nmzp_client_program(&c, "server_it", NULL);
         begin(&r, "chat.open");
         nmzp_mw_kstr(&r.w, "name", "it-chat");
         nmzp_mw_kstr(&r.w, "device", "cuda");
@@ -5902,6 +6127,69 @@ static void t_text_rows(void) {
             nmzp_val_free(v);
         }
     }
+    { /* (2.3.0) [jobs] kept_samples: the newest 10 of 12 sample texts by default; every one with 0 (it was 10, fixed).
+       * [limits] generate_attempts (it was 50, fixed): distinct items of a names model, with 1 try an item at most */
+        int pass;
+        for (pass = 0; pass < 2; pass++) {
+            const nmzp_val *tx;
+            if (pass) {
+                proc_stop(&g_proc);
+                g_extra2 = "limits.generate_attempts=1";
+                CHECK(start_server("jobs.kept_samples", "0") == 0, "the server starts with kept_samples 0, generate_attempts 1");
+                g_extra2 = NULL;
+            } else {
+                static const char *const layers[] = {"16", "16:embed", "16:heads=2", "12:out", NULL};
+                /* (11 letters and the line's end; 24 short lines: a model of items, one a line) */
+                char names[200];
+                size_t nn = 0;
+                int q;
+                for (q = 0; q < 4; q++) nn += (size_t)snprintf(names + nn, sizeof names - nn, "anna\nbob\ncarla\ndan\nelin\nfrode\n");
+                CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-items5", "text", names, nn, NULL), "ok"),
+                      "upload it-items5");
+                begin(&r, "models.create");
+                nmzp_mw_kstr(&r.w, "name", "it-items5");
+                text_layers(&r, layers);
+                nmzp_mw_kstr(&r.w, "dataset", "it-items5");
+                nmzp_mw_kbool(&r.w, "overwrite", 1);
+                CHECK(call(g_admin, &r, &v, &e) == 0, "a names model: %s", nmzp_error_message(&e));
+                nmzp_val_free(v);
+                v = NULL;
+            }
+            {
+                long long att = -1;
+                begin(&r, "models.generate");
+                nmzp_mw_kstr(&r.w, "name", "it-items5");
+                nmzp_mw_kint(&r.w, "count", 5);
+                nmzp_mw_kint(&r.w, "length", 8);
+                CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_int(v, "attempts", &att) && att >= 1 &&
+                          (pass ? att <= 5 : att <= 250) && nmzp_get(v, "items") && nmzp_get(v, "items")->n <= (size_t)att,
+                      "5 names with generate_attempts %s: %lld attempts (%s)", pass ? "1" : "50", att, nmzp_error_message(&e));
+                nmzp_val_free(v);
+                v = NULL;
+            }
+            begin(&r, "jobs.train");
+            nmzp_mw_kstr(&r.w, "model", "it-rows");
+            nmzp_mw_kstr(&r.w, "dataset", "it-rows");
+            nmzp_mw_kstr(&r.w, "sample", "hi");
+            nmzp_mw_kint(&r.w, "sample_length", 4);
+            nmzp_mw_key(&r.w, "options");
+            nmzp_mw_map(&r.w);
+            nmzp_mw_kint(&r.w, "epochs", 12);
+            nmzp_mw_kint(&r.w, "target_loss", 0); /* (12 whole epochs: it does not stop early) */
+            nmzp_mw_kfloat(&r.w, "val", 0.4);    /* (5 rows: 3 to train on, 2 to validate) */
+            nmzp_mw_end_map(&r.w);
+            submit_req(&r, id, sizeof id, "12 epochs with a sample each");
+            v = job_end(id);
+            tx = nmzp_get(nmzp_get(v, "sample"), "texts");
+            CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && tx && tx->n == (pass ? 12u : 10u),
+                  "12 epochs with kept_samples %s: %zu texts kept (%s)", pass ? "0" : "10 (the default)", tx ? tx->n : 0,
+                  str_or(v, "state", "?"));
+            nmzp_val_free(v);
+            v = NULL;
+        }
+        proc_stop(&g_proc);
+        CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+    }
     { /* an image model: images kept by hash (checked), its CSV naming them, training and generate with an image */
         static const unsigned char red[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x78, 0x26, 0x27, 0x07, 0x44, 0x0c, 0x10, 0x40, 0x1c, 0x07, 0x00, 0x0d, 0x53, 0x09, 0x11, 0x1e, 0x53, 0x7f, 0x5d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
         static const unsigned char blue[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x13, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x03, 0x39, 0xb9, 0x67, 0x40, 0xc4, 0x40, 0x1c, 0x07, 0x00, 0xca, 0x64, 0x09, 0x11, 0x10, 0xc9, 0x71, 0x95, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
@@ -5947,6 +6235,65 @@ static void t_text_rows(void) {
             nmzp_client_free(&c);
             nmzp_buf_free(&r.b);
             nmzp_val_free(v);
+        }
+        { /* (2.3.0) any number of images and any size a call: they were at most 10 000 and 256 MiB. 10 001 hashes
+           * (missing: all but the two), an upload of the red one 10 001 times, then one image of 257 MiB */
+            const size_t many = 10001, big = (size_t)257 << 20;
+            unsigned char *bytes = malloc(many * sizeof red > big ? many * sizeof red : big);
+            char fake[65], bighex[65], path[1200];
+            long long stored = 0;
+            const nmzp_val *m = NULL;
+            for (k = 0; k < 3 && bytes; k++) {
+                size_t n = k == 2 ? 1 : many;
+                begin(&r, k == 0 ? "images.missing" : "images.upload");
+                nmzp_mw_key(&r.w, "hashes");
+                nmzp_mw_arr(&r.w);
+                if (k == 2) {
+                    memcpy(bytes, red, 8); /* a PNG's signature, then anything: the server checks its hash */
+                    for (i = 8; i < big; i++) bytes[i] = (unsigned char)(i * 2654435761u >> 24);
+                    nmzp_sha256_hex(bytes, big, bighex);
+                    nmzp_mw_str(&r.w, bighex);
+                } else {
+                    for (i = 0; i < n; i++) {
+                        if (k == 0 && i >= 2) snprintf(fake, sizeof fake, "%064zx", i);
+                        nmzp_mw_str(&r.w, k == 0 && i >= 2 ? fake : hex[k == 0 ? i : 0]);
+                    }
+                }
+                nmzp_mw_end_arr(&r.w);
+                if (k) {
+                    nmzp_mw_key(&r.w, "sizes");
+                    nmzp_mw_arr(&r.w);
+                    for (i = 0; i < n; i++) nmzp_mw_int(&r.w, k == 2 ? (long long)big : (long long)sizeof red);
+                    nmzp_mw_end_arr(&r.w);
+                    nmzp_mw_kint(&r.w, "size", k == 2 ? (long long)big : (long long)(n * sizeof red));
+                    if (k == 1)
+                        for (i = 0; i < n; i++) memcpy(bytes + i * sizeof red, red, sizeof red);
+                }
+                nmzp_mw_end_map(&r.w);
+                v = NULL;
+                nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+                if (k == 0)
+                    CHECK(nmzp_call(&c, &r.b, &v, &e) == 0 && (m = nmzp_get(v, "missing")) && m->n == many - 2,
+                          "images.missing of 10 001 hashes: %zu missing (%s)", m ? m->n : 0, nmzp_error_message(&e));
+                else
+                    CHECK(nmzp_call_upload_mem(&c, &r.b, bytes, k == 2 ? big : n * sizeof red, &v, &e) == 0 &&
+                              nmzp_get_int(v, "stored", &stored) && stored == (long long)n,
+                          "images.upload of %s: stored %lld (%s)", k == 2 ? "one image of 257 MiB" : "10 001 images",
+                          stored, nmzp_error_message(&e));
+                nmzp_client_free(&c);
+                nmzp_buf_free(&r.b);
+                nmzp_val_free(v);
+                nmzp_error_clear(&e);
+            }
+            free(bytes);
+            snprintf(fake, sizeof fake, "%.64s", bighex);
+            snprintf(path, sizeof path, "datasets/.images/%s.png", fake);
+            {
+                char full[1300];
+                path_in(full, sizeof full, path);
+                CHECK(plat_file_size(full) == (long long)big, "the image of 257 MiB is stored whole");
+                plat_remove(full); /* (the test's folder keeps no 257 MiB) */
+            }
         }
         snprintf(csv, sizeof csv, "image,text\n");
         for (i = 0; i < 20; i++)
@@ -6088,6 +6435,26 @@ static void t_text_rows(void) {
                   "generate on the image-output model: a PNG (%s)", nmzp_error_message(&e));
         }
         nmzp_val_free(v);
+        begin(&r, "models.test"); /* (2.3.0's round 5d) noise past the old 255: any finite sigma above 0 */
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kfloat(&r.w, "noise", 1000);
+        v = NULL;
+        {
+            double ps = 0, ips = 0;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_num(v, "psnr", &ps) && nmzp_get_num(v, "input_psnr", &ips) &&
+                      ips < 15,
+                  "models.test with noise 1000: the noisy input's PSNR %.2f dB (%s)", ips, nmzp_error_message(&e));
+        }
+        nmzp_val_free(v);
+        begin(&r, "models.test"); /* noise 0 is still refused */
+        nmzp_mw_kstr(&r.w, "name", "it-den");
+        nmzp_mw_kstr(&r.w, "dataset", "it-caps");
+        nmzp_mw_kfloat(&r.w, "noise", 0);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_BAD_REQUEST && strstr(nmzp_error_message(&e), "a finite number above 0"),
+              "noise 0: %s", nmzp_error_message(&e));
+        nmzp_val_free(v);
         begin(&r, "models.test"); /* noise for a model without an image output */
         nmzp_mw_kstr(&r.w, "name", "it-join");
         nmzp_mw_kstr(&r.w, "dataset", "it-caps");
@@ -6183,6 +6550,25 @@ static void t_text_rows(void) {
                 nmzp_val_free(v);
             }
         }
+        begin(&r, "models.generate"); /* (2.3.0's round 5d) guidance past the old 100: any finite value of 0 or more */
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_kstr(&r.w, "prime", "red");
+        nmzp_mw_kint(&r.w, "steps", 5);
+        nmzp_mw_kfloat(&r.w, "guidance", 250);
+        v = NULL;
+        {
+            const nmzp_val *im;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && (im = nmzp_get(v, "images")) && im->n >= 1,
+                  "generate on the diffusion model with guidance 250 (%s)", nmzp_error_message(&e));
+        }
+        nmzp_val_free(v);
+        begin(&r, "models.generate"); /* below 0 is still refused */
+        nmzp_mw_kstr(&r.w, "name", "it-dif");
+        nmzp_mw_kfloat(&r.w, "guidance", -1);
+        v = NULL;
+        CHECK(call(g_admin, &r, &v, &e) != 0 && e.code == NMZP_E_BAD_REQUEST && strstr(nmzp_error_message(&e), "guidance is a finite number"),
+              "guidance -1: %s", nmzp_error_message(&e));
+        nmzp_val_free(v);
         begin(&r, "models.generate"); /* steps beyond the model's timesteps */
         nmzp_mw_kstr(&r.w, "name", "it-dif");
         nmzp_mw_kint(&r.w, "steps", 5000);
@@ -6396,10 +6782,13 @@ int main(int argc, char **argv) {
     path_in(g_log, sizeof g_log, "server.log");
     path_in(tokens, sizeof tokens, "tokens.conf");
     {
-        char text[600], h1[65];
+        char text[900], h1[65], longname[251];
         char models[1100], sets[1100];
+        memset(longname, 'r', 250);
+        longname[250] = '\0';
         nmzp_sha256_hex(g_admin, strlen(g_admin), h1);
-        snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n", h1, g_reader);
+        snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n%s read %s\n", h1,
+                 g_reader, longname, g_long_reader);
         plat_write_file(tokens, text, strlen(text));
         /* a fresh start: no models, datasets or jobs from an earlier run (every start reads the jobs folder: a
          * day of runs left 765 jobs there, and a job running when the last run's server stopped) */
@@ -6456,10 +6845,11 @@ int main(int argc, char **argv) {
         if (!strcmp(only, "crash_resume")) t_crash_resume();
         else if (!strcmp(only, "rename_newest")) t_rename_newest();
         else if (!strcmp(only, "epoch_sync")) t_epoch_sync();
+        else if (!strcmp(only, "stale_progress")) t_stale_progress();
         else if (!strcmp(only, "no_fixed_limits")) t_no_fixed_limits();
         else if (!strcmp(only, "wide_sizes")) setup_xor(), t_wide_sizes();
         else if (!strcmp(only, "memory_plan")) t_memory_plan();
-        else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, no_fixed_limits, wide_sizes or memory_plan "
+        else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes or memory_plan "
                      "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
@@ -6525,6 +6915,7 @@ int main(int argc, char **argv) {
     t_held();
     t_held_restart();
     t_hold_limits();
+    t_batch_reserve();
     t_stop_preparing();
     t_cpu_threads();
     t_memory_cap();
@@ -6539,6 +6930,7 @@ int main(int argc, char **argv) {
     t_train_resume();
     t_crash_resume();
     t_epoch_sync();
+    t_stale_progress();
     t_no_fixed_limits();
     t_model_ops();
     t_token_model();
