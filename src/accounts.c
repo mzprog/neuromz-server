@@ -20,7 +20,7 @@
 #include "server.h"
 
 typedef struct a_user {
-    char name[65], default_project[65];
+    char name[NAME_N], default_project[NAME_N];
     int admin, has_pw;
     unsigned char salt[16], stored_key[32], server_key[32];
     unsigned long iterations;
@@ -28,19 +28,20 @@ typedef struct a_user {
 } a_user;
 
 typedef struct a_token {
-    char user[65], name[65];
+    char user[NAME_N];
+    char *name; /* (2.3.0) any length, in memory of its own: it was at most 64 */
     unsigned perms;
     unsigned char key[32], kid[8];
     long long created, expires, last_used;
 } a_token;
 
 typedef struct a_member {
-    char user[65];
+    char user[NAME_N];
     int role;
 } a_member;
 
 typedef struct a_project {
-    char name[65], owner[65];
+    char name[NAME_N], owner[NAME_N];
     long long created;
     a_member *members;
     int n_members;
@@ -48,11 +49,16 @@ typedef struct a_project {
 } a_project;
 
 typedef struct a_uset { /* a user's settings (any name: tokens-mode users have no account) */
-    char name[65];
+    char name[NAME_N];
     char set[SET_N][64];
 } a_uset;
 
 static plat_mutex g_mu = PLAT_MUTEX_INIT;
+
+static char *dup_str(const char *s) { /* malloc'd copy, NULL when out of memory */
+    char *d = malloc(strlen(s) + 1);
+    return d ? strcpy(d, s) : NULL;
+}
 static a_user *g_users;
 static int g_nu;
 static a_token *g_tokens;
@@ -290,11 +296,11 @@ static int load(char *err, size_t errn) {
             double d;
             int b = 0;
             memset(&u, 0, sizeof u);
-            if (!nmzp_json_get_str(o, "name") || !nmzp_name_valid(nmzp_json_get_str(o, "name"))) continue;
+            if (!nmzp_json_get_str(o, "name") || !name_valid(nmzp_json_get_str(o, "name"))) continue;
             snprintf(u.name, sizeof u.name, "%s", nmzp_json_get_str(o, "name"));
             if (nmzp_json_get_bool(o, "admin", &b)) u.admin = b;
             if (nmzp_json_get_num(o, "created", &d)) u.created = (long long)d;
-            snprintf(u.default_project, sizeof u.default_project, "%.64s",
+            snprintf(u.default_project, sizeof u.default_project, "%s",
                      nmzp_json_get_str(o, "default_project") ? nmzp_json_get_str(o, "default_project") : "");
             if (!unhex_into(nmzp_json_get_str(o, "salt"), u.salt, 16) && nmzp_json_get_num(o, "iterations", &d) &&
                 !unhex_into(nmzp_json_get_str(o, "stored_key"), u.stored_key, 32) &&
@@ -314,13 +320,14 @@ static int load(char *err, size_t errn) {
                 unhex_into(nmzp_json_get_str(o, "key"), t.key, 32) || !nmzp_json_get_str(o, "scope") ||
                 auth_parse_perms(nmzp_json_get_str(o, "scope"), &t.perms))
                 continue;
-            snprintf(t.user, sizeof t.user, "%.64s", nmzp_json_get_str(o, "user"));
-            snprintf(t.name, sizeof t.name, "%.64s", nmzp_json_get_str(o, "name"));
+            snprintf(t.user, sizeof t.user, "%s", nmzp_json_get_str(o, "user"));
+            if (!(t.name = dup_str(nmzp_json_get_str(o, "name")))) continue;
             if (nmzp_json_get_num(o, "created", &d)) t.created = (long long)d;
             if (nmzp_json_get_num(o, "expires", &d)) t.expires = (long long)d;
             if (nmzp_json_get_num(o, "last_used", &d)) t.last_used = (long long)d;
             nmzp_auth_key_id(t.key, t.kid);
             if (GROW(g_tokens, g_nt, 1)) g_tokens[g_nt++] = t;
+            else free(t.name);
         }
     if ((a = nmzp_json_get(root, "projects")) && a->type == NMZP_JSON_ARRAY)
         for (i = 0; i < a->n; i++) {
@@ -328,16 +335,16 @@ static int load(char *err, size_t errn) {
             a_project p;
             double d;
             memset(&p, 0, sizeof p);
-            if (!nmzp_json_get_str(o, "name") || !nmzp_name_valid(nmzp_json_get_str(o, "name"))) continue;
+            if (!nmzp_json_get_str(o, "name") || !name_valid(nmzp_json_get_str(o, "name"))) continue;
             snprintf(p.name, sizeof p.name, "%s", nmzp_json_get_str(o, "name"));
-            snprintf(p.owner, sizeof p.owner, "%.64s", nmzp_json_get_str(o, "owner") ? nmzp_json_get_str(o, "owner") : "");
+            snprintf(p.owner, sizeof p.owner, "%s", nmzp_json_get_str(o, "owner") ? nmzp_json_get_str(o, "owner") : "");
             if (nmzp_json_get_num(o, "created", &d)) p.created = (long long)d;
             if ((m = nmzp_json_get(o, "members")) && m->type == NMZP_JSON_ARRAY && m->n)
                 for (j = 0; j < m->n; j++) {
                     const char *mu = nmzp_json_get_str(m->items[j], "user");
                     int role = role_parse(nmzp_json_get_str(m->items[j], "role"));
                     if (!mu || !role || !GROW(p.members, p.n_members, 1)) continue;
-                    snprintf(p.members[p.n_members].user, 65, "%.64s", mu);
+                    snprintf(p.members[p.n_members].user, NAME_N, "%s", mu);
                     p.members[p.n_members++].role = role;
                 }
             settings_read(nmzp_json_get(o, "settings"), p.set);
@@ -379,7 +386,7 @@ static int set_member(a_project *p, const char *who, int role) { /* lock held */
         return 0;
     }
     if (!GROW(p->members, p->n_members, 1)) return -1;
-    snprintf(p->members[p->n_members].user, 65, "%s", who);
+    snprintf(p->members[p->n_members].user, NAME_N, "%s", who);
     p->members[p->n_members++].role = role;
     return 0;
 }
@@ -387,9 +394,15 @@ static int set_member(a_project *p, const char *who, int role) { /* lock held */
 /* a free project name for a user's own project: NAME, NAME-2, ... (lock held); NAME cut to 52 bytes leaves room for
    any "-K" in the 64 */
 static void free_project_name(const char *base, char *out, size_t n) {
-    int k;
+    int k, room = store_name_room('p');
     snprintf(out, n, "%s", base);
-    for (k = 2; find_project(out) && k < INT_MAX; k++) snprintf(out, n, "%.52s-%d", base, k); /* (2.3.0: past 999 too) */
+    for (k = 2; find_project(out) && k < INT_MAX; k++) { /* (2.3.0: past 999 too) */
+        char suffix[16];
+        int keep;
+        snprintf(suffix, sizeof suffix, "-%d", k);
+        keep = room - (int)strlen(suffix); /* (2.3.0) the name cut only as far as its folder needs: it was cut at 52 */
+        snprintf(out, n, "%.*s%s", keep > 1 ? keep : 1, base, suffix);
+    }
 }
 
 /* ------------------------------------------------------------ start */
@@ -400,13 +413,13 @@ static void import_tokens(void) { /* lock held */
     int i, n = auth_count(), changed = 0;
     a_project *def = find_project(DEFAULT_PROJECT);
     for (i = 0; i < n; i++) {
-        char name[65];
+        char name[NAME_N];
         unsigned perms;
         unsigned char key[32];
         int k, done = 0;
         if (auth_entry(i, name, sizeof name, &perms, key)) continue;
         for (k = 0; k < g_nimp; k++) done |= !strcmp(g_imported[k], name);
-        if (done || !nmzp_name_valid(name)) continue;
+        if (done || !name_valid(name)) continue;
         if (!find_user(name) && GROW(g_users, g_nu, 1)) {
             a_user *u = &g_users[g_nu++];
             memset(u, 0, sizeof *u);
@@ -416,10 +429,10 @@ static void import_tokens(void) { /* lock held */
             snprintf(u->default_project, sizeof u->default_project, "%s", DEFAULT_PROJECT);
         }
         if (GROW(g_tokens, g_nt, 1)) {
-            a_token *t = &g_tokens[g_nt++];
+            a_token *t = &g_tokens[g_nt];
             memset(t, 0, sizeof *t);
             snprintf(t->user, sizeof t->user, "%s", name);
-            snprintf(t->name, sizeof t->name, "imported");
+            if ((t->name = dup_str("imported")) != NULL) g_nt++;
             t->perms = perms;
             memcpy(t->key, key, 32);
             nmzp_auth_key_id(t->key, t->kid);
@@ -507,6 +520,7 @@ void accounts_shutdown(void) {
     plat_lock(&g_mu);
     for (i = 0; i < g_np; i++) free(g_projects[i].members);
     for (i = 0; i < g_nimp; i++) free(g_imported[i]);
+    for (i = 0; i < g_nt; i++) free(g_tokens[i].name);
     free(g_projects);
     free(g_users);
     free(g_tokens);
@@ -528,8 +542,16 @@ int accounts_create_admin(const char *name, const char *password, char *err, siz
     a_user *u;
     int r, created = 0;
     if (!nmzp_name_valid(name)) {
-        snprintf(err, errn, "'%s' is not a valid user name (1-64 of A-Z a-z 0-9 . _ -, PROTOCOL §1)", name);
+        snprintf(err, errn, "'%s' is not a valid user name (A-Z a-z 0-9 . _ -, PROTOCOL §1)", name);
         return -1;
+    }
+    { /* (2.3.0) any length the file system takes for their project's folder: it was 64 */
+        api_error le = {0};
+        if (store_name_check("user", name, &le)) {
+            snprintf(err, errn, "%s", api_error_text(&le));
+            api_error_clear(&le);
+            return -1;
+        }
     }
     if (strlen(password) < 8) {
         snprintf(err, errn, "the password needs at least 8 characters");
@@ -576,7 +598,7 @@ int accounts_create_admin(const char *name, const char *password, char *err, siz
     }
     if (!find_project(DEFAULT_PROJECT)) add_project(DEFAULT_PROJECT, name);
     if (!find_project(DEFAULT_PROJECT)->owner[0]) {
-        snprintf(find_project(DEFAULT_PROJECT)->owner, 65, "%s", name);
+        snprintf(find_project(DEFAULT_PROJECT)->owner, NAME_N, "%s", name);
         set_member(find_project(DEFAULT_PROJECT), name, ROLE_OWNER);
     }
     if (!u->default_project[0]) { /* an admin works in "default" unless told otherwise */
@@ -619,13 +641,33 @@ void accounts_challenge(const char *name, unsigned char salt[16], unsigned long 
     plat_unlock(&g_mu);
 }
 
+/* (2.3.0) a session's token name (user.token), kept for the process's life: a session's user is copied into its
+ * requests and jobs, so the name outlives the token's record (a token deleted while its session lasts) */
+static const char *token_name(const char *name) {
+    static plat_mutex mu = PLAT_MUTEX_INIT;
+    static char **names;
+    static size_t n;
+    const char *r = NULL;
+    size_t i;
+    plat_lock(&mu);
+    for (i = 0; i < n && !r; i++)
+        if (!strcmp(names[i], name)) r = names[i];
+    if (!r) {
+        char **nn = realloc(names, (n + 1) * sizeof *nn);
+        if (nn && (nn[n] = dup_str(name)) != NULL) r = nn[n++];
+        if (nn) names = nn;
+    }
+    plat_unlock(&mu);
+    return r;
+}
+
 static void fill_user(const a_user *a, unsigned perms, const char *via, const char *token, user *u) {
     memset(u, 0, sizeof *u);
     snprintf(u->name, sizeof u->name, "%s", a->name);
     u->perms = perms & (a->admin ? (PERM_READ | PERM_TRAIN | PERM_ADMIN) : (PERM_READ | PERM_TRAIN));
     if (!u->perms) u->perms = PERM_READ;
     snprintf(u->via, sizeof u->via, "%s", via);
-    snprintf(u->token, sizeof u->token, "%s", token ? token : "");
+    u->token = token ? token_name(token) : NULL;
     snprintf(u->project, sizeof u->project, "%s", a->default_project[0] ? a->default_project : DEFAULT_PROJECT);
 }
 
@@ -687,7 +729,7 @@ int accounts_check_token(const unsigned char key_id[8], const unsigned char ns[3
 /* --------------------------------------------------- failures, locks */
 
 struct fail_rec {
-    char key[96]; /* "u:" or "ip:" and a valid name (at most 64) or an address (at most 63) */
+    char key[NAME_X]; /* "u:" or "ip:" and a valid name (it fits NAME_N) or an address (at most 63) */
     int count, lockouts;
     long long first, until, last;
 };
@@ -709,8 +751,8 @@ static fail_rec *fail_find(const char *key, int create) { /* g_fail_mu held */
     return &g_fail[oldest];
 }
 
-int accounts_locked(const char *name, const char *ip, long *retry_after) {
-    char k[96];
+int accounts_locked(const char *name, const char *ip, int64_t *retry_after) {
+    char k[NAME_X];
     long long now = nmzp_now(), until = 0;
     fail_rec *f;
     plat_lock(&g_fail_mu);
@@ -721,7 +763,7 @@ int accounts_locked(const char *name, const char *ip, long *retry_after) {
     snprintf(k, sizeof k, "ip:%.80s", ip ? ip : "");
     if ((f = fail_find(k, 0)) && f->until > now && f->until > until) until = f->until;
     plat_unlock(&g_fail_mu);
-    if (retry_after) *retry_after = until > now ? (long)(until - now) : 0;
+    if (retry_after) *retry_after = until > now ? (int64_t)(until - now) : 0;
     return until > now;
 }
 
@@ -747,7 +789,7 @@ static void fail_one(const char *key, int max) { /* g_fail_mu held */
 }
 
 void accounts_failed(const char *name, const char *ip) {
-    char k[96];
+    char k[NAME_X];
     plat_lock(&g_fail_mu);
     if (name && *name) {
         snprintf(k, sizeof k, "u:%.80s", name);
@@ -759,7 +801,7 @@ void accounts_failed(const char *name, const char *ip) {
 }
 
 void accounts_succeeded(const char *name, const char *ip) {
-    char k[96];
+    char k[NAME_X];
     fail_rec *f;
     plat_lock(&g_fail_mu);
     if (name && *name) {
@@ -815,7 +857,7 @@ static unsigned legacy_role(unsigned perms) {
 int accounts_role(const char *project, const user *u) {
     int role = ROLE_NONE;
     a_project *p;
-    if (!project || !nmzp_name_valid(project)) return ROLE_NONE;
+    if (!project || !name_valid(project)) return ROLE_NONE;
     plat_lock(&g_mu);
     p = find_project(project);
     if (p) {
@@ -864,11 +906,11 @@ void accounts_setting_get(int level, const char *target, int k, char *v, size_t 
 
 void accounts_each_project(const user *u, void (*fn)(const char *project, void *ud), void *ud) {
     int i, n;
-    char (*names)[65];
+    char (*names)[NAME_N];
     plat_lock(&g_mu);
     n = g_np;
     names = calloc((size_t)(n ? n : 1), sizeof *names);
-    for (i = 0; names && i < n; i++) snprintf(names[i], 65, "%s", g_projects[i].name);
+    for (i = 0; names && i < n; i++) snprintf(names[i], NAME_N, "%s", g_projects[i].name);
     plat_unlock(&g_mu);
     for (i = 0; names && i < n; i++)
         if (accounts_role(names[i], u)) fn(names[i], ud);
@@ -887,13 +929,13 @@ static int need_users(api_error *e) {
 static int is_admin(const request *rq) { return (rq->u.perms & PERM_ADMIN) != 0; }
 
 /* paging over names (sorted): limit and cursor of the request */
-static int page_args(const request *rq, long *limit, const char **cursor, api_error *e) {
+static int page_args(const request *rq, int64_t *limit, const char **cursor, api_error *e) {
     long long l = 100;
     const nmzp_val *c = nmzp_get(rq->args, "cursor");
     if (nmzp_get(rq->args, "limit") && (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > 1000))
         return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to 1000");
     if (!nmzp_is_nil(c) && !nmzp_str(c)) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
-    *limit = (long)l;
+    *limit = (int64_t)l;
     *cursor = nmzp_str(c);
     return 0;
 }
@@ -952,15 +994,15 @@ static int read_verifier(const request *rq, a_user *a, api_error *e) {
 }
 
 int op_users_list(request *rq, nmzp_mw *w, api_error *e) {
-    long limit;
+    int64_t limit;
     const char *cursor;
     int i, n = 0, shown = 0;
-    char (*names)[65];
+    char (*names)[NAME_N];
     if (need_users(e) || page_args(rq, &limit, &cursor, e)) return -1;
     if (!is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "listing users is for admins");
     plat_lock(&g_mu);
     names = calloc((size_t)(g_nu ? g_nu : 1), sizeof *names);
-    for (i = 0; names && i < g_nu; i++) snprintf(names[n++], 65, "%s", g_users[i].name);
+    for (i = 0; names && i < g_nu; i++) snprintf(names[n++], NAME_N, "%s", g_users[i].name);
     if (names) qsort(names, (size_t)n, sizeof *names, cmp_names);
     nmzp_mw_map(w);
     nmzp_mw_key(w, "items");
@@ -997,11 +1039,12 @@ int op_users_create(request *rq, nmzp_mw *w, api_error *e) {
     const char *name = nmzp_get_str(rq->args, "name");
     a_user a;
     int admin = 0, r;
-    char proj[65];
+    char proj[NAME_N];
     if (need_users(e)) return -1;
     if (!is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "creating users is for admins");
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid user name (PROTOCOL §1)", name);
+    if (store_name_check("user", name, e)) return -1; /* (2.3.0) any length the file system takes: it was 64 */
     memset(&a, 0, sizeof a);
     snprintf(a.name, sizeof a.name, "%s", name);
     nmzp_get_bool(rq->args, "admin", &admin);
@@ -1072,8 +1115,12 @@ int op_users_delete(request *rq, nmzp_mw *w, api_error *e) {
     if (!r) {
         /* their tokens go; their projects (and the data in them) pass to the admin who deletes them */
         for (i = 0; i < g_nt;)
-            if (!strcmp(g_tokens[i].user, name)) g_tokens[i] = g_tokens[--g_nt];
-            else i++;
+            if (!strcmp(g_tokens[i].user, name)) {
+                free(g_tokens[i].name);
+                g_tokens[i] = g_tokens[--g_nt];
+            } else {
+                i++;
+            }
         for (i = 0; i < g_np; i++) {
             a_project *p = &g_projects[i];
             for (j = 0; j < p->n_members;)
@@ -1156,7 +1203,7 @@ int op_tokens_create(request *rq, nmzp_mw *w, api_error *e) {
     }
     nmzp_auth_key_id(t.key, t.kid);
     snprintf(t.user, sizeof t.user, "%s", who);
-    snprintf(t.name, sizeof t.name, "%s", name);
+    if (!(t.name = dup_str(name))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     t.created = nmzp_now();
     if (hours) t.expires = t.created + hours * 3600;
     plat_lock(&g_mu);
@@ -1172,6 +1219,8 @@ int op_tokens_create(request *rq, nmzp_mw *w, api_error *e) {
     if (!r) {
         g_tokens[g_nt++] = t;
         if (save()) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the token");
+    } else {
+        free(t.name);
     }
     if (!r) {
         nmzp_mw_map(w);
@@ -1216,6 +1265,7 @@ int op_tokens_delete(request *rq, nmzp_mw *w, api_error *e) {
     plat_lock(&g_mu);
     for (i = 0; i < g_nt; i++)
         if (!strcmp(g_tokens[i].user, who) && !strcmp(g_tokens[i].name, name)) {
+            free(g_tokens[i].name);
             g_tokens[i] = g_tokens[--g_nt];
             found = 1;
             break;
@@ -1255,14 +1305,14 @@ static void project_object(const a_project *p, const request *rq, long long usag
 }
 
 int op_projects_list(request *rq, nmzp_mw *w, api_error *e) {
-    long limit;
+    int64_t limit;
     const char *cursor;
     int i, n = 0, shown = 0;
-    char (*names)[65];
+    char (*names)[NAME_N];
     if (page_args(rq, &limit, &cursor, e)) return -1;
     plat_lock(&g_mu);
     names = calloc((size_t)(g_np ? g_np : 1), sizeof *names);
-    for (i = 0; names && i < g_np; i++) snprintf(names[n++], 65, "%s", g_projects[i].name);
+    for (i = 0; names && i < g_np; i++) snprintf(names[n++], NAME_N, "%s", g_projects[i].name);
     plat_unlock(&g_mu);
     if (names) qsort(names, (size_t)n, sizeof *names, cmp_names);
     nmzp_mw_map(w);
@@ -1308,6 +1358,7 @@ int op_projects_create(request *rq, nmzp_mw *w, api_error *e) {
     if (!(rq->u.perms & PERM_TRAIN)) return api_fail(e, NMZP_E_FORBIDDEN, "a session of scope read creates no projects");
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid project name (PROTOCOL §1)", name);
+    if (store_name_check("project", name, e)) return -1; /* (2.3.0) any length its folder takes: it was 64 */
     if (owner && strcmp(owner, rq->u.name) && !is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "only admins create projects for others");
     if (!owner) owner = rq->u.name;
     plat_lock(&g_mu);
@@ -1343,7 +1394,7 @@ int op_projects_delete(request *rq, nmzp_mw *w, api_error *e) {
             break;
         }
     for (i = 0; i < g_nu; i++)
-        if (!strcmp(g_users[i].default_project, name)) snprintf(g_users[i].default_project, 65, "%s", DEFAULT_PROJECT);
+        if (!strcmp(g_users[i].default_project, name)) snprintf(g_users[i].default_project, NAME_N, "%s", DEFAULT_PROJECT);
     if (save()) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the change");
     plat_unlock(&g_mu);
     if (r) return -1;
@@ -1442,7 +1493,7 @@ static void settings_answer(int level, const char *target, nmzp_mw *w) {
 }
 
 int op_settings_show(request *rq, nmzp_mw *w, api_error *e) {
-    char target[96];
+    char target[NAME_X];
     int level = settings_target(rq, target, sizeof target, 0, e);
     if (level == -2) return -1;
     settings_answer(level, target, w);
@@ -1450,7 +1501,7 @@ int op_settings_show(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 int op_settings_set(request *rq, nmzp_mw *w, api_error *e) {
-    char target[96], value[64], num[32];
+    char target[NAME_X], value[64], num[32];
     const char *key = nmzp_get_str(rq->args, "key"), *sv = NULL;
     const nmzp_val *v = nmzp_get(rq->args, "value");
     int level, k = settings_key(key);
@@ -1481,7 +1532,7 @@ int op_settings_set(request *rq, nmzp_mw *w, api_error *e) {
             if (retention_parse(sv, &r, re, sizeof re)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "a bad retention");
             retention_text(&r, value, sizeof value); /* keep, or each condition once: within 64 */
         } else {
-            snprintf(value, sizeof value, "%ld", strtol(sv, NULL, 10)); /* (checked: a whole number an int holds) */
+            snprintf(value, sizeof value, "%lld", strtoll(sv, NULL, 10)); /* (checked: a whole number an int holds) */
         }
     } else {
         value[0] = '\0';

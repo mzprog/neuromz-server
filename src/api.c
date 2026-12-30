@@ -69,12 +69,23 @@ void api_size_seen(const char *what, long long v) {
     t_wide.v = v;
 }
 
+static NMZS_TLS int t_leave_out; /* (2.3.0) api_size_leave_out: sizes past 2^31-1 left out, not noted */
+
+static int wide_value(long long v) { return v > NMZP_NARROW_MAX || v < -NMZP_NARROW_MAX - 1; }
+
+void api_size_leave_out(int on) { t_leave_out = on; }
+
 void api_size(nmzp_mw *w, const char *key, long long v) {
+    if (t_leave_out && wide_value(v)) return;
     nmzp_mw_kint(w, key, v);
     api_size_seen(key, v);
 }
 
 void api_size_item(nmzp_mw *w, const char *what, long long v) {
+    if (t_leave_out && wide_value(v)) {
+        nmzp_mw_nil(w);
+        return;
+    }
     nmzp_mw_int(w, v);
     api_size_seen(what, v);
 }
@@ -106,6 +117,22 @@ void api_size_scan(const void *mp, size_t n, const char *const *skip) {
         scan_val(v, NULL, skip);
         nmzp_val_free(v);
     }
+}
+
+void api_size_raw(nmzp_mw *w, const char *key, const void *mp, size_t n, const char *const *skip) {
+    if (t_leave_out) { /* the whole value left out when a size in it is past 2^31-1 */
+        size_note keep = t_wide;
+        memset(&t_wide, 0, sizeof t_wide);
+        api_size_scan(mp, n, skip);
+        if (t_wide.key[0]) {
+            t_wide = keep;
+            return;
+        }
+        t_wide = keep;
+    }
+    nmzp_mw_key(w, key);
+    nmzp_mw_raw(w, mp, n);
+    api_size_scan(mp, n, skip);
 }
 
 int api_size_refuse(const size_note *n, api_error *e) {
@@ -166,8 +193,7 @@ static int name_arg(const request *rq, const char *key, const char *what, const 
     const char *s = nmzp_get_str(rq->args, key);
     *out = NULL; /* set on every path, as flag_arg does: GCC cannot see that api_fail is never 0 */
     if (!s) return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" (a str) is required", key);
-    if (!strcmp(what, "model") ? !store_model_name_valid(s) : !nmzp_name_valid(s))
-        return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid %s name (PROTOCOL.md §1)", s, what);
+    if (store_name_check(what, s, e)) return -1; /* (2.3.0) any length the file system takes: it was 64 */
     *out = s;
     return 0;
 }
@@ -205,32 +231,33 @@ static int save_arg(const request *rq, char *out, api_error *e) {
     return save_choice(nmzp_str(v), out, e);
 }
 
-int api_project(const request *rq, int role, char project[65], api_error *e) {
+int api_project(const request *rq, int role, char project[NAME_N], api_error *e) {
     const nmzp_val *v = nmzp_get(rq->args, "project");
     const char *p = nmzp_str(v);
     int have;
     if (!nmzp_is_nil(v) && !p) return api_fail(e, NMZP_E_BAD_REQUEST, "\"project\" is a str");
     if (!p) p = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
     if (!nmzp_name_valid(p)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid project name", p);
+    if (store_name_check("project", p, e)) return -1; /* (2.3.0) any length its folder takes: it was 64 */
     have = accounts_role(p, &rq->u);
     /* a project one is not a member of does not exist, as far as one can tell */
     if (!have) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' (or you are not one of its members)", p);
     if (have < role)
         return api_fail(e, NMZP_E_FORBIDDEN, "you are %s in project %s; this needs %s", have == ROLE_READER ? "a reader" : "a trainer",
                         p, role == ROLE_OWNER ? "its owner" : "a trainer (read and train)");
-    snprintf(project, 65, "%s", p);
+    snprintf(project, NAME_N, "%s", p);
     work_project(project);
     return 0;
 }
 
 /* a list's page: "limit" (1..1000, default def) and "cursor" (an answer's "next") */
-static int page_args(const request *rq, long def, long *limit, const char **cursor, api_error *e) {
+static int page_args(const request *rq, int64_t def, int64_t *limit, const char **cursor, api_error *e) {
     long long l = def;
     const nmzp_val *c = nmzp_get(rq->args, "cursor");
     if (!nmzp_is_nil(nmzp_get(rq->args, "limit")) && (!nmzp_get_int(rq->args, "limit", &l) || l < 1 || l > 1000))
         return api_fail(e, NMZP_E_BAD_REQUEST, "limit is 1 to 1000");
     if (!nmzp_is_nil(c) && !nmzp_str(c)) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
-    *limit = (long)l;
+    *limit = (int64_t)l;
     *cursor = nmzp_str(c);
     return 0;
 }
@@ -387,12 +414,12 @@ static int op_info(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_key(w, "permissions");
     perms_list(w, rq->u.perms);
     nmzp_mw_kstr(w, "auth", rq->u.via[0] ? rq->u.via : "none");
-    nmzp_mw_kstr(w, "token", rq->u.token[0] ? rq->u.token : NULL);
+    nmzp_mw_kstr(w, "token", rq->u.token);
     nmzp_mw_kstr(w, "project", rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT);
     nmzp_mw_kbool(w, "admin", (rq->u.perms & PERM_ADMIN) != 0);
     { /* the caller's role in a project ("project", else the default one) and storage, for a short `show server` */
         const char *pj = nmzp_get_str(rq->args, "project");
-        if (!pj || !nmzp_name_valid(pj)) pj = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
+        if (!pj || !name_valid(pj)) pj = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
         nmzp_mw_kstr(w, "role_project", pj);
         nmzp_mw_kstr(w, "role", accounts_role_name(accounts_role(pj, &rq->u)));
         nmzp_mw_kint(w, "usage", store_owner_usage(rq->u.name));
@@ -475,6 +502,7 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "checkpoint-batches"); /* 2.3: jobs.train "checkpoint_batches"; a checkpoint holds its job's position */
     nmzp_mw_str(w, "plan-pause-failed");  /* 2.3: a training job that fails with training jobs behind it is paused */
     nmzp_mw_str(w, "wide-sizes"); /* 2.3: sizes of data past 2^31-1 read whole, and sent to a HELLO with wide_sizes */
+    nmzp_mw_str(w, "no-fixed-limits"); /* 2.3: tags, validations, an import's files, names: any number and length (§1) */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -773,7 +801,7 @@ static int op_create(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_buf lines;
     nmzp_mw lw;
     const char *name;
-    char proj[65];
+    char proj[NAME_N];
     nmzp_buf_init(&lines);
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         flag_arg(rq, "overwrite", &overwrite, e) || save_arg(rq, save, e) || create_args(rq->args, &av, e))
@@ -803,8 +831,8 @@ out:
 }
 
 static int op_list_models(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
-    long limit;
+    char proj[NAME_N];
+    int64_t limit;
     const char *cursor;
     if (api_project(rq, ROLE_READER, proj, e) || page_args(rq, 1000, &limit, &cursor, e)) return -1;
     store_models_json(proj, cursor, limit, w);
@@ -813,7 +841,7 @@ static int op_list_models(request *rq, nmzp_mw *w, api_error *e) {
 
 static int op_describe(request *rq, nmzp_mw *w, api_error *e) {
     const char *name;
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e)) return -1;
     return store_model_json(proj, name, 1, w, e);
 }
@@ -844,7 +872,7 @@ out:
  * which then continues from its newest version (that version's content, writable; the version stays) */
 static int op_delete_model(request *rq, nmzp_mw *w, api_error *e) {
     const char *name;
-    char proj[65], job[24], ver[65], storage[8], sha[65], vjob[24];
+    char proj[NAME_N], job[24], ver[NAME_N], storage[8], sha[65], vjob[24];
     int latest = 0, versions;
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) || flag_arg(rq, "latest", &latest, e))
         return -1;
@@ -907,7 +935,7 @@ static int model_fits(const char *proj, const char *name, api_error *e) {
  * server's default without it); refused while a job uses any of them, and when a model of a new name exists */
 static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *to;
-    char proj[65], save[8], job[24];
+    char proj[NAME_N], save[8], job[24];
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         name_arg(rq, "new_name", "model", &to, e) || save_arg(rq, save, e))
         return -1;
@@ -935,7 +963,7 @@ static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
  * (its optimizer state too), none of the source's versions */
 static int op_copy_model(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *to;
-    char proj[65], save[8], path[CFG_PATH], tmp[CFG_PATH];
+    char proj[NAME_N], save[8], path[CFG_PATH], tmp[CFG_PATH];
     nmz_net *net = NULL;
     nmz_status s;
     int overwrite = 0, created = 0, r = -1;
@@ -973,7 +1001,7 @@ static int op_upload_model(request *rq, nmzp_mw *w, api_error *e) {
     nmz_net *net = NULL;
     int created = 0, overwrite = 0, r = -1;
     const char *name;
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         flag_arg(rq, "overwrite", &overwrite, e) || save_arg(rq, save, e))
         return -1;
@@ -1013,7 +1041,7 @@ static int request_error(const api_error *e) {
 
 /* the model file as it is (optimizer 1), without its optimizer state (0), or its structure alone (structure 1:
  * no parameter values) */
-static int stream_file(request *rq, const char *path, const char *name, long version, const char *storage,
+static int stream_file(request *rq, const char *path, const char *name, int64_t version, const char *storage,
                        const char *job, int optimizer, int structure, api_error *e) {
     long long offset = 0, n = 0;
     char tmp[CFG_PATH] = "", hex[65];
@@ -1068,8 +1096,8 @@ static int stream_file(request *rq, const char *path, const char *name, long ver
 }
 
 static int op_download(request *rq, api_error *e) {
-    char path[CFG_PATH], storage[8] = "", proj[65];
-    long version = 0;
+    char path[CFG_PATH], storage[8] = "", proj[NAME_N];
+    int64_t version = 0;
     const char *name;
     int r, optimizer, params = 1;
     const nmzp_val *pv;
@@ -1126,8 +1154,8 @@ void api_param_head(nmzp_buf *out, int wide, int layer, int param, int rank, con
 }
 
 static int op_parameters(request *rq, api_error *e) {
-    char path[CFG_PATH], storage[8] = "", proj[65];
-    long version = 0;
+    char path[CFG_PATH], storage[8] = "", proj[NAME_N];
+    int64_t version = 0;
     const char *name;
     const nmzp_val *lv, *mv;
     long long maxc = 0;
@@ -1239,9 +1267,9 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
     char path[CFG_PATH], used[8];
     nmz_net *net = NULL;
     const char *name, *device = nmzp_get_str(rq->args, "device");
-    char proj[65];
+    char proj[NAME_N];
     int r = -1;
-    long keep = -1;
+    int64_t keep = -1;
     unsigned long long stamp = 0;
     mcache_ref ref;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
@@ -1374,10 +1402,10 @@ static int gen_finish(gen_stream *gs, int failed, api_error *e) {
 }
 
 static int op_generate_stream(request *rq, api_error *e) {
-    char path[CFG_PATH], proj[65];
+    char path[CFG_PATH], proj[NAME_N];
     nmz_net *net = NULL;
     const char *name, *device = nmzp_get_str(rq->args, "device");
-    long keep = -1;
+    int64_t keep = -1;
     gen_stream gs;
     int r = 1;
     unsigned long long stamp = 0;
@@ -1407,7 +1435,7 @@ static int op_generate_stream(request *rq, api_error *e) {
  * chat format. Its turns compute on `device` (the server's default without it), where the model and its cache
  * stay */
 static int op_chat_open(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], proj[65], id[40], used[8];
+    char path[CFG_PATH], proj[NAME_N], id[40], used[8];
     const char *name, *device = nmzp_get_str(rq->args, "device");
     nmz_net *net = NULL;
     int driver;
@@ -1483,7 +1511,7 @@ static int op_trace(request *rq, api_error *e) {
     nmzp_buf lines, head;
     nmzp_mw w;
     const char *name, *device = nmzp_get_str(rq->args, "device");
-    char proj[65];
+    char proj[NAME_N];
     int64_t events = 0;
     int truncated = 0, r = 1;
     if (!g_srv.cfg.trace_enabled)
@@ -1540,7 +1568,7 @@ static int op_trace(request *rq, api_error *e) {
 static int inspect_text(request *rq, const char *proj, const char *name, int64_t default_chars, char **text, size_t *len,
                         char *source, size_t sn, api_error *e) {
     const nmzp_val *tv = nmzp_get(rq->args, "text");
-    char job[24], set[65], path[CFG_PATH], format[16];
+    char job[24], set[NAME_N], path[CFG_PATH], format[16];
     long long from = 0, chars = 0;
     size_t i, start, end, n = 0;
     int64_t c = 0;
@@ -1652,7 +1680,7 @@ static void attention_mp(const nmz_attn_stats *s, const int *ids, nmzp_mw *w) {
 }
 
 static int inspect(request *rq, int attention, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], used[8], proj[65], source[80];
+    char path[CFG_PATH], used[8], proj[NAME_N], source[NAME_N];
     const char *name, *device = nmzp_get_str(rq->args, "device");
     long long layer_n = 1, head_n = 1;
     nmz_net *net = NULL;
@@ -1725,7 +1753,7 @@ static void doubles_or_nil(nmzp_mw *w, const char *k, const double *v, int64_t n
 }
 
 static int op_survival(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], used[8], proj[65];
+    char path[CFG_PATH], used[8], proj[NAME_N];
     const char *name, *device = nmzp_get_str(rq->args, "device");
     size_t ni = 0;
     const unsigned char *ib = nmzp_bin(nmzp_get(rq->args, "ids"), &ni);
@@ -1820,12 +1848,12 @@ static int change_begin(const char *proj, const char *name, const char *what, ch
  * stored with the model, so the next step goes on from it. The answer is a download (the trace's lines when
  * "trace" is true, else none) whose head has the step's numbers */
 static int op_step(request *rq, api_error *e) {
-    char path[CFG_PATH], used[8], proj[65], storage[8], claim[48];
+    char path[CFG_PATH], used[8], proj[NAME_N], storage[8], claim[48];
     nmz_net *net = NULL;
     nmzp_buf lines, head;
     nmzp_mw w;
     const char *name, *device = nmzp_get_str(rq->args, "device");
-    long version = 0;
+    int64_t version = 0;
     int64_t events = 0;
     int truncated = 0, r = 1, want_trace = 0;
     nmzp_get_bool(rq->args, "trace", &want_trace);
@@ -1872,7 +1900,7 @@ out:
 
 /* models.gradcheck: it only reads the model */
 static int op_gradcheck(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], used[8], proj[65];
+    char path[CFG_PATH], used[8], proj[NAME_N];
     nmz_net *net = NULL;
     const char *name, *device = nmzp_get_str(rq->args, "device");
     int r = -1;
@@ -1893,7 +1921,7 @@ static int op_gradcheck(request *rq, nmzp_mw *w, api_error *e) {
 
 /* models.reinit: new random weights, the training steps and the optimizer state reset: a new version */
 static int op_reinit(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], proj[65], storage[8], claim[48];
+    char path[CFG_PATH], proj[NAME_N], storage[8], claim[48];
     nmz_net *net = NULL;
     const char *name;
     long long seed = (long long)nmz_random_seed(); /* without "seed": new weights each time */
@@ -1928,7 +1956,7 @@ static int op_reinit(request *rq, nmzp_mw *w, api_error *e) {
  * it did), the old weights' optimizer state kept: a new version of the model, or with "new_name" a new model (the
  * source as it was) */
 static int op_grow_model(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], proj[65], storage[8], save[8], claim[48] = "";
+    char path[CFG_PATH], proj[NAME_N], storage[8], save[8], claim[48] = "";
     nmz_net *net = NULL;
     const char *name, *to = NULL, *out;
     long long add = 0;
@@ -2025,7 +2053,7 @@ static void training_json(nmzp_mw *w, const nmz_net *net) {
 /* models.set: the training settings stored with the model ("settings" by name, or "options"/"args" as
  * models.create), "normalize" and a text model's generation settings; the current version, in place */
 static int op_set(request *rq, nmzp_mw *w, api_error *e) {
-    char path[CFG_PATH], proj[65], storage[8], claim[48], *cfg = NULL;
+    char path[CFG_PATH], proj[NAME_N], storage[8], claim[48], *cfg = NULL;
     nmz_net *net = NULL;
     const char *name, *norm = nmzp_get_str(rq->args, "normalize");
     int r = -1;
@@ -2096,7 +2124,7 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
 static int op_upload_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *format = nmzp_get_str(rq->args, "format"), *labels = nmzp_get_str(rq->args, "labels");
     int created = 0, overwrite = 0;
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e) ||
         flag_arg(rq, "overwrite", &overwrite, e))
         return -1;
@@ -2123,7 +2151,7 @@ static int op_upload_dataset(request *rq, nmzp_mw *w, api_error *e) {
 /* datasets.derive: a new CSV dataset from an existing one and a column file (the stream), joined by column name */
 static int op_derive_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *from;
-    char proj[65], path[CFG_PATH], format[16], labels[CFG_PATH];
+    char proj[NAME_N], path[CFG_PATH], format[16], labels[CFG_PATH];
     int created = 0, overwrite = 0, r = -1;
     long long rows = 0;
     size_t bn = 0, cn = 0;
@@ -2189,7 +2217,7 @@ static int image_hashes(const request *rq, const nmzp_val **out, api_error *e) {
 /* images.missing: which of these images (an image,text CSV's) the project lacks */
 static int op_images_missing(request *rq, nmzp_mw *w, api_error *e) {
     const nmzp_val *v;
-    char proj[65], p[CFG_PATH];
+    char proj[NAME_N], p[CFG_PATH];
     size_t k;
     if (api_project(rq, ROLE_TRAINER, proj, e) || image_hashes(rq, &v, e)) return -1;
     nmzp_mw_map(w);
@@ -2205,7 +2233,7 @@ static int op_images_missing(request *rq, nmzp_mw *w, api_error *e) {
 /* images.upload: the stream is the images' files one after another ("sizes"), each checked against its "hashes" */
 static int op_images_upload(request *rq, nmzp_mw *w, api_error *e) {
     const nmzp_val *v, *sz = nmzp_get(rq->args, "sizes");
-    char proj[65], hex[65];
+    char proj[NAME_N], hex[65];
     size_t k, at = 0, n = 0;
     long long total = 0;
     char *data = NULL;
@@ -2248,7 +2276,7 @@ static int op_images_upload(request *rq, nmzp_mw *w, api_error *e) {
 static int op_upload_offset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *sha = nmzp_get_str(rq->args, "sha256");
     long long size = -1;
-    char proj[65], p[CFG_PATH];
+    char proj[NAME_N], p[CFG_PATH];
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e)) return -1;
     if (!nmzp_get_int(rq->args, "size", &size) || size < 0 || !sha || partial_path(proj, rq->u.name, name, sha, size, 0, p, sizeof p))
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\", \"size\" (int) and \"sha256\" (the file's, 64 lowercase hex digits) are required");
@@ -2280,7 +2308,7 @@ static int import_args(request *rq, const char **name, const char **sha, long lo
 static int op_import_offset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *sha;
     long long size;
-    char proj[65];
+    char proj[NAME_N];
     if (import_args(rq, &name, &sha, &size, proj, e)) return -1;
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "offset", partial_held(proj, rq->u.name, name, sha, size, 1));
@@ -2293,7 +2321,7 @@ static int op_import_offset(request *rq, nmzp_mw *w, api_error *e) {
 static int op_import_upload(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *sha;
     long long size;
-    char proj[65];
+    char proj[NAME_N];
     if (import_args(rq, &name, &sha, &size, proj, e)) return -1;
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "sha256", sha);
@@ -2361,12 +2389,11 @@ typedef struct import_file {
 static int op_import(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *rel = nmzp_get_str(rq->args, "import");
     const nmzp_val *fv = nmzp_get(rq->args, "files");
-    char proj[65], save[8], stage[CFG_PATH], target[CFG_PATH * 2];
-    import_file files[16];
+    char proj[NAME_N], save[8], stage[CFG_PATH] = "", target[CFG_PATH * 2];
+    import_file *files = NULL; /* (2.3.0) as many as the request lists: there were at most 16 */
     int overwrite = 0, created = 0, r = -1, nf = 0, i, k;
     nmz_net *net = NULL;
     nmz_import_report rep;
-    memset(files, 0, sizeof files);
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         flag_arg(rq, "overwrite", &overwrite, e) || save_arg(rq, save, e))
         return -1;
@@ -2374,26 +2401,36 @@ static int op_import(request *rq, nmzp_mw *w, api_error *e) {
     if (!rel_ok(rel, 1))
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"import\" is what to import below the files' folder: \".\" or a path "
                                                "like \"model.gguf\" or \"onnx\"");
-    if (!fv || fv->type != NMZP_ARRAY || fv->n < 1 || fv->n > 16)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\" lists the model's files (1 to 16): {\"path\", \"sha256\", \"size\"}");
+    if (!fv || fv->type != NMZP_ARRAY || fv->n < 1 || fv->n > INT_MAX)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\" lists the model's files (one or more): {\"path\", \"sha256\", "
+                        "\"size\"}");
+    if (!(files = calloc(fv->n, sizeof *files))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     for (k = 0; k < (int)fv->n; k++) {
         import_file *f = &files[nf++];
         const nmzp_val *it = fv->items[k];
         f->rel = nmzp_get_str(it, "path");
         f->sha = nmzp_get_str(it, "sha256");
         if (!rel_ok(f->rel, 0) || !nmzp_get_int(it, "size", &f->size) || f->size < 0 || !f->sha ||
-            partial_path(proj, rq->u.name, name, f->sha, f->size, 1, f->partial, sizeof f->partial))
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\"[%d]: {\"path\" (relative, '/' between names), \"sha256\", "
-                                                   "\"size\"}",
-                            k);
+            partial_path(proj, rq->u.name, name, f->sha, f->size, 1, f->partial, sizeof f->partial)) {
+            api_fail(e, NMZP_E_BAD_REQUEST, "\"files\"[%d]: {\"path\" (relative, '/' between names), \"sha256\", \"size\"}",
+                     k);
+            goto out;
+        }
         for (i = 0; i < nf - 1; i++)
-            if (!strcmp(files[i].rel, f->rel)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"files\": %s twice", f->rel);
-        if (partial_held(proj, rq->u.name, name, f->sha, f->size, 1) != f->size)
-            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is not on the server yet (models.import_upload sends it)",
-                            f->rel);
+            if (!strcmp(files[i].rel, f->rel)) {
+                api_fail(e, NMZP_E_BAD_REQUEST, "\"files\": %s twice", f->rel);
+                goto out;
+            }
+        if (partial_held(proj, rq->u.name, name, f->sha, f->size, 1) != f->size) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is not on the server yet (models.import_upload sends it)", f->rel);
+            goto out;
+        }
     }
-    if (import_stage_dir(proj, rq->u.name, name, stage, sizeof stage) || plat_mkdirs(stage))
-        return api_fail(e, NMZP_E_INTERNAL, "cannot make the folder for the import");
+    if (import_stage_dir(proj, rq->u.name, name, stage, sizeof stage) || plat_mkdirs(stage)) {
+        stage[0] = '\0';
+        api_fail(e, NMZP_E_INTERNAL, "cannot make the folder for the import");
+        goto out;
+    }
     for (i = 0; i < nf; i++) { /* each file at its path (one file with the bytes of an earlier one: a copy of it) */
         import_file *f = &files[i];
         if (join_rel(f->staged, sizeof f->staged, stage, f->rel) || mkdirs_rel(stage, f->rel)) {
@@ -2459,15 +2496,16 @@ out:
             plat_rmdir(d);
         }
     }
-    plat_rmdir(stage);
+    if (stage[0]) plat_rmdir(stage);
     nmz_net_free(net);
+    free(files);
     return r;
 }
 
 static int op_register_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name, *path = nmzp_get_str(rq->args, "path"), *format = nmzp_get_str(rq->args, "format");
     int created = 0, overwrite = 0;
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e) ||
         flag_arg(rq, "overwrite", &overwrite, e))
         return -1;
@@ -2494,6 +2532,7 @@ static int op_storage_usage(request *rq, nmzp_mw *w, api_error *e) {
     else if (strcmp(who, rq->u.name) && !(rq->u.perms & PERM_ADMIN))
         return api_fail(e, NMZP_E_FORBIDDEN, "another user's storage is for admins");
     else if (!nmzp_name_valid(who)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid user name", who);
+    else if (store_name_check("user", who, e)) return -1; /* (2.3.0: any length; one past the file system's is none) */
     nmzp_buf_init(&b);
     nmzp_mw_init(&items, &b);
     nmzp_mw_arr(&items);
@@ -2524,8 +2563,8 @@ static int op_storage_usage(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 static int op_list_datasets(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
-    long limit;
+    char proj[NAME_N];
+    int64_t limit;
     const char *cursor;
     const char *sha = nmzp_get_str(rq->args, "sha256"); /* the datasets holding that file */
     if (api_project(rq, ROLE_READER, proj, e) || page_args(rq, 1000, &limit, &cursor, e)) return -1;
@@ -2536,14 +2575,14 @@ static int op_list_datasets(request *rq, nmzp_mw *w, api_error *e) {
 
 static int op_describe_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name;
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "dataset", &name, e)) return -1;
     return store_dataset_json(proj, name, w, e);
 }
 
 static int op_delete_dataset(request *rq, nmzp_mw *w, api_error *e) {
     const char *name;
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "dataset", &name, e) ||
         store_delete_dataset(proj, name, &rq->u, e))
         return -1;
@@ -2564,20 +2603,20 @@ static int job_id(const request *rq, const char **out, api_error *e) {
 }
 
 static int op_train(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_TRAINER, proj, e)) return -1;
     return jobs_submit(proj, rq->args, &rq->u, w, e);
 }
 
 /* inference over a whole dataset as a job: reading a model is enough */
 static int op_predict_job(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_READER, proj, e)) return -1;
     return jobs_submit_type(proj, "predict", rq->args, &rq->u, w, e);
 }
 
 static int op_importance_job(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
+    char proj[NAME_N];
     if (api_project(rq, ROLE_READER, proj, e)) return -1;
     return jobs_submit_type(proj, "importance", rq->args, &rq->u, w, e);
 }
@@ -2591,15 +2630,18 @@ static int str_or_nil(const request *rq, const char *k, const char **out, api_er
 
 static int op_list_jobs(request *rq, nmzp_mw *w, api_error *e) {
     const char *state, *batch, *owner, *cursor;
-    char proj[65];
-    long limit;
+    char proj[NAME_N];
+    int64_t limit;
     int all = 0;
     if (str_or_nil(rq, "state", &state, e) || str_or_nil(rq, "batch", &batch, e) || str_or_nil(rq, "owner", &owner, e) ||
         flag_arg(rq, "all_projects", &all, e) || page_args(rq, 100, &limit, &cursor, e))
         return -1;
-    if (all) return jobs_list_json(NULL, state, batch, owner, nmzp_get_str(rq->args, "tag"), cursor, limit, &rq->u, w, e); /* the projects one sees */
+    if (all) /* the projects one sees */
+        return jobs_list_json(NULL, state, batch, owner, nmzp_get_str(rq->args, "tag"), cursor, limit,
+                              !conn_wide_sizes(rq->conn), &rq->u, w, e);
     if (api_project(rq, ROLE_READER, proj, e)) return -1;
-    return jobs_list_json(proj, state, batch, owner, nmzp_get_str(rq->args, "tag"), cursor, limit, &rq->u, w, e);
+    return jobs_list_json(proj, state, batch, owner, nmzp_get_str(rq->args, "tag"), cursor, limit,
+                          !conn_wide_sizes(rq->conn), &rq->u, w, e);
 }
 
 static int op_status(request *rq, nmzp_mw *w, api_error *e) {
@@ -2609,7 +2651,7 @@ static int op_status(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 /* (2.3.0) a job that the answer to a change of it carries, for a client without wide_sizes: its sizes as they are
- * now, checked before it changes (a retry's, from the start, can only be smaller) */
+ * now, checked before it changes (a retry checks the job as the retry makes it: jobs_retry) */
 static int job_fits(const request *rq, const char *id, api_error *e) {
     nmzp_buf b;
     nmzp_mw w;
@@ -2645,13 +2687,13 @@ static int op_move(request *rq, nmzp_mw *w, api_error *e) {
 
 static int op_retry(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
-    return job_id(rq, &id, e) || job_fits(rq, id, e) || jobs_retry(id, &rq->u, w, e) ? -1 : 0;
+    return job_id(rq, &id, e) || jobs_retry(id, &rq->u, w, e) ? -1 : 0;
 }
 
 /* ----------------------------------------------------------- batches */
 
 static int op_batch_create(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
+    char proj[NAME_N];
     const char *label;
     long long jobs = 0;
     if (api_project(rq, ROLE_TRAINER, proj, e) || str_or_nil(rq, "label", &label, e)) return -1;
@@ -2659,7 +2701,7 @@ static int op_batch_create(request *rq, nmzp_mw *w, api_error *e) {
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"jobs\" is the number of jobs the batch will have: an int, 1..100000");
     nmzp_mw_map(w);
     nmzp_mw_key(w, "batch");
-    if (jobs_batch_create(proj, label, (long)jobs, &rq->u, w, e)) return -1;
+    if (jobs_batch_create(proj, label, (int64_t)jobs, &rq->u, w, e)) return -1;
     nmzp_mw_end_map(w);
     return 0;
 }
@@ -2682,7 +2724,7 @@ static int op_batch_delete(request *rq, nmzp_mw *w, api_error *e) {
 /* jobs.prune: the finished jobs that the filters let through, now (and batches left empty) */
 static int op_prune_jobs(request *rq, nmzp_mw *w, api_error *e) {
     const char *model, *tag, *state;
-    char proj[65];
+    char proj[NAME_N];
     long long older = 0;
     int all = 0, dry = 0;
     if (str_or_nil(rq, "model", &model, e) || str_or_nil(rq, "tag", &tag, e) || str_or_nil(rq, "state", &state, e) ||
@@ -2701,8 +2743,8 @@ static int op_delete_job(request *rq, nmzp_mw *w, api_error *e) {
 }
 
 static int op_batches_list(request *rq, nmzp_mw *w, api_error *e) {
-    char proj[65];
-    long limit;
+    char proj[NAME_N];
+    int64_t limit;
     const char *cursor;
     if (api_project(rq, ROLE_READER, proj, e) || page_args(rq, 100, &limit, &cursor, e)) return -1;
     return jobs_batches_json(proj, cursor, limit, w, e);
@@ -2739,9 +2781,9 @@ static int op_subscribe(request *rq, api_error *e) {
 }
 
 static int op_job_model(request *rq, api_error *e) {
-    char path[CFG_PATH], proj[65], name[80];
+    char path[CFG_PATH], proj[NAME_N], name[NAME_N];
     const char *id;
-    long version = 0;
+    int64_t version = 0;
     int r, optimizer;
     if (job_id(rq, &id, e) || optimizer_arg(rq, &optimizer, e) ||
         jobs_model_file(id, &rq->u, proj, sizeof proj, name, sizeof name, path, sizeof path, &version, e))
@@ -2945,9 +2987,9 @@ void api_run(request *rq) {
     t_narrow = 0;
     if (!done && !gone) conn_send_error(rq->conn, rq->id, &e);
     log_line(e.code && e.code >= 500 && e.code < 600 && e.code != NMZP_E_UNAVAILABLE ? LOG_ERROR : LOG_INFO, "request",
-             "session=%s id=%lu user=%s op=%s result=%s bytes=%lu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,
+             "session=%s id=%lu user=%s op=%s result=%s bytes=%llu ms=%.1f%s%s", rq->session, (unsigned long)rq->id,
              log_quote(rq->u.name), rq->op, gone ? "gone" : done ? "ok" : api_error_name(&e),
-             (unsigned long)(rq->streamed ? rq->streamed : out.len), /* a stream's bytes, or the answer's */
+             (unsigned long long)(rq->streamed ? rq->streamed : out.len), /* a stream's bytes, or the answer's */
              (nmzp_clock() - t0) * 1000, e.code && !done ? " message=" : "", e.code && !done ? log_quote(api_error_text(&e)) : "");
     nmzp_buf_free(&out);
     api_error_clear(&e);

@@ -140,6 +140,34 @@ speaks has its own number (protocol 1,
   files the server writes (jobs, events, metadata, model program data) keep
   their format: numbers are written as they are, so a 2.2 or an older 2.3.0
   server reads them while the sizes fit 32 bits.
+- (2.3.0, no fixed limits, round 5c; capability `no-fixed-limits`) Tags,
+  validation datasets and an import's files have no fixed number, and names,
+  tags, a version's label and the HELLO's client name and version no fixed
+  length (they were 4 tags of 24 characters, 1-64 validations, 1-16 files,
+  names of 1-64 characters, a label of 24, 64 and 32 bytes). A name that
+  becomes a file name (a model, a dataset, `MODEL@LABEL`, a project, a user)
+  is bounded by the file system's limit for a file name in its folder, less
+  what the server adds to it, and a longer one is `invalid_name`, saying how
+  long it is and how long it may be there. Also gone: `checkpoint_every` and
+  `checkpoint_minutes` (100000), `sample` and `sample_length` (4000),
+  importance `repeats` (1000), `models.test` `batch` (10^6), the 100000
+  samples of `models.predict`, and a view's ints (10^9): the memory check is
+  the only guard. Data folders of older servers read as before; the token
+  names, the job's tags and the client's name are text of any length in
+  memory. Counts, page limits, event ids, versions and sequence numbers are
+  `int64_t` (`long` is 32-bit on Windows).
+- A running job's progress (each epoch, each sample text) is written to its
+  `ID.progress` without waiting for the disk; `ID.json` is synced at every
+  change of state and with every checkpoint, as before. A job of many short
+  epochs no longer waits for the disk after each one (5 000 epochs of 4 rows:
+  10.9 s before, 0.8 s now on the laptop). After a crash the newer of the two is read (a count of writes
+  says which; an older server's `ID.json` has none and is read alone), and
+  the checkpoint, which holds the job's position itself, is where it
+  resumes.
+- The systemd unit, the README and the waits' help say how to give systemd
+  more time to stop the server than `TimeoutStopSec`'s 60 s when
+  `shutdown_wait_s` and `stop_wait_s` are made longer (a drop-in from
+  `systemctl edit`).
 
 ### Fixed
 
@@ -200,6 +228,16 @@ speaks has its own number (protocol 1,
   `new_only` list), a registered dataset of 4 GiB or more gets its SHA-256
   (it is hashed as a stream), output accuracies past 256 outputs are given,
   and a directory's entries with paths over 1100 bytes are no longer skipped.
+- To a client before 2.3 (no `wide_sizes`), `jobs.list` refused the whole
+  list when one job had a size past 2^31-1; it lists every job now, that one
+  without the sizes it cannot read (PROTOCOL §4.5). `jobs.retry` refused a
+  job whose last run went past 2^31-1 mini-batches though the retried job,
+  from the start, fits: it checks the job as the retry makes it.
+- A plan's first stage could start, and be refused for memory, before its
+  later stages were queued; it then failed alone, and the plan was
+  cancelled, where it should wait paused with the stages behind it (seen as
+  a flaky `t_memory_plan` under the sanitizers). No stage of a plan starts
+  now until all its stages are queued.
 
 ### Tests
 
@@ -210,6 +248,18 @@ speaks has its own number (protocol 1,
   the same connection), sample indices past 2^31 and 2^32 never cut, and a
   job whose file holds sizes past 2^32 read whole after a restart, its status
   and subscription refused to a client without `wide_sizes` (integration).
+- No fixed limits: 100 tags of 300 characters, an `as` of 100, 200
+  validation datasets, an import of 40 files, a model's name of 200
+  characters, and one of 300 refused with its reason (conformance); a
+  HELLO's client name of 300 bytes and version of 200, logged whole
+  (integration). `jobs.list` and `jobs.retry` to a client without
+  `wide_sizes` with jobs past 2^31-1 mini-batches. A job of 5 000 epochs
+  whose server would end at the 40th synced write of the running job's file
+  (`NMZS_TEST_CRASH=job_sync:40`) ends, and reads back after a restart. The
+  plan of `t_memory_plan` made with 1.5 s between its stages
+  (`NMZS_TEST_PAUSE=plan_stage:1500`). The systemd unit's `TimeoutStopSec`
+  against the example's waits (`service_timeout`). `--only` runs
+  `epoch_sync`, `no_fixed_limits`, `wide_sizes` and `memory_plan` alone.
 - `NMZS_TEST_PAUSE=POINT:MS` waits MS milliseconds each time the server
   reaches POINT (tests only, as `NMZS_TEST_CRASH`, `NMZS_TEST_FAIL` and
   `NMZS_TEST_STOP`); the rename test pauses at each record it writes.

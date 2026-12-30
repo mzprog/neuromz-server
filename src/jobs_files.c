@@ -50,7 +50,7 @@ unsigned char *unhex(const char *h, size_t *n) {
 }
 
 /* the datasets a request names: "datasets" (an array of names) or "dataset"; 0 = ok */
-int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
+int request_sets(const nmzp_val *req, char (**out)[NAME_N], int *n, api_error *e) {
     const nmzp_val *a = nmzp_get(req, "datasets");
     const char *one = nmzp_get_str(req, "dataset");
     size_t k;
@@ -66,8 +66,9 @@ int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
             if (!nm || !nmzp_name_valid(nm)) {
                 free(*out);
                 *out = NULL;
-                return api_fail(e, NMZP_E_INVALID_NAME, "datasets[%lu] is not a valid dataset name", (unsigned long)k);
+                return api_fail(e, NMZP_E_INVALID_NAME, "datasets[%zu] is not a valid dataset name", k);
             }
+            if (store_name_check("dataset", nm, e)) return free(*out), *out = NULL, -1; /* (2.3.0: any length) */
             snprintf((*out)[k], sizeof (*out)[k], "%s", nm);
         }
         *n = (int)a->n;
@@ -75,6 +76,7 @@ int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
     }
     if (!one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" (or \"datasets\") is required");
     if (!nmzp_name_valid(one)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", one);
+    if (store_name_check("dataset", one, e)) return -1; /* (2.3.0) any length its files take: it was 64 */
     if (!(*out = calloc(1, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     snprintf((*out)[0], sizeof (*out)[0], "%s", one);
     *n = 1;
@@ -83,7 +85,7 @@ int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
 
 /* the validation datasets a request names: "validations" (an array of names) or "validation", or none
  * (*n 0); 0 = ok */
-int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
+int request_vsets(const nmzp_val *req, char (**out)[NAME_N], int *n, api_error *e) {
     const nmzp_val *a = nmzp_get(req, "validations");
     const char *one = nmzp_get_str(req, "validation");
     size_t k;
@@ -91,16 +93,17 @@ int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
     *n = 0;
     if (!nmzp_is_nil(a)) {
         if (one) return api_fail(e, NMZP_E_BAD_REQUEST, "\"validation\" or \"validations\", not both");
-        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > 64)
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"validations\" is an array of 1 to 64 dataset names");
+        if (a->type != NMZP_ARRAY || a->n < 1 || a->n > INT_MAX) /* (2.3.0: any number; it was 64 at most) */
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"validations\" is an array of one or more dataset names");
         if (!(*out = calloc(a->n, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
         for (k = 0; k < a->n; k++) {
             const char *nm = nmzp_str(nmzp_at(a, k));
             if (!nm || !nmzp_name_valid(nm)) {
                 free(*out);
                 *out = NULL;
-                return api_fail(e, NMZP_E_INVALID_NAME, "validations[%lu] is not a valid dataset name", (unsigned long)k);
+                return api_fail(e, NMZP_E_INVALID_NAME, "validations[%zu] is not a valid dataset name", k);
             }
+            if (store_name_check("dataset", nm, e)) return free(*out), *out = NULL, -1; /* (2.3.0: any length) */
             snprintf((*out)[k], sizeof (*out)[k], "%s", nm);
         }
         *n = (int)a->n;
@@ -108,6 +111,7 @@ int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
     }
     if (!nmzp_get(req, "validation") || nmzp_is_nil(nmzp_get(req, "validation"))) return 0;
     if (!one || !nmzp_name_valid(one)) return api_fail(e, NMZP_E_INVALID_NAME, "\"validation\" is not a valid dataset name");
+    if (store_name_check("dataset", one, e)) return -1; /* (2.3.0) any length its files take: it was 64 */
     if (!(*out = calloc(1, sizeof **out))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     snprintf((*out)[0], sizeof (*out)[0], "%s", one);
     *n = 1;
@@ -116,14 +120,14 @@ int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e) {
 
 /* the content of the training datasets in order: one dataset's SHA-256, or a
  * SHA-256 of theirs; 0 = every one exists */
-int sets_sha(const char *project, char (*sets)[65], int n, char out[65]) {
+int sets_sha(const char *project, char (*sets)[NAME_N], int n, char out[65]) {
     char *buf;
     int k;
     out[0] = '\0';
     if (n == 1) return store_dataset_sha(project, sets[0], out);
     if (!(buf = malloc((size_t)n * 64 + 1))) return -1;
     for (k = 0; k < n; k++) {
-        char one[65];
+        char one[NAME_N];
         if (store_dataset_sha(project, sets[k], one)) {
             free(buf);
             return -1;
@@ -158,7 +162,7 @@ void job_extras(job *j, const nmzp_val *req) {
         long long sl = 0;
         free(j->sample_prime);
         j->sample_prime = sm ? job_strdup(sm) : NULL;
-        j->sample_length = req && nmzp_get_int(req, "sample_length", &sl) && sl > 0 ? (int)sl : JOB_SAMPLE_LENGTH;
+        j->sample_length = req && nmzp_get_int(req, "sample_length", &sl) && sl > 0 ? sl : JOB_SAMPLE_LENGTH;
     }
 }
 
@@ -177,7 +181,7 @@ void fill_from_body(job *j) {
     if (req && request_vsets(req, &j->vsets, &j->n_vsets, &e) != 0) j->n_vsets = 0;
     api_error_clear(&e);
     nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
-    snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && nmzp_name_valid(nf) ? nf : "");
+    snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && name_valid(nf) ? nf : "");
     job_extras(j, req);
     nmzp_val_free(req);
 }
@@ -195,20 +199,22 @@ static void num17_j(nmzp_jw *w, const char *k, double v) {
     nmzp_jw_raw(w, t);
 }
 
-void write_job(job *j) { /* lock held */
+static void write_record(job *j, int sync) { /* lock held */
     nmzp_buf b;
     nmzp_jw w;
     char path[CFG_PATH];
-    if (job_file(j->id, ".json", path, sizeof path)) return;
+    if (job_file(j->id, sync ? ".json" : ".progress", path, sizeof path)) return;
+    if (sync && j->state == J_RUNNING) plat_test_crash("job_sync", NULL); /* (tests: a running job's synced writes) */
     nmzp_buf_init(&b);
     nmzp_jw_init(&w, &b);
     nmzp_jw_obj(&w);
     nmzp_jw_kstr(&w, "id", j->id);
+    nmzp_jw_kint(&w, "writes", ++j->writes);
     nmzp_jw_kstr(&w, "type", j->type);
     nmzp_jw_kint(&w, "seq", j->seq);
     nmzp_jw_kstr(&w, "project", j->project);
     nmzp_jw_kstr(&w, "batch", j->batch_id);
-    nmzp_jw_kstr(&w, "tags", j->tags);
+    nmzp_jw_kstr(&w, "tags", JT(j->tags));
     nmzp_jw_kstr(&w, "as", j->as);
     nmzp_jw_knum(&w, "order", j->order); /* a waiting job's place */
     nmzp_jw_kbool(&w, "paused", j->paused);
@@ -315,12 +321,20 @@ void write_job(job *j) { /* lock held */
     if (j->body) hexs(&w, "request_mp", j->body, j->body_n);
     if (j->result_mp) hexs(&w, "result_mp", j->result_mp, j->result_n);
     nmzp_jw_end_obj(&w);
-    if (!b.oom && plat_write_file(path, b.data, b.len))
+    if (!b.oom && (sync ? plat_write_file(path, b.data, b.len) : plat_write_file_unsynced(path, b.data, b.len)))
         log_line(LOG_ERROR, "job", "id=%s message=%s", j->id, log_quote("cannot write the job's file"));
     else if (!b.oom)
-        j->disk[JOB_RECORD] = (long long)b.len;
+        j->disk[sync ? JOB_RECORD : JOB_PROGRESS] = (long long)b.len;
     nmzp_buf_free(&b);
+    if (sync && !b.oom && j->disk[JOB_PROGRESS] && !WORKING(j) && !job_file(j->id, ".progress", path, sizeof path)) {
+        plat_remove(path); /* (not running: ID.json is the newest, and the progress is over) */
+        j->disk[JOB_PROGRESS] = 0;
+    }
 }
+
+void write_job(job *j) { write_record(j, 1); }
+
+void write_progress(job *j) { write_record(j, 0); }
 
 void append_event(job *j, const jevent *ev) { /* lock held */
     char path[CFG_PATH], *h;
@@ -328,7 +342,7 @@ void append_event(job *j, const jevent *ev) { /* lock held */
     if (job_file(j->id, ".events", path, sizeof path) || !(h = malloc(ev->n * 2 + 1))) return;
     nmzp_hex(ev->data, ev->n, h);
     if ((f = plat_fopen(path, "ab")) != NULL) {
-        const int k = fprintf(f, "%ld %s %s\n", ev->id, ev->type, h);
+        const int k = fprintf(f, "%" PRId64 " %s %s\n", ev->id, ev->type, h);
         if (fclose(f) == 0 && k > 0) j->disk[JOB_EVENTS] += k;
     }
     free(h);

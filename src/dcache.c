@@ -36,7 +36,7 @@ static plat_mutex g_mu = PLAT_MUTEX_INIT;
 static centry *g_list;
 static size_t g_bytes;
 static long long g_tick;
-static long g_hits, g_disk_hits, g_parses;
+static int64_t g_hits, g_disk_hits, g_parses;
 static NMZS_TLS const char *t_source = ""; /* where this thread's last table came from (the job's timing line) */
 
 const char *dcache_last_source(void) { return t_source; }

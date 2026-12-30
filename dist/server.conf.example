@@ -46,7 +46,8 @@ handshake_timeout_s = 10
 listen_backlog = 128
 
 # At a stop, the most seconds the connections get to send their last frames and close, before the
-# server goes on stopping.
+# server goes on stopping. Under systemd the unit's TimeoutStopSec must be longer than this and
+# [jobs] stop_wait_s together (dist/neuromz-server.service says how to set it).
 # 0 or more
 shutdown_wait_s = 15
 
@@ -326,7 +327,8 @@ split_rows = 10000
 # dir =
 
 # At a stop, the most seconds the subscriptions to jobs (jobs.subscribe) get to send the jobs' end and
-# close, before the jobs' records are freed.
+# close, before the jobs' records are freed. Under systemd the unit's TimeoutStopSec must be longer
+# than this and [network] shutdown_wait_s together (dist/neuromz-server.service says how).
 # 0 or more
 stop_wait_s = 10
 

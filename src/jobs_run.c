@@ -53,7 +53,7 @@ static int health_now(job *j, int epoch) {
  * the library's own resume state, so a crash at any point of the write leaves the old checkpoint or the new one,
  * each with its own position. Outside the lock; a failed save is logged and training goes on */
 static void checkpoint(job *j, nmz_net *net, int epoch, int64_t at_batch, int64_t n_batches) {
-    char ver[100], app[200];
+    char ver[NAME_X], app[200];
     int created = 0;
     api_error ce;
     if (!net || !j->run_owner) return;
@@ -63,7 +63,7 @@ static void checkpoint(job *j, nmz_net *net, int epoch, int64_t at_batch, int64_
     snprintf(app, sizeof app, "{\"job\":\"%s\",\"epoch\":%d,\"batch\":%" PRId64 ",\"batches\":%" PRId64 "}", j->id, epoch,
              at_batch, n_batches);
     nmz_net_set_app_data(net, app);
-    if (strlen(ver) <= 64 &&
+    if (store_model_name_valid(ver) && /* (2.3.0: a model's name leaves room for it, store_name_room) */
         !store_put_model(j->project, ver, j->run_owner, "server", net, 1, NULL, NULL, &created, &ce)) {
         store_model_set_job(j->project, ver, j->id);
         plat_test_crash("ckpt_meta", NULL);
@@ -118,7 +118,7 @@ static void make_sample(job *j, nmz_net *net, int epoch) {
         nmzp_buf_free(&b);
     }
     add_sample(j, epoch, text);
-    write_job(j);
+    write_progress(j); /* (2.3.0: not synced; it was, after every epoch) */
     plat_unlock(&g_mu);
 }
 
@@ -156,6 +156,7 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
         num_or_null(&w, "val_psnr", info->val_psnr, 1);
     }
     nmzp_mw_kfloat(&w, "learning_rate", info->learning_rate);
+    /* (2.3.0: int64_t in the library) an event's ints are sizes to a client without wide_sizes (api_size_scan) */
     nmzp_mw_kint(&w, "clipped_batches", info->clipped_batches);
     nmzp_mw_kbool(&w, "improved", info->improved);
     if (info->measured_in_training) /* (2.3.0) loss and accuracy as the epoch trained: a job of one epoch */
@@ -179,7 +180,7 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
     nmzp_mw_kint(&w, "total", steps_total(j));
     nmzp_mw_end_map(&w);
     if (!nmzp_mw_done(&w)) push_event(j, "epoch", b.data, b.len);
-    write_job(j);
+    write_progress(j); /* (2.3.0: not synced: a checkpoint's position is written, synced, by push_state) */
     stop = j->cancel || j->interrupt || g_stopping;
     plat_unlock(&g_mu);
     nmzp_buf_free(&b);
@@ -427,7 +428,8 @@ static int run_importance(job *j, nmz_net *net, const nmzp_val *req, int64_t lim
     int g, k, r, rc = -1;
     long long v;
     if (nmzp_get_int(req, "repeats", &v)) {
-        if (v < 1 || v > 1000) return api_fail(e, NMZP_E_BAD_REQUEST, "repeats is 1..1000");
+        /* (2.3.0) up to an int's (the library's count; it was at most 1000): the memory they take is the bound */
+        if (v < 1 || v > INT_MAX) return api_fail(e, NMZP_E_BAD_REQUEST, "repeats is 1 or more");
         io.repeats = (int)v;
     }
     if (nmzp_get_int(req, "seed", &v)) io.seed = (uint64_t)v;
@@ -520,7 +522,7 @@ out:
  * state, PRNG, step counter: FORMATS.md), so the stage trains as it would from the file, and the GPU does not wait
  * for the read and the upload. Anything else the worker starts, or none, and the net goes. */
 static NMZS_TLS nmz_net *t_kept;
-static NMZS_TLS long t_kept_version;
+static NMZS_TLS int64_t t_kept_version;
 static NMZS_TLS char t_kept_for[24], t_kept_from[24];
 
 void run_kept_drop(const char *unless) {
@@ -534,7 +536,7 @@ void run_kept_drop(const char *unless) {
  * this worker then starts (*net is NULL then; the lock is not held) */
 static void keep_for_next(job *j, nmz_net **net) {
     char path[CFG_PATH], storage[8];
-    long version;
+    int64_t version;
     api_error e;
     job *n;
     memset(&e, 0, sizeof e);
@@ -567,8 +569,8 @@ typedef struct prefetch {
     int started, n;
     int64_t n_inputs;
     double looked; /* when the model's queue was last looked at */
-    char project[65], job[24];
-    char (*names)[65];
+    char project[NAME_N], job[24];
+    char (*names)[NAME_N];
     int *kinds;          /* each name's: 0 a training dataset, WORK_DATA_VALIDATION, or 1 normalize_from */
     unsigned char *body; /* the job's request */
     size_t body_n;
@@ -758,7 +760,7 @@ static int found_result(job *j, const char *path, const user *owner) {
         r.val_random = app_int(a, "val_random");
         ok = 1;
         if (j->as[0]) { /* its saved version MODEL@as, unless it was written before the stop */
-            char ver[100], who[24] = "";
+            char ver[NAME_N * 2 + 1], who[24] = "";
             snprintf(ver, sizeof ver, "%s@%s", j->model, j->as);
             if (store_model_job(j->project, ver, who) || strcmp(who, j->id)) {
                 nmz_net *full = NULL;
@@ -877,7 +879,7 @@ void run_job(job *j) {
     nmz_net *net = NULL, *kept = NULL;
     nmz_dataset *ds = NULL, *vds = NULL, **parts = NULL;
     int n_parts = 0, k, saved_model = 0, from_memory = 0;
-    long kept_version = 0;
+    int64_t kept_version = 0;
     char kept_from[24] = "";
     prefetch pf;
     nmz_parts_opts po;
@@ -885,7 +887,7 @@ void run_job(job *j) {
     nmz_train_result res;
     nmzp_val *req = NULL;
     char path[CFG_PATH], used[8], storage[8], want[8];
-    long version;
+    int64_t version;
     int64_t limit = 0;
     long long max_epochs;
     int header = -1, hb, on_gpu = 0, requeue = 0, timed = 0;
@@ -924,7 +926,7 @@ void run_job(job *j) {
     plat_unlock(&g_mu);
     if (work_gpu_driver(req, &e) || work_device(want, used, sizeof used, &e)) goto failed;
     {
-        long keep = -1; /* keep_alive: checked at submit; the GPU stays this long after the job */
+        int64_t keep = -1; /* keep_alive: checked at submit; the GPU stays this long after the job */
         api_error ke = {0};
         if (!work_keep_alive(req, j->project, j->owner, &keep, &ke)) work_device_keep(keep);
         api_error_clear(&ke);
@@ -952,8 +954,8 @@ void run_job(job *j) {
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, &e)) goto failed;
     if (j->restarted && !strcmp(j->type, "train") && found_result(j, path, &owner)) goto done; /* (2.3.0) */
     if (j->resume_epoch > 0) { /* resumed after a restart: the net of its checkpoint, the run goes on from there */
-        char ver[100], cstorage[8];
-        long cv;
+        char ver[NAME_X], cstorage[8];
+        int64_t cv;
         api_error ce;
         memset(&ce, 0, sizeof ce);
         snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
@@ -1265,7 +1267,7 @@ void run_job(job *j) {
         snprintf(j->output_model, sizeof j->output_model, "%s", j->model);
         saved_model = 1; /* the model's file is this net now */
         if (j->as[0]) { /* also a read-only saved version MODEL@as (replaced when the same version is saved again) */
-            char ver[100];
+            char ver[NAME_N * 2 + 1];
             int vc = 0;
             snprintf(ver, sizeof ver, "%s@%s", j->model, j->as);
             if (store_put_model(j->project, ver, &owner, "server", net, 1, NULL, NULL, &vc, &e)) goto failed;

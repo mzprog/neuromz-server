@@ -43,7 +43,7 @@
 #include "server.h"
 
 typedef struct mc_entry {
-    char project[65], name[65], device[8];
+    char project[NAME_N], name[NAME_N], device[8];
     unsigned long long stamp;
     nmz_net *net;
     size_t bytes;
@@ -140,7 +140,7 @@ int mcache_load(const char *project, const char *name, const char *path, unsigne
     return 0;
 }
 
-void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok) {
+void mcache_done(mcache_ref *ref, nmz_net *net, int64_t keep_s, int ok) {
     mc_entry **pp, *victims = NULL, **vt = &victims, *x = (mc_entry *)ref->entry, *mine = NULL, *kept = NULL;
     double now = nmzp_clock();
     size_t bytes, limit = limit_bytes();

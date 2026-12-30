@@ -339,7 +339,7 @@ static int raw_frame(nmzp_socket s, nmzp_buf *rx, int ms, nmzp_frame_head *h, nm
 /* --------------------------------------------------------------- tests */
 
 /* a handshake as the admin whose HELLO carries the given minor; out: WELCOME's and health's "protocol" */
-static void hello_minor(int minor, char welcome[16], char health[16]) {
+static void hello_as(int minor, const char *client, const char *version, char welcome[16], char health[16]) {
     char err[200];
     nmzp_socket s = nmzp_connect("127.0.0.1", g_port, 3000, err, sizeof err);
     nmzp_buf rx, pl, hello;
@@ -363,8 +363,8 @@ static void hello_minor(int minor, char welcome[16], char health[16]) {
         nmzp_buf_add(&hello, pre, sizeof pre);
         nmzp_mw_init(&w, &hello);
         nmzp_mw_map(&w);
-        nmzp_mw_kstr(&w, "client", "integration");
-        nmzp_mw_kstr(&w, "version", "0");
+        nmzp_mw_kstr(&w, "client", client);
+        nmzp_mw_kstr(&w, "version", version);
         nmzp_mw_kstr(&w, "auth", "hmac-sha256");
         nmzp_mw_kbin(&w, "nonce", nc, 32);
         nmzp_mw_kbin(&w, "key_id", kid, 8);
@@ -392,6 +392,10 @@ static void hello_minor(int minor, char welcome[16], char health[16]) {
     nmzp_buf_free(&pl);
     nmzp_buf_free(&hello);
     if (s != NMZP_NO_SOCKET) nmzp_close(s);
+}
+
+static void hello_minor(int minor, char welcome[16], char health[16]) {
+    hello_as(minor, "integration", "0", welcome, health);
 }
 
 /* the version both sides speak: the smaller minor (§5.4), said by WELCOME, health and server.info */
@@ -1769,12 +1773,48 @@ static int set_json_number(char **text, const char *key, const char *value) {
     return 0;
 }
 
+static const char *str_or(const nmzp_val *v, const char *key, const char *dflt);
+
+/* the str of "KEY":"..." in a job's file set to value */
+static int set_json_str(char **text, const char *key, const char *value) {
+    char want[80], *at, *end, *out;
+    size_t n;
+    snprintf(want, sizeof want, "\"%s\":\"", key);
+    if (!(at = strstr(*text, want))) return -1;
+    at += strlen(want);
+    if (!(end = strchr(at, '"'))) return -1;
+    n = strlen(*text) - (size_t)(end - at) + strlen(value) + 1;
+    if (!(out = malloc(n))) return -1;
+    snprintf(out, n, "%.*s%s%s", (int)(at - *text), *text, value, end);
+    free(*text);
+    *text = out;
+    return 0;
+}
+
+/* the job id's file as the server wrote it, its numbers (keys k, values v: n of them) and its state (NULL: as it is)
+ * set; the server is stopped */
+static void edit_job_file(const char *id, const char *const *k, const char *const *val, int n, const char *state) {
+    char jobs[1100], path[1200], name[40], *text;
+    size_t len;
+    int i, bad = 0;
+    path_in(jobs, sizeof jobs, "jobs");
+    snprintf(name, sizeof name, "%s.json", id);
+    plat_join(path, sizeof path, jobs, name);
+    text = plat_read_file(path, 1 << 20, &len);
+    bad = !text;
+    for (i = 0; i < n && !bad; i++) bad = set_json_number(&text, k[i], val[i]) != 0;
+    if (!bad && state) bad = set_json_str(&text, "state", state) != 0;
+    CHECK(!bad, "the job's file %s to change", path);
+    if (!bad) plat_write_file(path, text, strlen(text));
+    free(text);
+}
+
 static void t_wide_sizes(void) {
     req r;
     nmzp_val *v = NULL;
     nmzp_error e = {0};
     long long x = 0;
-    char id[24], st[24];
+    char id[24], id2[24], st[24];
     int k;
     long long before = 0, version0 = 0, version1 = -1, jobs0 = -1;
     make_xor("it-wide", NULL);
@@ -1906,18 +1946,17 @@ static void t_wide_sizes(void) {
     CHECK(v && !strcmp(job_state(id, st, sizeof st), "succeeded"), "the job %s ends (%s)", id, st);
     nmzp_val_free(v);
     v = NULL;
+    submit("it-xor", "it-xor", 2, 0, NULL, id2, sizeof id2); /* (2.3.0) and one that failed, to retry */
+    v = job_end(id2);
+    CHECK(v && !strcmp(job_state(id2, st, sizeof st), "succeeded"), "the job %s ends (%s)", id2, st);
+    nmzp_val_free(v);
+    v = NULL;
     proc_stop(&g_proc);
     {
-        char jobs[1100], path[1200], name[40], *text;
-        size_t n;
-        path_in(jobs, sizeof jobs, "jobs");
-        snprintf(name, sizeof name, "%s.json", id);
-        plat_join(path, sizeof path, jobs, name);
-        text = plat_read_file(path, 1 << 20, &n);
-        CHECK(text && !set_json_number(&text, "batches", "3000000000") && !set_json_number(&text, "batches_done", "6000000000"),
-              "the job's file %s to change", path);
-        if (text) plat_write_file(path, text, strlen(text));
-        free(text);
+        static const char *const k1[] = {"batches", "batches_done"}, *const v1[] = {"3000000000", "6000000000"};
+        static const char *const k2[] = {"batches_done"}, *const v2[] = {"6000000000"};
+        edit_job_file(id, k1, v1, 2, "failed");
+        edit_job_file(id2, k2, v2, 1, "failed"); /* (its run's mini-batches past 2^31-1; a retry's start from 0) */
     }
     CHECK(start_server(NULL, NULL) == 0, "the server starts again");
     begin(&r, "jobs.status");
@@ -1955,6 +1994,66 @@ static void t_wide_sizes(void) {
         nmzp_buf_free(&r.b);
         nmzp_error_clear(&e);
     }
+    /* (2.3.0) jobs.list to a client without wide_sizes: the list, the job with a size past 2^31-1 in it without that
+     * size (it refused the whole list), every other job whole */
+    begin(&r, "jobs.list");
+    CHECK(call_sized(0, &r, &v, &e) == 0, "jobs.list to a client without wide_sizes: answered (%s)", nmzp_error_message(&e));
+    {
+        const nmzp_val *items = nmzp_get(v, "items"), *it = NULL, *it2 = NULL;
+        size_t i;
+        long long b = -1, d = -1, t = -1;
+        for (i = 0; items && i < items->n; i++) {
+            const char *jid = nmzp_get_str(items->items[i], "id");
+            if (jid && !strcmp(jid, id)) it = items->items[i];
+            if (jid && !strcmp(jid, id2)) it2 = items->items[i];
+        }
+        CHECK(it && !nmzp_get(it, "done") && !nmzp_get(nmzp_get(it, "progress"), "batches") &&
+                  nmzp_get_int(nmzp_get(it, "progress"), "epoch", &x) && !strcmp(str_or(it, "state", ""), "failed"),
+              "the job %s is listed without its sizes past 2^31-1 (done, progress.batches), the rest there", id);
+        CHECK(it2 && !nmzp_get(it2, "done") && nmzp_get_int(it2, "total", &t) && t > 0 &&
+                  nmzp_get_int(nmzp_get(it2, "progress"), "batches", &b) && b > 0,
+              "the job %s without done (past 2^31-1), with total (%lld) and progress.batches (%lld)", id2, t, b);
+        for (i = 0; items && i < items->n; i++) {
+            const char *jid = nmzp_get_str(items->items[i], "id");
+            if (jid && strcmp(jid, id) && strcmp(jid, id2) && !nmzp_get(items->items[i], "done")) d = (long long)i;
+        }
+        CHECK(d < 0, "every other job has its sizes (item %lld has no \"done\")", d);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.list");
+    x = 0;
+    CHECK(call_sized(1, &r, &v, &e) == 0 && nmzp_get(v, "items") && nmzp_get(v, "items")->n &&
+              nmzp_get_int(nmzp_get(v, "items")->items[0], "done", &x) && x == 6000000000LL,
+          "jobs.list to a client with wide_sizes: whole (the newest's done %lld): %s", x, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* jobs.retry of a job whose run went past 2^31-1 mini-batches: the retried job starts from 0, and fits */
+    begin(&r, "jobs.retry");
+    nmzp_mw_kstr(&r.w, "id", id2);
+    x = -1;
+    CHECK(call_sized(0, &r, &v, &e) == 0 && nmzp_get_int(v, "done", &x) && x == 0,
+          "jobs.retry of %s to a client without wide_sizes: retried (done %lld): %s", id2, x, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    v = job_end(id2);
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "the retried job %s ends: %s", id2, str_or(v, "state", "?"));
+    nmzp_val_free(v);
+    v = NULL;
+    begin(&r, "jobs.retry"); /* one that would not fit after the retry either: 2 epochs of 3 x 10^9 */
+    nmzp_mw_kstr(&r.w, "id", id);
+    CHECK(call_sized(0, &r, &v, &e) == 1 && wide_refusal(&e, "total", "6000000000") &&
+              strstr(nmzp_error_message(&e), "nothing was changed"),
+          "jobs.retry of a job whose retry is past 2^31-1 to a client without wide_sizes: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.delete");
+    nmzp_mw_kstr(&r.w, "id", id2);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "delete the job %s", id2);
     begin(&r, "jobs.delete");
     nmzp_mw_kstr(&r.w, "id", id);
     CHECK(!strcmp(result(g_admin, &r), "ok"), "delete the job %s", id);
@@ -3229,7 +3328,11 @@ static void t_memory_plan(void) {
     const nmzp_val *jobs;
     req r;
     proc_stop(&g_proc);
+    /* (2.3.0) the stages made 1.5 s apart, as a loaded machine may: stage 1 is refused for memory before stage 2 is
+     * queued unless no stage starts before the plan is whole (it then failed alone, and its plan was cancelled) */
+    plat_setenv("NMZS_TEST_PAUSE", "plan_stage:1500");
     CHECK(start_server("compute.max_ram_mb", "1") == 0, "the server starts with max_ram_mb 1");
+    plat_setenv("NMZS_TEST_PAUSE", "");
     n += (size_t)snprintf(csv + n, sizeof csv - n, "a,b,y\n");
     for (k = 0; k < 200; k++) n += (size_t)snprintf(csv + n, sizeof csv - n, "%d,%d,%d\n", k & 1, (k >> 1) & 1, (k ^ (k >> 1)) & 1);
     CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-mplan", "csv", csv, n, NULL), "ok"), "upload it-mplan (200 rows)");
@@ -4211,6 +4314,56 @@ static void t_crash_resume(void) {
     remove(ref_path);
     proc_stop(&g_proc);
     CHECK(start_server(NULL, NULL) == 0, "the server starts again with its defaults");
+}
+
+/* (2.3.0) a job's progress at each epoch is written without waiting for the disk: its file is synced at its state's
+ * changes and with its checkpoints, which the crash tests cover. 5000 epochs on 4 rows, with NMZS_TEST_CRASH ending
+ * the server at the 40th synced write of a running job's file: the job ends, the server lives (before, each epoch
+ * synced the file: the server ended at epoch 40, and the run took tens of seconds) */
+static void t_epoch_sync(void) {
+    const char *csv = "a,b,y\n0,0,0\n0,1,1\n1,0,1\n1,1,0\n";
+    char id[24] = "", st[24] = "?";
+    double t0, took;
+    int k;
+    proc_stop(&g_proc);
+    plat_setenv("NMZS_TEST_CRASH", "job_sync:40");
+    CHECK(start_server(NULL, NULL) == 0, "the server starts (a running job's 40th synced write ends it)");
+    plat_setenv("NMZS_TEST_CRASH", "");
+    CHECK(cancel_unended() == 0, "no job of an earlier test runs beside it");
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-sync", "csv", csv, strlen(csv), NULL), "ok"), "upload it-sync");
+    make_xor("it-sync", NULL);
+    t0 = nmzp_clock();
+    submit("it-sync", "it-sync", 5000, 1, "cpu", id, sizeof id);
+    for (k = 0; id[0] && k < 6000 && not_ended(job_state(id, st, sizeof st)) && server_alive(); k++) nmzp_sleep_ms(50);
+    took = nmzp_clock() - t0;
+    CHECK(!strcmp(st, "succeeded") && server_alive(), "5000 epochs on 4 rows: %s, the server %s, in %.1f s", st,
+          server_alive() ? "lives" : "ended at its 40th synced write of the job's file", took);
+    printf("epoch_sync: 5000 epochs on 4 rows in %.2f s\n", took);
+    proc_stop(&g_proc);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    {
+        nmzp_val *v = get("jobs.status", "id", id);
+        long long ep = 0;
+        nmzp_get_int(nmzp_get(v, "progress"), "epoch", &ep);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && ep == 5000,
+              "after a restart the job is read back as it ended: %s, epoch %lld", str_or(v, "state", "?"), ep);
+        nmzp_val_free(v);
+    }
+}
+
+/* (2.3.0) no-fixed-limits: a HELLO's client name and version of any length (they were at most 64 and 32 bytes),
+ * logged whole; the rest (tags, validations, an import's files, names) is the conformance suite's */
+static void t_no_fixed_limits(void) {
+    char client[301], version[201], welcome[16], health[16];
+    memset(client, 'c', 300);
+    client[300] = '\0';
+    memcpy(client, "it-client-", 10);
+    memset(version, '9', 200);
+    version[200] = '\0';
+    hello_as(NMZP_PROTOCOL_MINOR, client, version, welcome, health);
+    CHECK(welcome[0] && health[0], "a HELLO with a client name of 300 bytes and a version of 200: welcomed (%s, %s)",
+          welcome[0] ? welcome : "no WELCOME", health[0] ? health : "no answer");
+    CHECK(log_has(client, version), "the log names the client and its version whole");
 }
 
 static void t_structure(void) {
@@ -6211,6 +6364,17 @@ static void t_gpu_stages(void) {
     stages_same("it-stw", "it-stw-apart", "it-stw-apart2", "windows");
 }
 
+/* it-xor, the dataset and the model trained on it, that most tests use */
+static void setup_xor(void) {
+    char id[24], st[24];
+    int k;
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-xor", "csv", k_xor, strlen(k_xor), NULL), "ok"), "upload xor");
+    make_xor("it-xor", NULL);
+    submit("it-xor", "it-xor", 0, 0, NULL, id, sizeof id);
+    for (k = 0; k < 300 && strcmp(job_state(id, st, sizeof st), "succeeded"); k++) nmzp_sleep_ms(100);
+    CHECK(!strcmp(st, "succeeded"), "train it-xor: %s", st);
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     const char *only = NULL;
@@ -6291,7 +6455,12 @@ int main(int argc, char **argv) {
     if (only) { /* (2.3.0) one test that needs nothing before it */
         if (!strcmp(only, "crash_resume")) t_crash_resume();
         else if (!strcmp(only, "rename_newest")) t_rename_newest();
-        else fprintf(stderr, "--only: crash_resume or rename_newest (no other)\n"), g_fails++;
+        else if (!strcmp(only, "epoch_sync")) t_epoch_sync();
+        else if (!strcmp(only, "no_fixed_limits")) t_no_fixed_limits();
+        else if (!strcmp(only, "wide_sizes")) setup_xor(), t_wide_sizes();
+        else if (!strcmp(only, "memory_plan")) t_memory_plan();
+        else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, no_fixed_limits, wide_sizes or memory_plan "
+                     "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
         return g_fails ? 1 : 0;
@@ -6336,15 +6505,7 @@ int main(int argc, char **argv) {
             free(t);
         }
     }
-    CHECK(!strcmp(upload(g_admin, "datasets.upload", "it-xor", "csv", k_xor, strlen(k_xor), NULL), "ok"), "upload xor");
-    make_xor("it-xor", NULL);
-    {
-        char id[24], st[24];
-        int k;
-        submit("it-xor", "it-xor", 0, 0, NULL, id, sizeof id);
-        for (k = 0; k < 300 && strcmp(job_state(id, st, sizeof st), "succeeded"); k++) nmzp_sleep_ms(100);
-        CHECK(!strcmp(st, "succeeded"), "train it-xor: %s", st);
-    }
+    setup_xor();
     t_protocol_version();
     t_malformed();
     t_concurrent_clients();
@@ -6377,6 +6538,8 @@ int main(int argc, char **argv) {
     t_one_epoch();
     t_train_resume();
     t_crash_resume();
+    t_epoch_sync();
+    t_no_fixed_limits();
     t_model_ops();
     t_token_model();
     t_text_rows();

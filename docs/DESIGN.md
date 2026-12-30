@@ -238,6 +238,15 @@ sharing `jobs_internal.h`.
   storage, version, times, description, `write_seq`, `job`, `upload_sha256`). Names pass
   `nmzp_name_valid` before joining a directory (no traversal by construction). Files are written to
   a temporary name and renamed under the store's lock: readers see old or new, never half.
+  (2.3.0, `no-fixed-limits`) A name has no fixed length: `store_name_check` bounds one by the file
+  system's limit for a file name in its folder (`plat_name_max`: `pathconf(_PC_NAME_MAX)`, 255 on
+  Windows) less the longest suffix the store adds (a model's `@checkpoint.meta.json`, 21; a
+  dataset's or a version's `.meta.json`, 10; a project or a user: the smaller of the models' and the
+  datasets' room), `invalid_name` saying both lengths. Name buffers are `NAME_N` (the system's
+  `NAME_MAX` + 1). A temporary file whose name would be too long takes a short one (`.PID.K.tmp`,
+  the store's `.HEX.tmp`); an upload's partial file names `#SHA` of the name when project, user and
+  name do not fit together. Tags, token names and the HELLO's client and version are text of any
+  length.
 - **Client models** (`save=client`) live in `models_dir/.client/` per project, keep metadata and
   survive restarts (a restart must not lose a user's models); retention deletes them.
 - **Metadata is JSON**, for people too; the description is kept as MessagePack (`desc_mp`, hex) and
@@ -382,9 +391,12 @@ sharing `jobs_internal.h`.
   is the first, for older clients), each held against deletion while the job lives, read as a single
   validation set (own `val_rows`, own windows) and joined into the job's copy; `validation_sha` is
   the hash of their hashes.
-- **One file per job** in `[jobs] dir`: `ID.json` (job and request, rewritten at each state change
-  and epoch), `ID.events` (numbered events, appended, so a long job never rewrites a growing file),
-  `ID.batch.json`. Ids keep counting across restarts. Finished jobs stay until `jobs.delete`, or
+- **One file per job** in `[jobs] dir`: `ID.json` (job and request, rewritten and synced at each
+  state change and checkpoint), `ID.progress` (2.3.0: the same record as a running job's epochs and
+  sample texts change it, written whole and renamed into place without a sync, so that short
+  epochs do not wait for the disk; both carry `writes`, and at start-up the newer is read, an
+  `ID.json` without `writes` alone; it goes when the job stops running), `ID.events` (numbered
+  events, appended, so a long job never rewrites a growing file), `ID.batch.json`. Ids keep counting across restarts. Finished jobs stay until `jobs.delete`, or
   `keep_finished_hours` when positive (default 0); a batch goes with its last job.
 - **Restarts:** queued jobs reclaim their models and datasets. A job found running (a crash) or
   interrupted by a stop is re-queued when its model version and dataset SHA-256s (a hash of hashes
@@ -497,7 +509,7 @@ sharing `jobs_internal.h`.
   lock), or the request's `labels` / `as` (the last stage's). A stage that cannot be queued cancels
   the ones queued before it. The answer is the plan (stages, how each dataset was cut) and the jobs.
 - **Samples:** `sample` (a prime) makes a training job of a text model generate `sample_length`
-  (200, at most 4000) characters with seed 1 after each epoch, or at the end of a plan's stage,
+  (200; 2.3.0: any number, it was at most 4000) characters with seed 1 after each epoch, or at the end of a plan's stage,
   outside the lock; the newest 10 are kept in the job (`sample`) and sent as `sample` events. A
   failed generation is logged and training goes on.
 - **Checkpoints:** every `checkpoint_every` epochs (the request's, else `[jobs]`, default 0), and
@@ -540,7 +552,12 @@ sharing `jobs_internal.h`.
 - **Test points** (tests only): `NMZS_TEST_CRASH=POINT:N` ends the process (`_exit`) the Nth time
   at POINT (`ckpt_begin`, `ckpt_partial` (the temporary file cut to half first), `ckpt_tmp`,
   `ckpt_renamed`, `ckpt_meta`, `ckpt_end`, `final_partial`, `final_tmp`, `final_renamed`,
-  `final_end`, `model_*`); `NMZS_TEST_FAIL=train_batch:N` fails a training run at its Nth batch.
+  `final_end`, `model_*`, `job_sync`: a running job's synced write of `ID.json`);
+  `NMZS_TEST_FAIL=train_batch:N` fails a training run at its Nth batch; `NMZS_TEST_PAUSE=POINT:MS`
+  waits there (`rename_record`, `plan_stage`: after each stage of a plan is made).
+- **A plan is queued whole** (2.3.0): its stages are made with `plan_making` set (not in the file)
+  and none starts until all are queued (`jobs_plan_made`), so a first stage refused for memory
+  finds the stages after it and waits paused, rather than failing alone.
 - **Metrics:** jobs train with `output_metrics` on: bce outputs' AUC on epoch events (one extra
   validation pass, only with bce heads and a validation split).
 - **Collapse checks:** the program's checks and thresholds (dead relu units, constant outputs, a
@@ -548,8 +565,8 @@ sharing `jobs_internal.h`.
   (batch size, at most 256) of the first dataset, outside the queue's lock. Each warning appears
   once per run, in the epoch event (`warnings`: code, epoch, numbers, message) and the job's object
   and file, so it survives restarts.
-- **Tags:** one comma-separated field (at most 4 names, 104 bytes), persisted; `jobs.list` matches
-  exactly.
+- **Tags:** one comma-separated field (2.3.0: any number of names of any length; it was at most 4
+  names, 104 bytes), persisted; `jobs.list` matches exactly.
 
 ## Inference, the model cache and generation
 

@@ -89,6 +89,9 @@ char *plat_read_file(const char *path, size_t max, size_t *n);
 long long plat_read_line(FILE *f, char **buf, size_t *cap);
 /* write a whole file atomically (temp file + replace); 0 = ok */
 int plat_write_file(const char *path, const void *p, size_t n); /* whole, then renamed into place (synced: below) */
+/* (2.3.0) the same, atomic, without waiting for the disk (sync_writes or not): what a crash may lose, and the
+ * server can do without (a job's progress between its synced writes) */
+int plat_write_file_unsynced(const char *path, const void *p, size_t n);
 /* (2.3.0) a file and the directory of a path on the disk before it counts as written; off with set_sync(0)
  * ([storage] sync_writes): 0 = ok */
 void plat_set_sync(int on);
@@ -103,6 +106,9 @@ void plat_test_pause(const char *point); /* (2.3.0) tests only: NMZS_TEST_PAUSE=
 int plat_remove_stale_tmp(const char *dir);
 /* the names of the regular files in dir ending in suffix: calls fn(name) for each */
 int plat_list_dir(const char *dir, const char *suffix, void (*fn)(const char *name, void *user), void *user);
+/* (2.3.0) the longest file name the file system takes in dir (its nearest existing folder): POSIX pathconf's
+ * _PC_NAME_MAX, at most PLAT_NAME_MAX; Windows 255 (NTFS, exFAT, FAT32's long names) */
+int plat_name_max(const char *dir);
 /* dir + sep + name into out; -1 if it does not fit */
 int plat_join(char *out, size_t n, const char *dir, const char *name);
 /* the canonical absolute form of an existing path (symlinks resolved); 0 = ok */
@@ -128,6 +134,17 @@ char *plat_read_password(const char *prompt);
 void plat_on_stop(volatile int *flag);
 
 /* ------------------------------------------- the server's default places */
+
+/* (2.3.0) the system's limit for a file name (NAME_MAX of <limits.h>; Windows 255): the longest name the server
+ * keeps for what becomes a file name (PROTOCOL.md §1: user, project, model and dataset names) */
+#if !defined(_WIN32)
+#include <limits.h>
+#endif
+#if defined(NAME_MAX) && !defined(_WIN32)
+#define PLAT_NAME_MAX NAME_MAX
+#else
+#define PLAT_NAME_MAX 255
+#endif
 
 #define PLAT_CONFIG_PATH 4096 /* a path: config.h's CFG_PATH (the system's PATH_MAX; 1024 before 2.3.0) */
 /* where state lives by default: %ProgramData%\NeuroMZ; systemd's

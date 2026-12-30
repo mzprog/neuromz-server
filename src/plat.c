@@ -982,17 +982,23 @@ int plat_remove_stale_tmp(const char *dir) {
     return st.n;
 }
 
-static int write_file_as(const char *path, const char *tmp, const void *p, size_t n);
+static int write_file_as(const char *path, const char *tmp, const void *p, size_t n, int sync);
 
-int plat_write_file(const char *path, const void *p, size_t n) {
+static int write_file(const char *path, const void *p, size_t n, int sync) {
     /* (2.3.0) the temporary name in memory of its own: in 1100 bytes, a longer path's was cut, and written beside
      * the wrong file */
     size_t tn = strlen(path) + 64;
     char *tmp = malloc(tn);
     static unsigned long counter;
     unsigned long k;
+    const char *base;
     int r;
     if (!tmp) return -1;
+    base = strrchr(path, '/');
+#if defined(_WIN32)
+    if (strrchr(path, '\\') && (!base || strrchr(path, '\\') > base)) base = strrchr(path, '\\');
+#endif
+    base = base ? base + 1 : path;
     /* a unique temporary name next to the target, then an atomic replace */
 #if defined(_WIN32)
     k = (unsigned long)InterlockedIncrement((volatile LONG *)&counter);
@@ -1001,12 +1007,35 @@ int plat_write_file(const char *path, const void *p, size_t n) {
     k = __sync_add_and_fetch(&counter, 1);
     snprintf(tmp, tn, "%s.%lu.%lu.tmp", path, (unsigned long)getpid(), k);
 #endif
-    r = write_file_as(path, tmp, p, n);
+    r = write_file_as(path, tmp, p, n, sync);
+    if (r) { /* (2.3.0) a name its file system takes, but not with the temporary's ending (a long model or dataset
+              * name): .PID.K.tmp in its folder, which start-up removes as it does the others */
+        char *dir = malloc(strlen(path) + 2);
+        size_t tl = strlen(tmp) - (size_t)(base - path);
+        if (dir) {
+            snprintf(dir, strlen(path) + 2, "%.*s", base > path ? (int)(base - path) : 1, base > path ? path : ".");
+            if (tl > (size_t)plat_name_max(dir)) {
+                snprintf(tmp, tn, "%.*s.%lu.%lu.tmp", (int)(base - path), path,
+#if defined(_WIN32)
+                         (unsigned long)GetCurrentProcessId(),
+#else
+                         (unsigned long)getpid(),
+#endif
+                         k);
+                r = write_file_as(path, tmp, p, n, sync);
+            }
+            free(dir);
+        }
+    }
     free(tmp);
     return r;
 }
 
-static int write_file_as(const char *path, const char *tmp, const void *p, size_t n) {
+int plat_write_file(const char *path, const void *p, size_t n) { return write_file(path, p, n, g_sync); }
+
+int plat_write_file_unsynced(const char *path, const void *p, size_t n) { return write_file(path, p, n, 0); }
+
+static int write_file_as(const char *path, const char *tmp, const void *p, size_t n, int sync) {
     FILE *f;
     if (!(f = plat_fopen(tmp, "wb"))) return -1;
 #if defined(_WIN32)
@@ -1027,9 +1056,9 @@ static int write_file_as(const char *path, const char *tmp, const void *p, size_
         return -1;
     }
 #if defined(_WIN32)
-    if (g_sync && _commit(_fileno(f))) { /* on the disk before it replaces the old file (sync_writes) */
+    if (sync && _commit(_fileno(f))) { /* on the disk before it replaces the old file (sync_writes) */
 #else
-    if (g_sync && fsync(fileno(f))) {
+    if (sync && fsync(fileno(f))) {
 #endif
         fclose(f);
         plat_remove(tmp);
@@ -1043,7 +1072,7 @@ static int write_file_as(const char *path, const char *tmp, const void *p, size_
         plat_remove(tmp);
         return -1;
     }
-    (void)plat_sync_parent(path); /* the rename on the disk too (sync_writes) */
+    if (sync) (void)plat_sync_parent(path); /* the rename on the disk too (sync_writes) */
     return 0;
 }
 
@@ -1094,6 +1123,29 @@ int plat_list_dir(const char *dir, const char *suffix, void (*fn)(const char *na
     closedir(d);
 #endif
     return rc;
+}
+
+int plat_name_max(const char *dir) {
+#if defined(_WIN32)
+    (void)dir;
+    return PLAT_NAME_MAX;
+#else
+    char *d = malloc(strlen(dir) + 2);
+    long v = -1;
+    if (!d) return PLAT_NAME_MAX;
+    strcpy(d, *dir ? dir : ".");
+    for (;;) { /* a folder made on first use (a project's): its nearest existing parent's */
+        char *slash;
+        errno = 0;
+        v = pathconf(d, _PC_NAME_MAX);
+        if (v > 0 || errno != ENOENT || !strcmp(d, "/") || !strcmp(d, ".")) break;
+        if (!(slash = strrchr(d, '/'))) strcpy(d, "."); /* a relative path's first folder: the current one's */
+        else if (slash == d) slash[1] = '\0';
+        else *slash = '\0';
+    }
+    free(d);
+    return v > 0 && v < PLAT_NAME_MAX ? (int)v : PLAT_NAME_MAX; /* -1 with errno 0: no limit of its own */
+#endif
 }
 
 int plat_join(char *out, size_t n, const char *dir, const char *name) {

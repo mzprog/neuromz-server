@@ -72,7 +72,7 @@ int retention_parse(const char *s, retention *r, char *err, size_t errn) {
             r->conds |= RET_DOWNLOADED;
         } else if (l > 4 && !strncmp(p, "ttl:", 4) && p[4] >= '0' && p[4] <= '9') {
             char *end;
-            long h;
+            int64_t h;
             errno = 0; /* (2.3.0) any number of hours an int holds (it was at most 1000000) */
             h = strtol(p + 4, &end, 10);
             if (end != p + l || errno || h < 1 || h > INT_MAX) goto bad;
@@ -218,7 +218,7 @@ static void resolve(int k, const char *const *levels, const char *const *names, 
 }
 
 void settings_of_user(const char *who, int k, setting_value *out) {
-    char uv[64] = "", un[96];
+    char uv[64] = "", un[NAME_X];
     const char *lv[1], *ln[1];
     accounts_setting_get(0, who, k, uv, sizeof uv);
     snprintf(un, sizeof un, "user:%s", who);
@@ -228,7 +228,7 @@ void settings_of_user(const char *who, int k, setting_value *out) {
 }
 
 void settings_of_project(const char *project, int k, setting_value *out) {
-    char owner[65] = "", uv[64] = "", pv[64] = "", un[96], pn[96];
+    char owner[NAME_N] = "", uv[64] = "", pv[64] = "", un[NAME_X], pn[NAME_X];
     const char *lv[2], *ln[2];
     accounts_project_owner(project, owner, sizeof owner);
     if (owner[0]) accounts_setting_get(0, owner, k, uv, sizeof uv);
@@ -245,7 +245,7 @@ static void upper_of(int level, const char *target, int k, setting_value *out) {
     if (level == 0) {
         resolve(k, NULL, NULL, 0, out);
     } else {
-        char owner[65] = "";
+        char owner[NAME_N] = "";
         accounts_project_owner(target, owner, sizeof owner);
         settings_of_user(owner, k, out);
     }

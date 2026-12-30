@@ -677,6 +677,39 @@ static void t_users_projects(void) {
     CHECK(v && nmzp_get(v, "items") && nmzp_get(v, "items")->n == 6,
           "users: root, the 64-character admin, laptop, boss, alice, bob (%s)", res);
     nmzp_val_free(v);
+    { /* (2.3.0, no-fixed-limits) a user's name of 200 characters, with its project; one of 300 refused with why */
+        char nm[301];
+        nmzp_error e = {0};
+        nmzp_client c;
+        memset(nm, 'u', 300);
+        nm[300] = '\0';
+        nm[200] = '\0';
+        begin(&r, "users.create");
+        nmzp_mw_kstr(&r.w, "name", nm);
+        verifier(&r.w, "a long name's password");
+        res = call_as(&g_root, &r, &v);
+        CHECK(!strcmp(res, "ok") && v && nmzp_get_str(v, "default_project") &&
+                  !strcmp(nmzp_get_str(v, "default_project"), nm),
+              "root creates a user of 200 characters, with a project of that name (%s)", res);
+        nmzp_val_free(v);
+        begin(&r, "users.delete");
+        nmzp_mw_kstr(&r.w, "name", nm);
+        CHECK(!strcmp(res = call_as(&g_root, &r, NULL), "ok"), "and deletes it (%s)", res);
+        begin(&r, "projects.delete"); /* (its project passed to root) */
+        nmzp_mw_kstr(&r.w, "name", nm);
+        CHECK(!strcmp(res = call_as(&g_root, &r, NULL), "ok"), "and its project of 200 characters (%s)", res);
+        nm[200] = 'u';
+        begin(&r, "users.create");
+        nmzp_mw_kstr(&r.w, "name", nm);
+        verifier(&r.w, "a long name's password");
+        client_for(&c, &g_root);
+        res = call_on(&c, &r, NULL, &e);
+        nmzp_client_free(&c);
+        CHECK(!strcmp(res, "invalid_name") && strstr(nmzp_error_message(&e), "300 characters") &&
+                  strstr(nmzp_error_message(&e), "file system"),
+              "a user of 300 characters: %s (%s)", res, nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+    }
     /* alice works in her project */
     upload(&g_alice, NULL, "d", k_xor, strlen(k_xor), &res);
     CHECK(!strcmp(res, "ok"), "alice uploads into her project (%s)", res);

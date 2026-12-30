@@ -12,7 +12,7 @@
 
 static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     job *j;
-    long counts[N_STATES] = {0}, njobs = 0, unknown = 0;
+    int64_t counts[N_STATES] = {0}, njobs = 0, unknown = 0;
     long long done = 0, total = 0; /* epochs x batches of big jobs */
     int i;
     const char *state;
@@ -55,7 +55,7 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     nmzp_mw_end_map(w);
 }
 
-int jobs_batch_create(const char *project, const char *label, long jobs, const user *u, nmzp_mw *w, api_error *e) {
+int jobs_batch_create(const char *project, const char *label, int64_t jobs, const user *u, nmzp_mw *w, api_error *e) {
     batch *b;
     if (!(b = calloc(1, sizeof *b))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     if (label && *label && !(b->label = str_printf("%s", label))) {
@@ -64,21 +64,21 @@ int jobs_batch_create(const char *project, const char *label, long jobs, const u
     }
     plat_lock(&g_mu);
     if (jobs > 0) { /* all of them fit now (queued or held), or the batch is refused whole */
-        long q, h;
+        int64_t q, h;
         promote();
         jobs_room_now(project, u->name, &q, &h);
         if (jobs > q + h) {
             plat_unlock(&g_mu);
             free(b->label);
             free(b);
-            return api_fail(e, NMZP_E_QUEUE_FULL, "a batch of %ld jobs does not fit: %ld fit now (%ld in the queue, %ld held for "
-                            "it; max_held_per_user %d, max_held %d); submit at most %ld, or wait for jobs to finish",
+            return api_fail(e, NMZP_E_QUEUE_FULL, "a batch of %" PRId64 " jobs does not fit: %" PRId64 " fit now (%" PRId64 " in the queue, %" PRId64 " held for "
+                            "it; max_held_per_user %d, max_held %d); submit at most %" PRId64 ", or wait for jobs to finish",
                             jobs, q + h, q, h, g_srv.cfg.max_held_per_user, g_srv.cfg.max_held, q + h);
         }
         b->expected = jobs;
     }
     b->seq = ++g_bseq;
-    snprintf(b->id, sizeof b->id, "b%ld", b->seq);
+    snprintf(b->id, sizeof b->id, "b%" PRId64, b->seq);
     snprintf(b->project, sizeof b->project, "%s", project);
     snprintf(b->owner, sizeof b->owner, "%s", u->name);
     b->created = nmzp_now();
@@ -102,9 +102,9 @@ int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     return ok ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no batch %s", id);
 }
 
-int jobs_batches_json(const char *project, const char *cursor, long limit, nmzp_mw *w, api_error *e) {
+int jobs_batches_json(const char *project, const char *cursor, int64_t limit, nmzp_mw *w, api_error *e) {
     batch *b;
-    long shown = 0, after = 0;
+    int64_t shown = 0, after = 0;
     const char *last = NULL;
     int more = 0;
     if (cursor && (cursor[0] != 'b' || (after = atol(cursor + 1)) <= 0))
@@ -295,7 +295,7 @@ int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     batch *b, **pb;
     job *j, *next;
     int active = 0, denied = 0, n = 0;
-    char who[65] = "";
+    char who[NAME_N] = "";
     plat_lock(&g_mu);
     b = find_batch(id);
     if (!b || accounts_role(b->project, u) < ROLE_READER) {
@@ -348,7 +348,7 @@ int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e) {
 /* ------------------------------------------------------ subscriptions */
 
 /* an EVENT payload: {"event", "seq", "data"}, the data already encoded */
-static int event_payload(nmzp_buf *b, const char *type, long seq, const void *data, size_t n) {
+static int event_payload(nmzp_buf *b, const char *type, int64_t seq, const void *data, size_t n) {
     nmzp_mw w;
     nmzp_buf_clear(b);
     nmzp_mw_init(&w, b);
@@ -403,7 +403,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     job *j;
     nmzp_buf b, head;
     nmzp_mw w;
-    long sent_seq = -1;
+    int64_t sent_seq = -1;
     int sent = 0, r = 0;
     double last_send, last_batch = 0;
     size_note wide;

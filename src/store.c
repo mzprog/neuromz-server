@@ -14,7 +14,8 @@
  *
  * Names are checked by nmzp_name_valid before they become file names (no
  * separators, no "..", no device names), so a path is always a directory
- * plus a safe name. Files are written whole to a temporary
+ * plus a safe name; (2.3.0) of any length the file system takes, with what
+ * the server adds to them (store_name_check; it was 64 characters). Files are written whole to a temporary
  * name and renamed into place under the store's lock, so readers see the
  * old or the new version, never half of one. The .meta.json files are the
  * server's own (JSON, readable by people); they carry the model's
@@ -38,9 +39,9 @@
 #include "server.h"
 
 typedef struct mrec {
-    char project[65], name[65], owner[65], storage[8], busy[24];
+    char project[NAME_N], name[NAME_N], owner[NAME_N], storage[8], busy[24];
     long long created, updated, last_used, size, downloaded;
-    long version;
+    int64_t version;
     char upload_sha[65]; /* the SHA-256 of the uploaded file this version is, "" when training or `new` made it */
     char job[24];        /* the job that wrote this version, "" for an upload, `new` or a request */
     unsigned long long stamp; /* changes at every write of the file (0 = not asked yet) */
@@ -51,7 +52,7 @@ typedef struct mrec {
 } mrec;
 
 typedef struct drec {
-    char project[65], name[65], owner[65], format[16], labels[65], sha256[65], source[8];
+    char project[NAME_N], name[NAME_N], owner[NAME_N], format[16], labels[NAME_N], sha256[65], source[8];
     char rel[CFG_PATH], file[CFG_PATH]; /* registered: the path as given and as resolved */
     long long size, created, last_used, trained;
     int in_use; /* queued or running jobs that read it */
@@ -69,7 +70,7 @@ static long long g_wseq;           /* the last write's number, kept in the metad
 
 /* base for "default", base/.projects/P for another project */
 static int proj_dir(const char *base, const char *project, char *out, size_t n) {
-    char sub[96];
+    char sub[NAME_X];
     if (!strcmp(project, DEFAULT_PROJECT)) {
         snprintf(out, n, "%s", base);
         return strlen(base) < n ? 0 : -1;
@@ -83,13 +84,13 @@ static int model_dir(const mrec *m, char *out, size_t n) {
 }
 
 static int model_path(const mrec *m, char *out, size_t n) {
-    char dir[CFG_PATH], file[80];
+    char dir[CFG_PATH], file[NAME_X];
     snprintf(file, sizeof file, "%s.nmz", m->name);
     return model_dir(m, dir, sizeof dir) || plat_join(out, n, dir, file);
 }
 
 static int meta_path(const char *dir, const char *name, char *out, size_t n) {
-    char file[96];
+    char file[NAME_X];
     snprintf(file, sizeof file, "%s.meta.json", name);
     return plat_join(out, n, dir, file);
 }
@@ -166,16 +167,19 @@ typedef struct pscan {
 
 static void partial_count(const char *file, void *ud) {
     pscan *ps = ud;
-    char dir[CFG_PATH], p[CFG_PATH], project[65], who[65], name[65] = "";
+    char dir[CFG_PATH], p[CFG_PATH], project[NAME_N], who[NAME_N], name[NAME_N] = "";
     const char *a = strchr(file, '+'), *b = a ? strchr(a + 1, '+') : NULL, *c = b ? strchr(b + 1, '+') : NULL;
     const char *dot = strrchr(file, '.'), *last = strrchr(file, '+');
     long long size;
     int whole;
-    if (!a || !b || a - file > 64 || b - a - 1 > 64 || partial_dir(dir, sizeof dir) || plat_join(p, sizeof p, dir, file))
+    /* (2.3.0) names of any length the file system takes; #H for a name too long for this file's own (partial_name):
+     * shown without it, and a file of #H alone is no one's */
+    if (!a || !b || a - file >= NAME_N || b - a - 1 >= NAME_N || file[0] == '#' || partial_dir(dir, sizeof dir) ||
+        plat_join(p, sizeof p, dir, file))
         return;
     snprintf(project, sizeof project, "%.*s", (int)(a - file), file);
     snprintf(who, sizeof who, "%.*s", (int)(b - a - 1), a + 1);
-    if (c && c - b - 1 <= 64) snprintf(name, sizeof name, "%.*s", (int)(c - b - 1), b + 1);
+    if (c && c - b - 1 < NAME_N && b[1] != '#') snprintf(name, sizeof name, "%.*s", (int)(c - b - 1), b + 1);
     if (!counted(ps->project, project) || !counted(ps->owner, who) || (size = plat_file_size(p)) < 0) return;
     whole = dot && !strcmp(dot, ".import") && last && size == atoll(last + 1);
     if (whole) ps->u->imports += size;
@@ -423,7 +427,7 @@ static void free_model(mrec *m) {
 /* ---------------------------------------------------------- start-up */
 
 typedef struct scan {
-    char project[65], storage[8], dir[CFG_PATH];
+    char project[NAME_N], storage[8], dir[CFG_PATH];
 } scan;
 
 /* (2.3.0) the model's file differs from the one its metadata describes: the server stopped between the two writes
@@ -458,7 +462,7 @@ static void repair_meta(mrec *m, const char *nmz) {
         m->updated = plat_file_mtime(nmz) > 0 ? plat_file_mtime(nmz) : nmzp_now();
     }
     write_model_meta(m);
-    log_line(changed ? LOG_WARN : LOG_INFO, "store", "project=%s model=%s version=%ld job=%s message=%s", m->project, m->name, m->version,
+    log_line(changed ? LOG_WARN : LOG_INFO, "store", "project=%s model=%s version=%" PRId64 " job=%s message=%s", m->project, m->name, m->version,
              m->job[0] ? m->job : "-",
              log_quote(changed ? "its file was replaced and its metadata not yet written when the server stopped: "
                                  "described afresh, as the next version"
@@ -467,7 +471,7 @@ static void repair_meta(mrec *m, const char *nmz) {
 
 static void load_model_meta(const char *file, void *ud) {
     const scan *sc = (const scan *)ud;
-    char path[CFG_PATH], name[80], nmz[CFG_PATH];
+    char path[CFG_PATH], name[NAME_N], nmz[CFG_PATH];
     size_t n = strlen(file) - strlen(".meta.json"), len;
     char *text;
     nmzp_json *j;
@@ -486,12 +490,12 @@ static void load_model_meta(const char *file, void *ud) {
         return;
     }
     snprintf(m->project, sizeof m->project, "%s", sc->project);
-    snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
+    snprintf(m->name, sizeof m->name, "%s", name); /* (checked: it fits) */
     snprintf(m->owner, sizeof m->owner, "%s", nmzp_json_get_str(j, "owner") ? nmzp_json_get_str(j, "owner") : "admin");
     snprintf(m->storage, sizeof m->storage, "%s", sc->storage);
     if (nmzp_json_get_num(j, "created", &d)) m->created = (long long)d;
     if (nmzp_json_get_num(j, "updated", &d)) m->updated = (long long)d;
-    if (nmzp_json_get_num(j, "version", &d)) m->version = (long)d;
+    if (nmzp_json_get_num(j, "version", &d)) m->version = (int64_t)d;
     if (nmzp_json_get_num(j, "downloaded", &d)) m->downloaded = (long long)d;
     if (nmzp_json_get_num(j, "write_seq", &d) && (m->wseq = (long long)d) > g_wseq) g_wseq = m->wseq;
     if (nmzp_json_get_str(j, "job")) snprintf(m->job, sizeof m->job, "%.23s", nmzp_json_get_str(j, "job"));
@@ -527,7 +531,7 @@ static void load_model_meta(const char *file, void *ud) {
 /* a .nmz without metadata (copied in by hand): adopt it, owner admin */
 static void adopt_model(const char *file, void *ud) {
     const scan *sc = (const scan *)ud;
-    char name[80], path[CFG_PATH];
+    char name[NAME_N], path[CFG_PATH];
     size_t n = strlen(file) - 4;
     nmz_net *net = NULL;
     api_error e = {0};
@@ -543,7 +547,7 @@ static void adopt_model(const char *file, void *ud) {
     if (r) return;
     if ((m = calloc(1, sizeof *m)) != NULL) {
         snprintf(m->project, sizeof m->project, "%s", sc->project);
-        snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
+        snprintf(m->name, sizeof m->name, "%s", name); /* (checked: it fits) */
         snprintf(m->owner, sizeof m->owner, "admin");
         snprintf(m->storage, sizeof m->storage, "server");
         m->created = m->updated = m->last_used = nmzp_now();
@@ -563,7 +567,7 @@ static void adopt_model(const char *file, void *ud) {
 /* a client model without metadata: one of a server from before they were kept */
 static void wipe_stray_client(const char *file, void *ud) {
     const scan *sc = (const scan *)ud;
-    char name[80], path[CFG_PATH];
+    char name[NAME_N], path[CFG_PATH];
     size_t n = strlen(file) - 4;
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
@@ -574,7 +578,7 @@ static void wipe_stray_client(const char *file, void *ud) {
 
 static void load_set_meta(const char *file, void *ud) {
     const scan *sc = (const scan *)ud;
-    char path[CFG_PATH], name[80];
+    char path[CFG_PATH], name[NAME_N];
     size_t n = strlen(file) - strlen(".meta.json"), len;
     char *text;
     nmzp_json *j;
@@ -583,7 +587,7 @@ static void load_set_meta(const char *file, void *ud) {
     if (n == 0 || n >= sizeof name) return;
     memcpy(name, file, n);
     name[n] = '\0';
-    if (!nmzp_name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
+    if (!name_valid(name) || plat_join(path, sizeof path, sc->dir, file)) return;
     if (!(text = plat_read_file(path, SIZE_MAX, &len))) return; /* (2.3.0: whole; it was at most 1 MiB) */
     j = nmzp_json_parse(text, len, 16, NULL, 0);
     free(text);
@@ -592,7 +596,7 @@ static void load_set_meta(const char *file, void *ud) {
         return;
     }
     snprintf(d->project, sizeof d->project, "%s", sc->project);
-    snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
+    snprintf(d->name, sizeof d->name, "%s", name); /* (checked: it fits) */
 #define S(field, key, def)                                                                                             \
     snprintf(d->field, sizeof d->field, "%s", nmzp_json_get_str(j, key) ? nmzp_json_get_str(j, key) : def)
     S(owner, "owner", "admin");
@@ -609,7 +613,7 @@ static void load_set_meta(const char *file, void *ud) {
     if (nmzp_json_get_num(j, "trained", &v)) d->trained = (long long)v;
     nmzp_json_free(j);
     if (!strcmp(d->source, "upload")) {
-        char data[96];
+        char data[NAME_X];
         snprintf(data, sizeof data, "%s.data", name);
         plat_join(d->file, sizeof d->file, sc->dir, data);
     }
@@ -730,7 +734,7 @@ int store_model_json(const char *project, const char *name, int full, nmzp_mw *w
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 
-void store_models_json(const char *project, const char *cursor, long limit, nmzp_mw *w) {
+void store_models_json(const char *project, const char *cursor, int64_t limit, nmzp_mw *w) {
     mrec *m;
     const char **names = NULL;
     size_t n = 0, i, shown = 0;
@@ -748,13 +752,13 @@ void store_models_json(const char *project, const char *cursor, long limit, nmzp
     nmzp_mw_arr(w);
     for (i = 0; names && i < n; i++) {
         if (cursor && strcmp(names[i], cursor) <= 0) continue;
-        if ((long)shown == limit) break;
+        if ((int64_t)shown == limit) break;
         m = find_model(project, names[i]);
         model_object(m, 0, strcmp(m->storage, "client") ? &rs : &rc, w);
         shown++;
     }
     nmzp_mw_end_arr(w);
-    nmzp_mw_kstr(w, "next", names && i < n && (long)shown == limit ? names[i - 1] : NULL);
+    nmzp_mw_kstr(w, "next", names && i < n && (int64_t)shown == limit ? names[i - 1] : NULL);
     nmzp_mw_kint(w, "total", (long long)n);
     nmzp_mw_end_map(w);
     plat_unlock(&g_mu);
@@ -804,7 +808,7 @@ int store_model_image_output(const char *project, const char *name) {
     return r;
 }
 
-int store_model_file(const char *project, const char *name, char *path, size_t n, long *version, char *storage,
+int store_model_file(const char *project, const char *name, char *path, size_t n, int64_t *version, char *storage,
                      api_error *e) {
     mrec *m;
     int r = 0;
@@ -831,7 +835,7 @@ int store_model_job(const char *project, const char *name, char job[24]) {
     return m ? 0 : -1;
 }
 
-void store_model_downloaded(const char *project, const char *name, long version) {
+void store_model_downloaded(const char *project, const char *name, int64_t version) {
     mrec *m;
     plat_lock(&g_mu);
     m = find_model(project, name);
@@ -878,14 +882,77 @@ void store_model_unclaim(const char *project, const char *name, const char *job)
     plat_unlock(&g_mu);
 }
 
-/* NAME, or NAME@VERSION (a saved version: both parts names, 64 characters in all) */
+int name_valid(const char *s) { return s && strlen(s) <= PLAT_NAME_MAX && nmzp_name_valid(s); }
+
+/* NAME, or NAME@VERSION (a saved version: both parts names; 2.3.0: of any length the file system takes, it was 64 in
+ * all) */
 int store_model_name_valid(const char *s) {
     const char *at = strchr(s, '@');
-    char base[65];
-    if (!at) return nmzp_name_valid(s);
-    if (strchr(at + 1, '@') || strlen(s) > 64 || at == s) return 0;
+    char base[NAME_N];
+    if (!at) return name_valid(s);
+    if (strchr(at + 1, '@') || strlen(s) > PLAT_NAME_MAX || at == s) return 0;
     snprintf(base, sizeof base, "%.*s", (int)(at - s), s);
-    return nmzp_name_valid(base) && nmzp_name_valid(at + 1);
+    return name_valid(base) && name_valid(at + 1);
+}
+
+/* what the server adds to a name of each kind in its longest file name */
+#define ROOM_MODEL "@checkpoint.meta.json"
+#define ROOM_VERSION ".meta.json"
+#define ROOM_DATASET ".meta.json"
+
+int store_name_room(char kind) {
+    int m = plat_name_max(g_srv.cfg.models_dir), d = plat_name_max(g_srv.cfg.datasets_dir), c = plat_name_max(g_client_dir);
+    int r;
+    if (c < m) m = c; /* (client models: their own folder, on the same disk as a rule) */
+    switch (kind) {
+    case 'm': r = m - (int)strlen(ROOM_MODEL); break;
+    case 'v': r = m - (int)strlen(ROOM_VERSION); break;
+    case 'd': r = d - (int)strlen(ROOM_DATASET); break;
+    default: r = m < d ? m : d; break; /* a project: a folder in both */
+    }
+    return r > 0 ? r : 0;
+}
+
+/* §1's characters, at any length: NAME, or for a model NAME@VERSION too */
+static int chars_ok(const char *s, int model) {
+    const char *at = model ? strchr(s, '@') : NULL;
+    char *base;
+    int ok;
+    if (!at) return nmzp_name_valid(s);
+    if (strchr(at + 1, '@') || at == s || !(base = malloc((size_t)(at - s) + 1))) return 0;
+    memcpy(base, s, (size_t)(at - s));
+    base[at - s] = '\0';
+    ok = nmzp_name_valid(base) && nmzp_name_valid(at + 1);
+    free(base);
+    return ok;
+}
+
+int store_name_check(const char *what, const char *s, api_error *e) {
+    int model = !strcmp(what, "model"), version = model && strchr(s, '@') != NULL;
+    char kind = version ? 'v' : model ? 'm' : !strcmp(what, "dataset") ? 'd' : 'p';
+    int room, fs;
+    size_t n = strlen(s);
+    char adds[120];
+    if (!chars_ok(s, model)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid %s name (PROTOCOL.md §1)", s, what);
+    if (n <= (size_t)(room = store_name_room(kind))) return 0;
+    if (kind == 'm' || kind == 'v') {
+        const char *ext = kind == 'm' ? ROOM_MODEL : ROOM_VERSION;
+        fs = room + (int)strlen(ext);
+        snprintf(adds, sizeof adds, ", and %s longest file name (%s%s) adds %d characters to its name",
+                 kind == 'm' ? "a model's" : "a saved version's", kind == 'm' ? "NAME" : "NAME@VERSION", ext, (int)strlen(ext));
+    } else if (kind == 'd') {
+        fs = room + (int)strlen(ROOM_DATASET);
+        snprintf(adds, sizeof adds, ", and a dataset's longest (NAME%s) adds %d characters to its name", ROOM_DATASET,
+                 (int)strlen(ROOM_DATASET));
+    } else {
+        fs = room;
+        snprintf(adds, sizeof adds, "%s", !strcmp(what, "user") ? " (every user has a project, a folder, of their name)"
+                                                               : " (a project is a folder of its name)");
+    }
+    return api_fail(e, NMZP_E_INVALID_NAME,
+                    "a %s name of %zu characters is longer than the server's file system takes for a file name: it "
+                    "takes up to %d characters%s, so a %s name has at most %d characters here",
+                    what, n, fs, adds, what, room);
 }
 
 /* net: written to the new file; or from: a checked model file moved (or, on another file system, copied) there,
@@ -893,7 +960,7 @@ int store_model_name_valid(const char *s) {
 static int put_model(const char *project, const char *name, const user *u, const char *storage, nmz_net *net,
                      const char *from, int replace, const char *busy_job, const char *upload_sha, int *created,
                      api_error *e) {
-    char tmp[CFG_PATH], final[CFG_PATH], tname[160], dir[CFG_PATH], crash_renamed[32] = "";
+    char tmp[CFG_PATH], final[CFG_PATH], tname[NAME_X], dir[CFG_PATH], crash_renamed[32] = "";
     unsigned char *desc = NULL, *desc_short = NULL;
     size_t desc_n = 0, desc_short_n = 0;
     unsigned char rnd[6];
@@ -914,8 +981,10 @@ static int put_model(const char *project, const char *name, const user *u, const
     snprintf(probe.storage, sizeof probe.storage, "%s", storage);
     nmzp_random(rnd, sizeof rnd);
     nmzp_hex(rnd, sizeof rnd, hex);
+    if (model_dir(&probe, dir, sizeof dir)) return api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
     snprintf(tname, sizeof tname, ".%s.%s.tmp", name, hex);
-    if (model_dir(&probe, dir, sizeof dir) || plat_join(tmp, sizeof tmp, dir, tname) || model_path(&probe, final, sizeof final))
+    if (strlen(tname) > (size_t)plat_name_max(dir)) snprintf(tname, sizeof tname, ".%s.tmp", hex); /* (2.3.0) a long name */
+    if (plat_join(tmp, sizeof tmp, dir, tname) || model_path(&probe, final, sizeof final))
         return api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
     if (plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if (from ? plat_rename_replace(from, tmp) && (s = nmz_file_copy(from, tmp, 0)) != NMZ_OK
@@ -947,7 +1016,7 @@ static int put_model(const char *project, const char *name, const user *u, const
         return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     }
     {
-        char owner[65];
+        char owner[NAME_N];
         plat_lock(&g_mu);
         m = find_model(project, name);
         snprintf(owner, sizeof owner, "%s", m ? m->owner : u->name);
@@ -974,7 +1043,7 @@ static int put_model(const char *project, const char *name, const user *u, const
             r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
         } else {
             snprintf(m->project, sizeof m->project, "%s", project);
-            snprintf(m->name, sizeof m->name, "%.64s", name); /* a valid name: at most 64 */
+            snprintf(m->name, sizeof m->name, "%s", name); /* (checked: it fits) */
             snprintf(m->owner, sizeof m->owner, "%s", u->name);
             snprintf(m->storage, sizeof m->storage, "%s", storage);
             m->created = nmzp_now();
@@ -1124,11 +1193,15 @@ int store_rename_model(const char *project, const char *name, const char *to, co
         mrec moved_to;
         char dir[CFG_PATH];
         if (strcmp(m->project, project) || (strcmp(m->name, name) && !version_of(m->name, name))) continue;
+        char *full = malloc(strlen(to) + strlen(m->name + len) + 1); /* NAME@LABEL: TO@LABEL */
         moved_to = *m;
-        snprintf(moved_to.name, sizeof moved_to.name, "%s%s", to, m->name + len); /* NAME@LABEL: TO@LABEL */
+        if (full) sprintf(full, "%s%s", to, m->name + len);
+        snprintf(moved_to.name, sizeof moved_to.name, "%s", full ? full : "");
         snprintf(moved_to.storage, sizeof moved_to.storage, "%s", storage);
-        if (strlen(to) + strlen(m->name + len) > 64 || !store_model_name_valid(moved_to.name))
-            r = api_fail(e, NMZP_E_INVALID_NAME, "'%s%s' is not a valid model name (64 characters in all)", to, m->name + len);
+        if (!full)
+            r = api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        else if (store_name_check("model", full, e)) /* (2.3.0: any length the file system takes; it was 64) */
+            r = -1;
         else if (!may_change(u, project, m->owner))
             r = api_fail(e, NMZP_E_FORBIDDEN, "the model '%s' belongs to %s", m->name, m->owner);
         else if (m->busy[0])
@@ -1140,6 +1213,7 @@ int store_rename_model(const char *project, const char *name, const char *to, co
             r = api_fail(e, NMZP_E_INTERNAL, "the model path is too long");
         else if (plat_mkdirs(dir))
             r = api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
+        free(full);
         list[k++] = m;
     }
     for (moved = 0; !r && moved < n; moved++)
@@ -1153,7 +1227,7 @@ int store_rename_model(const char *project, const char *name, const char *to, co
     now = nmzp_now(); /* (one time for all of them: a second that ends meanwhile would make an older version the
                        * newest, which `models delete --latest` then restores) */
     for (k = 0; k < n; k++) {
-        char dir[CFG_PATH], meta[CFG_PATH], old_name[65];
+        char dir[CFG_PATH], meta[CFG_PATH], old_name[NAME_N];
         plat_test_pause("rename_record");
         m = list[k];
         snprintf(old_name, sizeof old_name, "%s", m->name);
@@ -1269,6 +1343,7 @@ static int check_format(const char *format, const char *labels, api_error *e) {
         return api_fail(e, NMZP_E_BAD_REQUEST, "format must be csv, nmzd, text, idx-images or idx-labels, got '%s'", format);
     if (labels && *labels && !nmzp_name_valid(labels))
         return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name (labels)", labels);
+    if (labels && *labels && store_name_check("dataset", labels, e)) return -1; /* (2.3.0: any length its files take) */
     return 0;
 }
 
@@ -1302,19 +1377,20 @@ static int put_set(drec *d, const user *u, int overwrite, int *created, api_erro
 /* the file at `from` (an upload in the partial folder, counted there until now) becomes the dataset */
 int store_put_dataset(const char *project, const char *name, const user *u, const char *format, const char *labels,
                       const char *from, int overwrite, int *created, nmzp_mw *w, api_error *e) {
-    char final[CFG_PATH], file[96], dir[CFG_PATH];
+    char final[CFG_PATH], file[NAME_X], dir[CFG_PATH];
     long long n = plat_file_size(from);
     drec *d, *old;
     int r;
     quota q;
     retention rt;
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
+    if (store_name_check("dataset", name, e)) return -1; /* (2.3.0) any length its files take: it was 64 */
     if (check_format(format, labels, e)) return -1;
     if (n <= 0) return api_fail(e, NMZP_E_BAD_REQUEST, "the dataset is empty");
     if (set_dir(project, dir, sizeof dir) || plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if (!(d = calloc(1, sizeof *d))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
     snprintf(d->project, sizeof d->project, "%s", project);
-    snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
+    snprintf(d->name, sizeof d->name, "%s", name); /* (checked: it fits) */
     snprintf(d->owner, sizeof d->owner, "%s", u->name);
     snprintf(d->format, sizeof d->format, "%s", format);
     snprintf(d->labels, sizeof d->labels, "%s", labels ? labels : "");
@@ -1393,6 +1469,7 @@ int store_register_dataset(const char *project, const char *name, const user *u,
     char dir[CFG_PATH];
     retention rt;
     if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
+    if (store_name_check("dataset", name, e)) return -1; /* (2.3.0) any length its files take: it was 64 */
     if (check_format(format, labels, e)) return -1;
     if (set_dir(project, dir, sizeof dir) || plat_mkdirs(dir)) return api_fail(e, NMZP_E_INTERNAL, "cannot create the project's directory");
     if (strlen(rel_path) >= sizeof d->rel) /* (refused, never cut: a path of the system's length at most) */
@@ -1404,7 +1481,7 @@ int store_register_dataset(const char *project, const char *name, const user *u,
         return -1;
     }
     snprintf(d->project, sizeof d->project, "%s", project);
-    snprintf(d->name, sizeof d->name, "%.64s", name); /* a valid name: at most 64 */
+    snprintf(d->name, sizeof d->name, "%s", name); /* (checked: it fits) */
     snprintf(d->owner, sizeof d->owner, "%s", u->name);
     snprintf(d->format, sizeof d->format, "%s", format);
     snprintf(d->labels, sizeof d->labels, "%s", labels ? labels : "");
@@ -1435,7 +1512,7 @@ int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_er
     return d ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no dataset named '%s' in project %s", name, project);
 }
 
-void store_datasets_json(const char *project, const char *sha, const char *cursor, long limit, nmzp_mw *w) {
+void store_datasets_json(const char *project, const char *sha, const char *cursor, int64_t limit, nmzp_mw *w) {
     drec *d;
     const char **names = NULL;
     size_t n = 0, i, shown = 0;
@@ -1453,12 +1530,12 @@ void store_datasets_json(const char *project, const char *sha, const char *curso
     nmzp_mw_arr(w);
     for (i = 0; names && i < n; i++) {
         if (cursor && strcmp(names[i], cursor) <= 0) continue;
-        if ((long)shown == limit) break;
+        if ((int64_t)shown == limit) break;
         dataset_object(find_set(project, names[i]), &rt, w);
         shown++;
     }
     nmzp_mw_end_arr(w);
-    nmzp_mw_kstr(w, "next", names && i < n && (long)shown == limit ? names[i - 1] : NULL);
+    nmzp_mw_kstr(w, "next", names && i < n && (int64_t)shown == limit ? names[i - 1] : NULL);
     nmzp_mw_kint(w, "total", (long long)n);
     nmzp_mw_end_map(w);
     plat_unlock(&g_mu);
@@ -1501,7 +1578,7 @@ int store_dataset_files(const char *project, const char *name, char *path, size_
             if (d->labels[0]) {
                 l = find_set(project, d->labels);
             } else { /* the conventional name: ...images... -> ...labels... */
-                char guess[80];
+                char guess[NAME_X];
                 const char *at = strstr(d->name, "images");
                 if (at && strlen(d->name) < sizeof guess) {
                     snprintf(guess, sizeof guess, "%.*slabels%s", (int)(at - d->name), d->name, at + 6);
@@ -1575,7 +1652,7 @@ int store_project_purge(const char *project, api_error *e) {
 /* ------------------------------------------------------------- retention */
 
 typedef struct pret {
-    char project[65];
+    char project[NAME_N];
     retention model, client, set;
 } pret;
 
@@ -1585,7 +1662,7 @@ static pret *policies(int *n) {
     drec *d;
     pret *p = NULL;
     int i, cap = 0, k;
-    char (*names)[65] = NULL;
+    char (*names)[NAME_N] = NULL;
     *n = 0;
     plat_lock(&g_mu);
     for (m = g_models; m; m = m->next) cap++;
@@ -1594,12 +1671,12 @@ static pret *policies(int *n) {
     for (m = g_models; names && m; m = m->next) {
         for (k = 0; k < *n && strcmp(names[k], m->project); k++) {
         }
-        if (k == *n) snprintf(names[(*n)++], 65, "%s", m->project);
+        if (k == *n) snprintf(names[(*n)++], NAME_N, "%s", m->project);
     }
     for (d = g_sets; names && d; d = d->next) {
         for (k = 0; k < *n && strcmp(names[k], d->project); k++) {
         }
-        if (k == *n) snprintf(names[(*n)++], 65, "%s", d->project);
+        if (k == *n) snprintf(names[(*n)++], NAME_N, "%s", d->project);
     }
     plat_unlock(&g_mu);
     if (names) p = calloc((size_t)(*n ? *n : 1), sizeof *p);
@@ -1677,7 +1754,7 @@ int store_dataset_sha(const char *project, const char *name, char out[65]) {
     return d ? 0 : -1;
 }
 
-int store_model_version(const char *project, const char *name, long *version) {
+int store_model_version(const char *project, const char *name, int64_t *version) {
     mrec *m;
     plat_lock(&g_mu);
     m = find_model(project, name);
@@ -1721,17 +1798,37 @@ int store_model_stamp(const char *project, const char *name, unsigned long long 
 
 static int partial_dir(char *out, size_t n) { return plat_join(out, n, g_srv.cfg.datasets_dir, ".partial"); }
 
+/* (2.3.0) a partial file's name in dir: PROJECT+USER+NAME+TAIL (TAIL "+SHA+SIZE.part", ".stage", ...) as before 2.3.0
+ * when the file system takes one that long there; else PROJECT+USER+#H+TAIL, H the SHA-256 of NAME (names of any
+ * length), or #H+TAIL, H of PROJECT+USER+NAME, when even that is too long (counted then for no one's use) */
+static void partial_name(const char *dir, const char *project, const char *who, const char *name, const char *tail,
+                         char *out, size_t n) {
+    int max = plat_name_max(dir);
+    char h[65], *all;
+    size_t an = strlen(project) + strlen(who) + strlen(name) + 3;
+    snprintf(out, n, "%s+%s+%s%s", project, who, name, tail);
+    if (strlen(out) <= (size_t)max) return;
+    nmzp_sha256_hex(name, strlen(name), h);
+    snprintf(out, n, "%s+%s+#%s%s", project, who, h, tail);
+    if (strlen(out) <= (size_t)max || !(all = malloc(an))) return;
+    snprintf(all, an, "%s+%s+%s", project, who, name);
+    nmzp_sha256_hex(all, strlen(all), h);
+    free(all);
+    snprintf(out, n, "#%s%s", h, tail);
+}
+
 int partial_path(const char *project, const char *who, const char *name, const char *sha, long long size, int model,
                  char *out, size_t n) {
-    char dir[CFG_PATH], file[400];
+    char dir[CFG_PATH], file[NAME_N * 3 + 128], tail[100];
     size_t k;
-    if (!nmzp_name_valid(project) || !nmzp_name_valid(name) || !sha || strlen(sha) != 64 || size < 0) return -1;
+    if (!name_valid(project) || !name_valid(name) || !sha || strlen(sha) != 64 || size < 0) return -1;
     for (k = 0; k < 64; k++)
         if (!((sha[k] >= '0' && sha[k] <= '9') || (sha[k] >= 'a' && sha[k] <= 'f'))) return -1;
-    if (!who || !nmzp_name_valid(who)) who = "-";
+    if (!who || !name_valid(who)) who = "-";
     if (partial_dir(dir, sizeof dir)) return -1;
     /* '+' is in no name: project+user+name+sha+size; a dataset's upload (.part) or a model's file (.import) */
-    snprintf(file, sizeof file, "%s+%s+%s+%s+%lld.%s", project, who, name, sha, size, model ? "import" : "part");
+    snprintf(tail, sizeof tail, "+%s+%lld.%s", sha, size, model ? "import" : "part");
+    partial_name(dir, project, who, name, tail, file, sizeof file);
     return plat_join(out, n, dir, file);
 }
 
@@ -1751,13 +1848,13 @@ void partial_remove(const char *project, const char *who, const char *name, cons
 /* an upload that cannot be resumed, while it is received: PROJECT+USER+N.upload in the partial folder (counted
  * as the user's); 0 = the path in out */
 int upload_temp_path(const char *project, const char *who, char *out, size_t n) {
-    char dir[CFG_PATH], file[200], hex[17];
+    char dir[CFG_PATH], file[NAME_N * 3 + 128], hex[17];
     unsigned char r[8];
-    if (!nmzp_name_valid(project) || partial_dir(dir, sizeof dir) || plat_mkdirs(dir)) return -1;
-    if (!who || !nmzp_name_valid(who)) who = "-";
+    if (!name_valid(project) || partial_dir(dir, sizeof dir) || plat_mkdirs(dir)) return -1;
+    if (!who || !name_valid(who)) who = "-";
     nmzp_random(r, sizeof r);
     nmzp_hex(r, sizeof r, hex);
-    snprintf(file, sizeof file, "%s+%s+%s.upload", project, who, hex);
+    partial_name(dir, project, who, hex, ".upload", file, sizeof file); /* (2.3.0: names of any length) */
     return plat_join(out, n, dir, file);
 }
 
@@ -1845,10 +1942,10 @@ int file_sha256(const char *path, char hex[65]) {
 /* the folder an import's files are placed in while the library reads them: beside the partial files, one per
  * project, user and model */
 int import_stage_dir(const char *project, const char *who, const char *name, char *out, size_t n) {
-    char dir[CFG_PATH], sub[300];
-    if (!nmzp_name_valid(project) || !nmzp_name_valid(name) || partial_dir(dir, sizeof dir)) return -1;
-    if (!who || !nmzp_name_valid(who)) who = "-";
-    snprintf(sub, sizeof sub, "%s+%s+%s.stage", project, who, name);
+    char dir[CFG_PATH], sub[NAME_N * 3 + 128];
+    if (!name_valid(project) || !name_valid(name) || partial_dir(dir, sizeof dir)) return -1;
+    if (!who || !name_valid(who)) who = "-";
+    partial_name(dir, project, who, name, ".stage", sub, sizeof sub); /* (2.3.0: names of any length) */
     return plat_join(out, n, dir, sub);
 }
 

@@ -26,14 +26,14 @@
 static plat_mutex g_plan_mu = PLAT_MUTEX_INIT; /* one plan at a time: its stage numbers, its parts */
 
 typedef struct piece {
-    char name[65];   /* the dataset it trains on: a part, or the dataset itself */
+    char name[NAME_N];   /* the dataset it trains on: a part, or the dataset itself */
     long long bytes; /* its size */
     long long rows;  /* CSV: its rows (the header not counted); text: 0 */
     int source;      /* its dataset in the request's list */
 } piece;
 
 typedef struct source {
-    char name[65];
+    char name[NAME_N];
     char format[16];
     long long bytes, rows;
     int parts; /* 1: trained whole */
@@ -54,7 +54,8 @@ static int add_piece(plan *pl, const char *name, long long bytes, long long rows
         pl->p = np;
         pl->cap = cap;
     }
-    snprintf(pl->p[pl->n].name, sizeof pl->p[pl->n].name, "%.64s", name); /* (checked: at most 64) */
+    if (strlen(name) >= sizeof pl->p[pl->n].name) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid dataset name", name);
+    strcpy(pl->p[pl->n].name, name); /* (checked: it fits) */
     pl->p[pl->n].bytes = bytes;
     pl->p[pl->n].rows = rows;
     pl->p[pl->n].source = src;
@@ -145,7 +146,7 @@ static int count_lines(const char *path, long long *lines, gtext *l1, gtext *l2)
  * again) */
 static int store_part(const char *project, const user *u, const char *name, const char *format, const char *tmp,
                       const char *sha, api_error *e) {
-    char have[65];
+    char have[NAME_N];
     int created;
     if (!store_dataset_sha(project, name, have) && !strcmp(have, sha)) {
         plat_remove(tmp);
@@ -165,7 +166,7 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
     int csv = !strcmp(s->format, "csv"), digits = 2, part = 0;
     long long want_b = (s->bytes + k - 1) / k, want_r = csv && s->rows > 0 ? (s->rows - header + k - 1) / k : 0;
     long long pb = 0, pr = 0, d10;
-    char tmp[CFG_PATH], name[96], sha[65];
+    char tmp[CFG_PATH], name[NAME_X], sha[65];
     gtext head = {NULL, 0, 0}; /* (2.3.0) the header, whole: it was cut at 64 KiB */
     FILE *in = plat_fopen(path, "rb"), *out = NULL;
     nmzp_sha256 h;
@@ -174,10 +175,11 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
     int at_line_start = 1, in_header = csv && header, r = 0;
     for (d10 = 100; d10 <= k; d10 *= 10) digits++; /* NAME.p01 .. NAME.p99, then .p001 ... */
     if (!in) return api_fail(e, NMZP_E_INTERNAL, "dataset %s: its file cannot be read", s->name);
-    if (strlen(s->name) + 2 + (size_t)digits > 64) {
+    if (strlen(s->name) + 2 + (size_t)digits > (size_t)store_name_room('d')) { /* (2.3.0: it was 64, fixed) */
         fclose(in);
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: its name is too long to name its parts (%s.p01: at most "
-                        "64 characters)", s->name, s->name);
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: its name is too long to name its parts (%s.p%0*d: a "
+                        "dataset name has at most %d characters here, the server's file system's limit for a file name "
+                        "with .meta.json)", s->name, s->name, digits, 1, store_name_room('d'));
     }
 #define OPEN_PART()                                                                                                    \
     do {                                                                                                               \
@@ -205,7 +207,10 @@ static int cut(const char *project, const user *u, plan *pl, int si, const char 
         }                                                                                                              \
         nmzp_sha256_final(&h, dig);                                                                                    \
         nmzp_hex(dig, 32, sha);                                                                                        \
-        snprintf(name, sizeof name, "%s.p%0*d", s->name, digits, ++part);                                              \
+        if (snprintf(name, sizeof name, "%s.p%0*d", s->name, digits, ++part) >= (int)sizeof name) {                  \
+            r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "dataset %s: its name is too long to name its parts", s->name);    \
+            goto done;                                                                                                 \
+        }                                                                                                              \
         if (store_part(project, u, name, s->format, tmp, sha, e) || add_piece(pl, name, pb, pr, si, e)) {              \
             r = -1;                                                                                                    \
             goto done;                                                                                                 \
@@ -282,7 +287,7 @@ static long long split_bytes(void) {
 }
 
 /* each dataset: whole, or (split) cut into the parts the limits ask for */
-static int pieces(const char *project, const user *u, char (*sets)[65], int n_sets, int split, int header, plan *pl,
+static int pieces(const char *project, const user *u, char (*sets)[NAME_N], int n_sets, int split, int header, plan *pl,
                   api_error *e) {
     long long lb = split_bytes(), lr = g_srv.cfg.split_rows;
     int k;
@@ -354,7 +359,7 @@ static int stage_base(const char *project, const char *model) {
     for (j = g_jobs; j; j = j->next) {
         const char *v = j->as + 5;
         char *end;
-        long k;
+        int64_t k;
         if (strcmp(j->project, project) || strcmp(j->model, model) || (!WAITING(j) && !WORKING(j)) ||
             strncmp(j->as, "stage", 5) || !*v)
             continue;
@@ -424,7 +429,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
     const char *model = nmzp_get_str(req, "model"), *into = nmzp_get_str(req, "output_model");
     const char *as = nmzp_get_str(req, "as");
     const nmzp_val *labels = nmzp_get(req, "labels");
-    char (*sets)[65] = NULL, bid[32] = "", (*ids)[32] = NULL, (*names)[32] = NULL;
+    char (*sets)[NAME_N] = NULL, bid[32] = "", (*ids)[32] = NULL, (*names)[NAME_N] = NULL;
     int *of = NULL;
     double *from = NULL, *span = NULL;
     long long total = 0;
@@ -494,7 +499,7 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         if (api_commit_check(NULL, e)) goto out;
     }
     if (n > 1) { /* its numbers (a label each), and the batch the stages are (unless the caller's) */
-        char lab[160];
+        char lab[NAME_N * 3 + 32]; /* (2.3.0) the model's name and two labels whole */
         nmzp_buf sb;
         nmzp_mw sw;
         plat_lock(&g_mu);
@@ -507,12 +512,15 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         }
         for (k = 0; k < n; k++) {
             const char *l = nmzp_is_nil(labels) ? NULL : nmzp_str(nmzp_at(labels, (size_t)k));
-            if (!nmzp_is_nil(labels) && (!l || !nmzp_name_valid(l) || strlen(l) > 24)) {
-                api_fail(e, NMZP_E_BAD_REQUEST, "labels[%d]: a version's label is a name of up to 24 characters", k);
+            /* (2.3.0) any length the file system takes for MODEL@LABEL (each stage's "as" says when it does not; it was
+             * at most 24) */
+            if (!nmzp_is_nil(labels) && (!l || !nmzp_name_valid(l))) {
+                api_fail(e, NMZP_E_BAD_REQUEST, "labels[%d]: a version's label is a name", k);
                 goto out;
             }
+            if ((l || (as && k == n - 1)) && version_name_check(into ? into : model, l ? l : as, e)) goto out;
             if (l) snprintf(names[k], sizeof names[k], "%s", l);
-            else if (as && k == n - 1) snprintf(names[k], sizeof names[k], "%.24s", as); /* the plan's result */
+            else if (as && k == n - 1) snprintf(names[k], sizeof names[k], "%s", as); /* the plan's result */
             else snprintf(names[k], sizeof names[k], "stage%d", base + k + 1);
         }
         snprintf(lab, sizeof lab, "plan: %s, %s ... %s", into ? into : model, names[0], names[n - 1]);
@@ -525,11 +533,14 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
     } else {
         if (!nmzp_is_nil(labels)) { /* one stage: its label, as a job's */
             const char *l = nmzp_str(nmzp_at(labels, 0));
-            snprintf(names[0], sizeof names[0], "%.24s", l ? l : "");
+            if (l && nmzp_name_valid(l) && version_name_check(into ? into : model, l, e)) goto out; /* (fits names) */
+            snprintf(names[0], sizeof names[0], "%s", l ? l : "");
         } else {
-            snprintf(names[0], sizeof names[0], "%.24s", as ? as : "");
+            if (as && nmzp_name_valid(as) && version_name_check(into ? into : model, as, e)) goto out;
+            snprintf(names[0], sizeof names[0], "%s", as ? as : "");
         }
     }
+    jobs_plan_making(n > 1); /* (2.3.0) no stage starts before the plan is whole */
     for (k = 0; k < n; k++) {
         nmzp_val *sr = stage_request(req, &pl, of, k, n, model, k == 0, names[k], bid, from[k], span[k]);
         nmzp_buf sb;
@@ -547,7 +558,10 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         nmzp_val_free(sr);
         if (s) break;
         made++;
+        plat_test_pause("plan_stage"); /* (tests: the stages made one at a time, as under load) */
     }
+    jobs_plan_making(0);
+    jobs_plan_made(ids, made); /* (also the stages cancelled below: they may end) */
     if (made < n) { /* the stages made so far are cancelled: the plan is whole or not at all */
         int c;
         for (c = 0; c < made; c++) {

@@ -248,7 +248,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (g_opt.new_token_name) {
-        char token[80], line[256];
+        char token[80], line[NAME_N + 128];
         if (auth_new_token(g_opt.new_token_name, g_opt.new_token_perms, token, sizeof token, line, sizeof line)) {
             fprintf(stderr, "error: --new-token NAME PERMISSIONS (read, train, admin; NAME without spaces)\n");
             return 2;

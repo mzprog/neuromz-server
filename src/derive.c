@@ -144,8 +144,8 @@ int derive_csv(const char *base, size_t bn, const char *cols, size_t cn, nmzp_bu
         goto out;
     }
     if (nb != nc) {
-        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the column file has %lu row(s), the dataset %lu: they must match",
-                 (unsigned long)(nc - 1), (unsigned long)(nb - 1));
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the column file has %llu row(s), the dataset %llu: they must match",
+                 (unsigned long long)(nc - 1), (unsigned long long)(nb - 1));
         goto out;
     }
     /* where each column of the file goes: a column of the dataset (replaced) or a new one at the end */
@@ -189,7 +189,7 @@ int derive_csv(const char *base, size_t bn, const char *cols, size_t cn, nmzp_bu
         if (fb < 0) fb = fields_of(&B[r], NULL, INT_MAX); /* more than its header: counted for the message */
         if (fc < 0) fc = fields_of(&C[r], NULL, INT_MAX);
         if (fb != nbh || fc != nch) {
-            api_fail(e, NMZP_E_INVALID_ARGUMENT, "line %lu of %s has %d field(s), its header %d", (unsigned long)r + 1,
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "line %llu of %s has %d field(s), its header %d", (unsigned long long)r + 1,
                      fb != nbh ? "the dataset" : "the column file", fb != nbh ? fb : fc, fb != nbh ? nbh : nch);
             goto out;
         }

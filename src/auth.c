@@ -110,7 +110,8 @@ int auth_load_text(const char *text, const char *name, char *err, size_t errn) {
         }
         memset(&t[n], 0, sizeof t[n]);
         if (strlen(f[0]) >= sizeof t[n].u.name || !*f[0]) {
-            snprintf(err, errn, "%s:%d: a user name of 1-64 characters", name, line_no);
+            snprintf(err, errn, "%s:%d: a user name of 1-%d characters (the system's limit for a file name)", name,
+                     line_no, PLAT_NAME_MAX); /* (2.3.0: it was 64) */
             free(line);
             free(t);
             return -1;
@@ -169,7 +170,7 @@ int auth_new_token(const char *name, const char *perms, char *token, size_t tn, 
     unsigned char r[24];
     char hex[49], hash[65];
     unsigned p;
-    if (!name || !*name || strlen(name) > 64 || strpbrk(name, " \t#") || auth_parse_perms(perms, &p)) return -1;
+    if (!name || !*name || strlen(name) > PLAT_NAME_MAX || strpbrk(name, " \t#") || auth_parse_perms(perms, &p)) return -1;
     if (nmzp_random(r, sizeof r)) return -1;
     nmzp_hex(r, sizeof r, hex);
     snprintf(token, tn, "nmz_%s", hex);
@@ -182,7 +183,7 @@ int auth_load(const char *path, int create, char *err, size_t errn) {
     size_t n;
     char *text;
     if (!plat_exists(path)) {
-        char token[80], line[256], dir[CFG_PATH], body[600];
+        char token[80], line[NAME_N + 128], dir[CFG_PATH], body[NAME_N + 480];
         if (!create) {
             snprintf(err, errn,
                      "the tokens file %s does not exist: add a token with `neuromz-server --new-token NAME PERMS` "

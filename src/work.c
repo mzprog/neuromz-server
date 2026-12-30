@@ -31,7 +31,7 @@ static void collect_line(const char *line, void *ud) {
 }
 
 /* the project datasets are looked up in: this thread's request or job */
-static NMZS_TLS char t_project[65] = DEFAULT_PROJECT;
+static NMZS_TLS char t_project[NAME_N] = DEFAULT_PROJECT;
 
 void work_project(const char *project) { snprintf(t_project, sizeof t_project, "%s", project ? project : DEFAULT_PROJECT); }
 
@@ -50,7 +50,7 @@ static int data_path(const char *name, char *path, size_t n, char *err, size_t e
     char format[16];
     api_error e = {0};
     (void)ud;
-    if (!nmzp_name_valid(name)) {
+    if (!name_valid(name)) {
         snprintf(err, errn,
                  "'%s' is not a dataset on this server: upload the text (datasets.upload, format text) and "
                  "pass its name as \"dataset\" (or --data NAME)",
@@ -273,7 +273,7 @@ static int table_data(const char *dataset, const char *path, int binary, const c
  * (work_prepared_use) and its work_data_ex takes each by what made it: the dataset, its file's content (sha), the
  * limit, the header and the flags (the request is the job's own). Those not taken go after the job's setup. */
 struct work_prepared {
-    char dataset[65], sha[65];
+    char dataset[NAME_N], sha[65];
     int64_t limit;
     int header, flags;
     nmz_dataset *ds;
@@ -648,11 +648,11 @@ static char g_released_why[16]; /* "idle" or "request" (server.release): holding
 static long long g_freed_total;
 static nmz_device_info g_snap;
 static NMZS_TLS int t_on_gpu;
-static NMZS_TLS long t_keep_s;
+static NMZS_TLS int64_t t_keep_s;
 
 /* keep_alive of a request: seconds (int), or "30s", "10m", "2h"; -1 = as long
  * as max_keep_alive_minutes allows. 0 = ok (*out seconds, -1 none given) */
-int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e) {
+int work_keep_alive(const nmzp_val *req, const char *project, const char *who, int64_t *out, api_error *e) {
     const nmzp_val *v = nmzp_get(req, "keep_alive");
     long long sec = -2, cap;
     *out = -1;
@@ -662,24 +662,24 @@ int work_keep_alive(const nmzp_val *req, const char *project, const char *who, l
     } else if (v->type == NMZP_STR) {
         char *end;
         double d = strtod(v->s, &end);
-        long mul = !strcmp(end, "s") || !*end ? 1 : !strcmp(end, "m") ? 60 : !strcmp(end, "h") ? 3600 : 0;
+        int64_t mul = !strcmp(end, "s") || !*end ? 1 : !strcmp(end, "m") ? 60 : !strcmp(end, "h") ? 3600 : 0;
         if (end == v->s || !mul || !(d >= 0) || !isfinite(d))
             return api_fail(e, NMZP_E_BAD_REQUEST, "keep_alive '%s' is not a duration (30s, 10m, 2h)", v->s);
-        sec = d * mul >= (double)LONG_MAX ? LONG_MAX : (long long)(d * mul); /* (2.3.0: any; it was at most 1e8) */
+        sec = d * mul >= (double)INT64_MAX ? INT64_MAX : (long long)(d * mul); /* (2.3.0: any; it was at most 1e8) */
     } else {
         return api_fail(e, NMZP_E_BAD_REQUEST, "keep_alive is seconds (int) or a duration (str)");
     }
     cap = settings_int(project, who, SET_KEEP_ALIVE) * 60LL; /* 0 = unlimited */
     /* -1 with no cap: until the server stops (2.3.0; it was 100 000 minutes) */
-    if (sec == -1) sec = cap > 0 ? cap : LONG_MAX;
+    if (sec == -1) sec = cap > 0 ? cap : INT64_MAX;
     if (cap > 0 && sec > cap)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "keep_alive %llds is more than max_keep_alive_minutes allows (%lld)",
                         sec, cap / 60);
-    *out = sec > LONG_MAX ? LONG_MAX : (long)sec; /* (a long: 32 bits on Windows; the time is kept as a double) */
+    *out = sec; /* (2.3.0: 64-bit; it was a long, 32 bits on Windows) */
     return 0;
 }
 
-void work_device_keep(long seconds) { t_keep_s = seconds; }
+void work_device_keep(int64_t seconds) { t_keep_s = seconds; }
 
 /* a request's or job's "gpu_driver" (native, cudnn): *driver, -1 without one (the server's [compute] gpu_driver) */
 int work_gpu_driver_parse(const nmzp_val *req, int *driver, api_error *e) {
@@ -1072,8 +1072,6 @@ static void outputs_mp(nmzp_mw *w, nmz_net *net, const float *y, int64_t rows, i
     }
 }
 
-#define MAX_SAMPLES 100000
-
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const nmzp_val *in = nmzp_get(req, "inputs");
     const char *text = nmzp_get_str(req, "text"), *dataset = nmzp_get_str(req, "dataset");
@@ -1191,7 +1189,8 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
         float *vals;
-        if (numbers(in, "inputs", nin, MAX_SAMPLES, &vals, &rows, e)) return -1;
+        /* (2.3.0) any number of samples (the memory and the message's size bound them): there were at most 100 000 */
+        if (numbers(in, "inputs", nin, INT64_MAX, &vals, &rows, e)) return -1;
         shape[0] = rows;
         for (k = 0; k < l0->in_rank; k++) shape[rank++] = l0->in_shape[k];
         if (nmz_tensor_init(&x, rank, shape) != NMZ_OK) {
@@ -1217,7 +1216,8 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     nmz_dataset *ds = NULL;
     nmz_status s;
     get_int(req, "limit", 0, INT64_MAX, &limit, e, &bad); /* (2.3.0: whole; it was an int) */
-    get_int(req, "batch", 1, 1000000, &batch, e, &bad); /* the rows (sequences) of a pass; 0 = the library's */
+    /* the rows (sequences) of a pass; 0 = the library's (2.3.0: any; it was at most 10^6) */
+    get_int(req, "batch", 1, INT64_MAX, &batch, e, &bad);
     if (bad) return -1;
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
     if (!dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" is required");
@@ -1980,9 +1980,10 @@ static void view_line(const char *line, void *ud) {
     nmzp_buf_add(b, "\n", 1);
 }
 
+/* (2.3.0) a view's count: up to an int's (it was below 10^9) */
 static int view_int(const nmzp_val *v, const char *k, int def) {
     long long x;
-    return nmzp_get_int(v, k, &x) && x >= -1 && x < 1000000000 ? (int)x : def;
+    return nmzp_get_int(v, k, &x) && x >= -1 && x <= INT_MAX ? (int)x : def;
 }
 
 /* (2.3.0) a view's position in a text or an image: whole (a view's int was below 10^9) */

@@ -17,7 +17,7 @@
 
 static int g_port;
 static int g_active;
-static long g_seq;
+static int64_t g_seq;
 static plat_mutex g_mu = PLAT_MUTEX_INIT; /* g_active, g_seq */
 
 int conn_port(void) { return g_port; }
@@ -29,7 +29,7 @@ typedef struct inflight {
     nmzp_sha256 sha;
     /* a resumable upload: the whole file's SHA-256 and size, where this stream starts */
     int resume;
-    char file_sha[65], project[65], name[65], u_name[65], ppath[CFG_PATH];
+    char file_sha[65], project[NAME_N], name[NAME_N], u_name[NAME_N], ppath[CFG_PATH];
     long long total, offset;
     uint64_t got; /* this stream's bytes so far (compressed: the bytes on the wire) */
     FILE *pf;     /* the upload's bytes go to its file as they come (ppath) */
@@ -46,8 +46,9 @@ typedef struct inflight {
 
 typedef struct conn {
     nmzp_socket s;
-    /* client: the HELLO's "client/version", at most 64 and 32 bytes (PROTOCOL.md §5.2; it was cut at 40 bytes) */
-    char peer[64], session[24], client[64 + 1 + 32 + 1];
+    /* client: the HELLO's "client/version", malloc'd (2.3.0: of any length, PROTOCOL.md §5.2; they were at most 64
+     * and 32 bytes), NULL before the HELLO */
+    char peer[64], session[24], *client;
     char protocol[16]; /* the version both sides speak ("1.1"): the smaller minor of the two (§5.4) */
     user u;
     plat_mutex send_mu, mu;
@@ -223,7 +224,7 @@ static int read_frame(conn *c, nmzp_buf *rx, int handshake, nmzp_frame_head *h, 
         }
         { /* more bytes: a second at a time, to see the stop flag and the clocks */
             char tmp[65536];
-            long k;
+            int64_t k;
             double now = nmzp_clock();
             int idle;
             if (g_srv.stop) {
@@ -317,14 +318,17 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         snprintf(msg, sizeof msg, "the HELLO's map cannot be read: %s", err);
         return fatal(c, NMZP_E_PROTOCOL, msg);
     }
-    /* (the protocol's longest name and version fit whole; a longer one, against the protocol, is cut for the log) */
-    snprintf(c->client, sizeof c->client, "%.64s/%.32s", nmzp_get_str(v, "client") ? nmzp_get_str(v, "client") : "?",
-             nmzp_get_str(v, "version") ? nmzp_get_str(v, "version") : "?");
+    { /* (2.3.0) whole, of any length (the handshake's frame bounds it) */
+        const char *cn = nmzp_get_str(v, "client") ? nmzp_get_str(v, "client") : "?";
+        const char *cv = nmzp_get_str(v, "version") ? nmzp_get_str(v, "version") : "?";
+        free(c->client);
+        if ((c->client = malloc(strlen(cn) + strlen(cv) + 2)) != NULL) sprintf(c->client, "%s/%s", cn, cv);
+    }
     if (use_hmac) { /* §6: a proof, never a token or a password */
         size_t nn = 0;
         const unsigned char *nc = nmzp_bin(nmzp_get(v, "nonce"), &nn);
         const char *auth = nmzp_get_str(v, "auth"), *login = nmzp_get_str(v, "user");
-        long retry = 0;
+        int64_t retry = 0;
         int password = auth && !strcmp(auth, "password");
         char ip[64];
         { /* the address without its port: failures count per address */
@@ -345,8 +349,8 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         }
         if (accounts_locked(password ? login : "", ip, &retry)) { /* locked: before anything is checked */
             api_error le = {0};
-            audit_line("login_refused", "user=%s ip=%s reason=locked retry_after_s=%ld", log_quote(password ? login : "-"), c->peer, retry);
-            api_fail(&le, NMZP_E_TOO_MANY_FAILURES, "too many failed logins%s: try again in %ld s",
+            audit_line("login_refused", "user=%s ip=%s reason=locked retry_after_s=%" PRId64, log_quote(password ? login : "-"), c->peer, retry);
+            api_fail(&le, NMZP_E_TOO_MANY_FAILURES, "too many failed logins%s: try again in %" PRId64 " s",
                      password ? " for this user name" : " from this address", retry);
             le.retry_after_s = retry;
             conn_send_error(c, 0, &le);
@@ -370,11 +374,10 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         } else { /* §5.5: CHALLENGE, PROOF */
             unsigned char salt[16], proof[32], server_key[32];
             unsigned long it;
-            char name[65];
+            const char *name = login; /* (2.3.0: whole; a name was copied into 65 bytes) */
             nmzp_val *pv;
             size_t pn = 0;
             const unsigned char *pp;
-            snprintf(name, sizeof name, "%s", login);
             accounts_challenge(name, salt, &it);
             nmzp_buf_init(&out);
             nmzp_mw_init(&w, &out);
@@ -409,7 +412,7 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         memset(key, 0, sizeof key);
         accounts_succeeded(c->u.name, ip);
         audit_line("login", "method=%s user=%s token=%s ip=%s session=%s", c->u.via, log_quote(c->u.name),
-                   c->u.token[0] ? log_quote(c->u.token) : "-", c->peer, c->session);
+                   c->u.token ? log_quote(c->u.token) : "-", c->peer, c->session);
     } else {
         memset(&c->u, 0, sizeof c->u);
         snprintf(c->u.name, sizeof c->u.name, "anonymous");
@@ -458,7 +461,7 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         c->welcomed = 1;
         auth_perms_text(c->u.perms, perms, sizeof perms);
         log_line(LOG_INFO, "connection", "session=%s ip=%s user=%s permissions=%s auth=%s project=%s client=%s", c->session,
-                 c->peer, log_quote(c->u.name), perms, c->u.via, c->u.project, log_quote(c->client));
+                 c->peer, log_quote(c->u.name), perms, c->u.via, c->u.project, log_quote(c->client ? c->client : "?"));
     }
     return 0;
 }
@@ -686,8 +689,18 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             long long off = 0, held;
             char pp[CFG_PATH];
             nmzp_get_int(v, "offset", &off);
-            if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
-            if (!sha || strlen(sha) != 64 || !nm || !nmzp_name_valid(nm) || off < 0 || off > size ||
+            if (nm && nmzp_name_valid(nm)) { /* (2.3.0) a name of any length its files take: invalid_name past it */
+                api_error ne = {0};
+                if (store_name_check(imp ? "model" : "dataset", nm, &ne)) {
+                    nmzp_val_free(v);
+                    free(f);
+                    send_code(c, h->id, ne.code, api_error_text(&ne), NULL, 0);
+                    api_error_clear(&ne);
+                    return 0;
+                }
+            }
+            if (!proj || !name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
+            if (!sha || strlen(sha) != 64 || !nm || !name_valid(nm) || off < 0 || off > size ||
                 partial_path(proj, c->u.name, nm, sha, size, imp, pp, sizeof pp)) {
                 nmzp_val_free(v);
                 free(f);
@@ -735,7 +748,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     if (stream && !f->pf) { /* not resumable: the bytes go to a file of their own, once they fit */
         const char *proj = nmzp_get_str(v, "project");
         api_error e = {0};
-        if (!proj || !nmzp_name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
+        if (!proj || !name_valid(proj)) proj = c->u.project[0] ? c->u.project : DEFAULT_PROJECT;
         if (store_room(proj, c->u.name, size, "this upload", &e)) {
             nmzp_val_free(v);
             free(f);
@@ -888,9 +901,9 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     }
     if ((uint64_t)size != f->got || (!f->zd && (uint64_t)size != f->size) || !nmzp_ct_equal(hash, digest, 32)) {
         char msg[200];
-        snprintf(msg, sizeof msg, "the upload does not match its END (%lu bytes received, %lld in END, %llu announced, or "
+        snprintf(msg, sizeof msg, "the upload does not match its END (%llu bytes received, %lld in END, %llu announced, or "
                                   "another SHA-256)",
-                 (unsigned long)f->got, size, (unsigned long long)f->size);
+                 (unsigned long long)f->got, size, (unsigned long long)f->size);
         nmzp_val_free(v);
         drop_upload(c, f, NMZP_E_INTEGRITY, msg);
         return 0;
@@ -1049,6 +1062,7 @@ static void serve(void *arg) {
     plat_cond_destroy(&c->cv);
     plat_mutex_destroy(&c->mu);
     plat_mutex_destroy(&c->send_mu);
+    free(c->client);
     free(c);
     plat_lock(&g_mu);
     g_active--;
@@ -1070,7 +1084,7 @@ static conn *new_conn(nmzp_socket s, const char *peer) {
     if (c->msg_in > (uint64_t)INT64_MAX) c->msg_in = (uint64_t)INT64_MAX;
     c->max_out = c->max_in;
     plat_lock(&g_mu);
-    snprintf(c->session, sizeof c->session, "c%ld", ++g_seq);
+    snprintf(c->session, sizeof c->session, "c%" PRId64, ++g_seq);
     plat_unlock(&g_mu);
     return c;
 }

@@ -42,7 +42,7 @@ plat_mutex g_mu = PLAT_MUTEX_INIT;
 plat_cond g_work, g_events;
 job *g_jobs;     /* newest first */
 batch *g_batches; /* newest first */
-long g_seq, g_bseq, g_rr_tick;
+int64_t g_seq, g_bseq, g_rr_tick;
 int g_running_gpu, g_nworkers, g_stopping;
 plat_thread *g_workers;
 rr *g_rr;
@@ -191,20 +191,18 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     nmzp_mw_kstr(w, "project", j->project);
     nmzp_mw_kstr(w, "batch", j->batch_id[0] ? j->batch_id : NULL);
     if (j->as[0]) { /* the version it saves */
-        char v[100];
+        char v[NAME_N * 2 + 1];
         snprintf(v, sizeof v, "%s@%s", j->model, j->as);
         nmzp_mw_kstr(w, "version_saved", v);
     }
     nmzp_mw_key(w, "tags");
     nmzp_mw_arr(w);
     {
-        const char *p = j->tags;
+        const char *p = JT(j->tags);
         while (*p) {
             const char *c = strchr(p, ',');
             size_t len = c ? (size_t)(c - p) : strlen(p);
-            char one[32];
-            snprintf(one, sizeof one, "%.*s", (int)(len < 31 ? len : 31), p);
-            nmzp_mw_str(w, one);
+            nmzp_mw_strn(w, p, len); /* (2.3.0: whole; a tag was cut at 31 characters) */
             p += len + (c ? 1 : 0);
         }
     }
@@ -288,7 +286,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_end_map(w);
     }
     if (j->ckpt_epoch > 0) { /* the last checkpoint */
-        char v[100];
+        char v[NAME_X];
         snprintf(v, sizeof v, "%s@checkpoint", j->model);
         nmzp_mw_key(w, "checkpoint");
         nmzp_mw_map(w);
@@ -324,15 +322,12 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         nmzp_mw_nil(w);
     }
     if (j->groups_mp && WORKING(j)) { /* an importance job: the groups finished so far, final */
-        nmzp_mw_key(w, "partial");
-        nmzp_mw_raw(w, j->groups_mp, j->groups_n);
-        api_size_scan(j->groups_mp, j->groups_n, k_not_sizes);
+        api_size_raw(w, "partial", j->groups_mp, j->groups_n, k_not_sizes);
     }
-    nmzp_mw_key(w, "result");
     if (j->has_result && j->result_mp) { /* predict, importance */
-        nmzp_mw_raw(w, j->result_mp, j->result_n);
-        api_size_scan(j->result_mp, j->result_n, k_not_sizes);
+        api_size_raw(w, "result", j->result_mp, j->result_n, k_not_sizes);
     } else if (j->has_result) {
+        nmzp_mw_key(w, "result");
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "epochs", j->res.epochs);
         num_or_null(w, "loss", j->res.loss, 1);
@@ -363,7 +358,7 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         }
         nmzp_mw_end_map(w);
     } else {
-        nmzp_mw_nil(w);
+        nmzp_mw_knil(w, "result");
     }
     nmzp_mw_key(w, "error");
     if (j->err_code[0]) {
@@ -414,7 +409,7 @@ void push_state(job *j, const char *type) { /* lock held */
     nmzp_buf_free(&b);
     write_job(j);
     log_line(j->state == J_FAILED ? LOG_WARN : LOG_INFO, "job",
-             "id=%s state=%s project=%s model=%s dataset=%s device=%s save=%s user=%s attempt=%ld%s%s", j->id,
+             "id=%s state=%s project=%s model=%s dataset=%s device=%s save=%s user=%s attempt=%" PRId64 "%s%s", j->id,
              k_state[j->state], j->project, j->model, j->dataset, j->device[0] ? j->device : j->device_req, j->save,
              log_quote(j->owner), j->attempt, j->err_code[0] ? " error=" : "", j->err_code[0] ? log_quote(JT(j->err_msg)) : "");
 }
@@ -505,6 +500,7 @@ void free_job(job *j) {
     free(j->config);
     free(j->err_msg);
     free(j->waiting);
+    free(j->tags);
     free(j);
 }
 
@@ -568,7 +564,7 @@ static void release(job *j) { /* lock held */
     if (j->claimed) { /* handed to the next writer in the model's queue, or given up */
         job *n = model_next(j);
         char storage[8] = "", path[CFG_PATH];
-        long version;
+        int64_t version;
         api_error e;
         memset(&e, 0, sizeof e);
         if (n && !n->claimed && !store_model_file(n->project, n->model, path, sizeof path, &version, storage, &e) &&
@@ -663,7 +659,7 @@ int may_manage(const job *j, const user *u) {
 
 /* --------------------------------------------------------- scheduling */
 
-static long *rr_tick(const char *who) { /* lock held */
+static int64_t *rr_tick(const char *who) { /* lock held */
     int i;
     for (i = 0; i < g_nrr; i++)
         if (!strcmp(g_rr[i].user, who)) return &g_rr[i].tick;
@@ -679,11 +675,11 @@ static long *rr_tick(const char *who) { /* lock held */
 
 /* a cache of limits for one scheduling pass: settings read once per user and per project */
 typedef struct lim {
-    char kind, name[65];
-    long value;
+    char kind, name[NAME_N];
+    int64_t value;
 } lim;
 
-static long limit_of(lim **c, int *n, char kind, const char *name) {
+static int64_t limit_of(lim **c, int *n, char kind, const char *name) {
     int i;
     setting_value v;
     for (i = 0; i < *n; i++)
@@ -724,7 +720,7 @@ static void held_text(job *j, const api_error *e) {
  * is placed, so a later job never passes a held one (lock held) */
 void promote(void) {
     job *j;
-    long last = 0;
+    int64_t last = 0;
     int n = 0, nb = 0, k;
     const job *blocked[32]; /* an owner and project whose next held job did not fit: neither do its later ones */
     for (j = g_jobs; j; j = j->next) n += j->state == J_HELD;
@@ -753,6 +749,20 @@ void promote(void) {
 }
 
 static NMZS_TLS int t_worker; /* this worker's number, 1 ... (0: not a worker) */
+static NMZS_TLS int t_plan_making;
+
+void jobs_plan_making(int on) { t_plan_making = on; }
+
+void jobs_plan_made(char (*ids)[32], int n) {
+    int k;
+    plat_lock(&g_mu);
+    for (k = 0; k < n; k++) {
+        job *j = find(ids[k]);
+        if (j) j->plan_making = 0;
+    }
+    plat_cond_broadcast(&g_work);
+    plat_unlock(&g_mu);
+}
 static int g_worker_seq;
 
 int jobs_worker(void) { return t_worker; }
@@ -762,13 +772,17 @@ int jobs_worker(void) { return t_worker; }
  * here, whatever it picks */
 static job *next_job(void) {
     job *j, *pick = NULL;
-    long pick_tick = 0;
+    int64_t pick_tick = 0;
     lim *cache = NULL;
     int nc = 0;
     promote();
     for (j = g_jobs; j; j = j->next) { /* newest first: on a tie the later (older) one wins */
-        long *t;
+        int64_t *t;
         if (j->state != J_QUEUED) continue;
+        if (j->plan_making) { /* (for an instant) */
+            job_text(&j->waiting, "for the rest of its plan to be queued");
+            continue;
+        }
         if (j->paused) {
             if (JT(j->refused)[0]) /* paused by the server: refused for memory, or it failed (2.3.0) */
                 job_text(&j->waiting, "paused: %s (`jobs resume %s` runs it again, `jobs cancel %s` "
@@ -818,7 +832,7 @@ static job *next_job(void) {
             if (j != pick) plat_cond_broadcast(&g_work); /* not its turn here: another worker may start it */
         }
     if (pick) {
-        long *t = rr_tick(pick->owner);
+        int64_t *t = rr_tick(pick->owner);
         if (t) *t = ++g_rr_tick;
     }
     return pick;
@@ -870,8 +884,8 @@ static void load_events(job *j) {
     if (job_file(j->id, ".events", path, sizeof path) || !(f = plat_fopen(path, "rb"))) return;
     while (plat_read_line(f, &p, &cap) >= 0) {
         char type[8], hexbuf[16];
-        long id;
-        if (sscanf(p, "%ld %7s %15s", &id, type, hexbuf) >= 2) {
+        int64_t id;
+        if (sscanf(p, "%" SCNd64 " %7s %15s", &id, type, hexbuf) >= 2) {
             const char *h = strchr(strchr(p, ' ') + 1, ' ');
             size_t dn = 0; /* set with data (MSVC C4701 cannot see that) */
             unsigned char *data = h ? unhex(h + 1, &dn) : NULL;
@@ -907,18 +921,37 @@ static int state_of(const char *s) {
     return J_FAILED;
 }
 
-static void load_job(const char *file, void *ud) {
-    char path[CFG_PATH], *text;
+static nmzp_json *read_record(const char *path) {
     size_t n;
+    char *text = plat_read_file(path, SIZE_MAX, &n); /* (2.3.0: whole; it was at most 64 MiB) */
+    nmzp_json *o = text ? nmzp_json_parse(text, n, 16, NULL, 0) : NULL;
+    free(text);
+    return o;
+}
+
+static void load_job(const char *file, void *ud) {
+    char path[CFG_PATH];
     nmzp_json *o;
     job *j;
     double d;
     const nmzp_json *r;
     (void)ud;
     if (strstr(file, ".batch.json") || plat_join(path, sizeof path, g_srv.cfg.jobs_dir, file)) return;
-    if (!(text = plat_read_file(path, SIZE_MAX, &n))) return; /* (2.3.0: whole; it was at most 64 MiB) */
-    o = nmzp_json_parse(text, n, 16, NULL, 0);
-    free(text);
+    o = read_record(path);
+    if (o && nmzp_json_get_str(o, "id")) { /* (2.3.0) a running job's progress since its record's last sync */
+        char pp[CFG_PATH];
+        double w0 = 0, w1 = 0;
+        nmzp_json *p;
+        if (!job_file(nmzp_json_get_str(o, "id"), ".progress", pp, sizeof pp) && (p = read_record(pp)) != NULL) {
+            if (nmzp_json_get_str(p, "id") && !strcmp(nmzp_json_get_str(p, "id"), nmzp_json_get_str(o, "id")) &&
+                nmzp_json_get_num(o, "writes", &w0) && nmzp_json_get_num(p, "writes", &w1) && w1 > w0) {
+                nmzp_json_free(o); /* (an older server's ID.json has no writes: its own is the newest) */
+                o = p;
+            } else {
+                nmzp_json_free(p);
+            }
+        }
+    }
     if (!o || !nmzp_json_get_str(o, "id") || !(j = calloc(1, sizeof *j))) {
         nmzp_json_free(o);
         return;
@@ -928,7 +961,6 @@ static void load_job(const char *file, void *ud) {
     S(type, "type");
     S(project, "project");
     S(batch_id, "batch");
-    S(tags, "tags");
     S(as, "as");
     S(owner, "owner");
     S(model, "model");
@@ -947,10 +979,11 @@ static void load_job(const char *file, void *ud) {
     T(config, "config");
     T(err_msg, "message");
     T(refused, "refused");
+    if (nmzp_json_get_str(o, "tags") && *nmzp_json_get_str(o, "tags")) T(tags, "tags");
 #undef T
 #define N(field, key, type)                                                                                            \
     if (nmzp_json_get_num(o, key, &d)) j->field = (type)d
-    N(seq, "seq", long);
+    N(seq, "seq", int64_t);
     N(order, "order", double);
     N(ckpt_every, "checkpoint_every", int);
     N(ckpt_epoch, "checkpoint_epoch", int);
@@ -972,8 +1005,9 @@ static void load_job(const char *file, void *ud) {
     N(wp_layer, "warn_preact_layer", int);
     N(wp_epoch, "warn_preact_epoch", int);
     N(owner_perms, "owner_perms", unsigned);
-    N(model_version, "model_version", long);
-    N(attempt, "attempt", long);
+    N(model_version, "model_version", int64_t);
+    N(attempt, "attempt", int64_t);
+    N(writes, "writes", int64_t);
     N(created, "created", long long);
     N(started, "started", long long);
     N(finished, "finished", long long);
@@ -1079,9 +1113,9 @@ static void load_batch(const char *file, void *ud) {
     snprintf(b->owner, sizeof b->owner, "%s", nmzp_json_get_str(o, "owner") ? nmzp_json_get_str(o, "owner") : "");
     if (nmzp_json_get_str(o, "label") && *nmzp_json_get_str(o, "label"))
         b->label = str_printf("%s", nmzp_json_get_str(o, "label")); /* (out of memory: none) */
-    if (nmzp_json_get_num(o, "seq", &d)) b->seq = (long)d;
+    if (nmzp_json_get_num(o, "seq", &d)) b->seq = (int64_t)d;
     if (nmzp_json_get_num(o, "created", &d)) b->created = (long long)d;
-    if (nmzp_json_get_num(o, "expected", &d)) b->expected = (long)d;
+    if (nmzp_json_get_num(o, "expected", &d)) b->expected = (int64_t)d;
     nmzp_json_free(o);
     if (b->seq > g_bseq) g_bseq = b->seq;
     b->next = g_batches;
@@ -1089,12 +1123,12 @@ static void load_batch(const char *file, void *ud) {
 }
 
 static int cmp_job_seq(const void *a, const void *b) {
-    long x = (*(job *const *)a)->seq, y = (*(job *const *)b)->seq;
+    int64_t x = (*(job *const *)a)->seq, y = (*(job *const *)b)->seq;
     return x < y ? 1 : x > y ? -1 : 0; /* newest first */
 }
 
 static int cmp_batch_seq(const void *a, const void *b) {
-    long x = (*(batch *const *)a)->seq, y = (*(batch *const *)b)->seq;
+    int64_t x = (*(batch *const *)a)->seq, y = (*(batch *const *)b)->seq;
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
@@ -1126,7 +1160,7 @@ static void sort_lists(void) {
 /* a job waiting or running again holds its model and datasets (lock held): 0 = ok */
 static int hold(job *j, api_error *e) {
     char storage[8], path[CFG_PATH];
-    long version;
+    int64_t version;
     if (store_model_file(j->project, j->model, path, sizeof path, &version, storage, e)) return -1;
     if (writes_model(j, storage) && !j->claimed) { /* only training writes the model */
         if (!store_model_claim(j->project, j->model, j->id, e)) j->claimed = 1;
@@ -1151,7 +1185,7 @@ static int hold(job *j, api_error *e) {
 
 /* after a restart: is running j again the same run? (its model and data unchanged) */
 static const char *resume_unsafe(const job *j) {
-    long version;
+    int64_t version;
     char sha[65];
     if (!g_srv.cfg.resume_interrupted) return "[jobs] resume_interrupted is off";
     if (j->cancel) return "it was being cancelled";
@@ -1176,9 +1210,9 @@ static const char *resume_unsafe(const job *j) {
  * wrote (MODEL@checkpoint, made by this job): in its epoch after the batches it holds, or the next epoch when it holds
  * a whole one; without one, from the start (lock held) */
 static void resume_point(job *j) {
-    char ver[100], who[24] = "";
+    char ver[NAME_X], who[24] = "";
     snprintf(ver, sizeof ver, "%s@checkpoint", j->model);
-    if (strcmp(j->type, "train") || strlen(ver) > 64 || store_model_job(j->project, ver, who)) { /* none */
+    if (strcmp(j->type, "train") || !store_model_name_valid(ver) || store_model_job(j->project, ver, who)) { /* none */
         j->resume_epoch = 0;
         j->resume_batch = 0;
         j->epoch = j->batch = 0;
@@ -1485,16 +1519,16 @@ void jobs_forget_project(const char *project) {
 
 /* jobs in batch b (any state), held jobs of owner (or of everyone: NULL), and the room still reserved by
  * owner's batches created with "jobs" (or everyone's), except batch skip (lock held) */
-static long jobs_in_batch(const batch *b) {
+static int64_t jobs_in_batch(const batch *b) {
     const job *j;
-    long n = 0;
+    int64_t n = 0;
     for (j = g_jobs; j; j = j->next) n += !strcmp(j->batch_id, b->id);
     return n;
 }
 
-static long held_of(const char *owner) {
+static int64_t held_of(const char *owner) {
     const job *j;
-    long n = 0;
+    int64_t n = 0;
     for (j = g_jobs; j; j = j->next) n += j->state == J_HELD && (!owner || !strcmp(j->owner, owner));
     return n;
 }
@@ -1504,9 +1538,9 @@ static long held_of(const char *owner) {
 #define RESERVE_S 600
 static int reserving(const batch *b) { return b->expected > 0 && nmzp_now() - b->created < RESERVE_S; }
 
-static long reserved_of(const char *owner, const batch *skip) {
+static int64_t reserved_of(const char *owner, const batch *skip) {
     const batch *b;
-    long n = 0, in;
+    int64_t n = 0, in;
     for (b = g_batches; b; b = b->next)
         if (b != skip && reserving(b) && (!owner || !strcmp(b->owner, owner)) && (in = jobs_in_batch(b)) < b->expected)
             n += b->expected - in;
@@ -1547,9 +1581,9 @@ static int queue_room(const char *project, const char *owner, int held_too, api_
 
 /* how many more jobs of owner in project fit now: in the queue (*queue) and held (*hold), within
  * the queue's limits, max_held and max_held_per_user, less the room other batches reserved (lock held) */
-void jobs_room_now(const char *project, const char *owner, long *queue, long *hold) {
+void jobs_room_now(const char *project, const char *owner, int64_t *queue, int64_t *hold) {
     job *it;
-    long all = 0, mine = 0, here = 0, q, h, hu;
+    int64_t all = 0, mine = 0, here = 0, q, h, hu;
     setting_value pv, uv;
     int held_here = 0;
     for (it = g_jobs; it; it = it->next) {
@@ -1581,7 +1615,7 @@ void jobs_room_now(const char *project, const char *owner, long *queue, long *ho
  * one. 0 = *state is J_QUEUED or J_HELD */
 static int place(job *j, int *state, api_error *e) {
     const batch *b = j->batch_id[0] ? find_batch(j->batch_id) : NULL;
-    long held, mine;
+    int64_t held, mine;
     int reserved = 0;
     promote();
     if (!queue_room(j->project, j->owner, !j->batch_id[0], e)) {
@@ -1591,7 +1625,7 @@ static int place(job *j, int *state, api_error *e) {
     if (!j->batch_id[0] || g_srv.cfg.max_held <= 0) return -1; /* e: queue_full, from queue_room */
     if (b) { /* a job already in the list (a retry) is one of its batch's count */
         const job *it;
-        long in = jobs_in_batch(b);
+        int64_t in = jobs_in_batch(b);
         for (it = g_jobs; it; it = it->next) in -= it == j;
         reserved = reserving(b) && b->expected > in;
     }
@@ -1599,10 +1633,10 @@ static int place(job *j, int *state, api_error *e) {
         held = held_of(NULL) + reserved_of(NULL, b);
         mine = held_of(j->owner) + reserved_of(j->owner, b);
         if (held >= g_srv.cfg.max_held)
-            return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %ld job%s of batches %s held for it already (the "
+            return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %" PRId64 " job%s of batches %s held for it already (the "
                             "server's max_held); try again later", held, held == 1 ? "" : "s", held == 1 ? "is" : "are");
         if (mine >= g_srv.cfg.max_held_per_user)
-            return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %s has %ld job%s of batches held for it already "
+            return api_fail(e, NMZP_E_QUEUE_FULL, "the queue is full and %s has %" PRId64 " job%s of batches held for it already "
                             "(max_held_per_user %d); try again later", j->owner, mine, mine == 1 ? "" : "s",
                             g_srv.cfg.max_held_per_user);
     }
@@ -1631,21 +1665,32 @@ int jobs_submit(const char *project, const nmzp_val *req, const user *u, nmzp_mw
     return jobs_submit_type(project, "train", req, u, w, e);
 }
 
+int version_name_check(const char *model, const char *label, api_error *e) {
+    size_t vn = strlen(model) + strlen(label) + 2;
+    char *v = malloc(vn);
+    int bad;
+    if (!v) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    snprintf(v, vn, "%s@%s", model, label);
+    bad = store_name_check("model", v, e);
+    free(v);
+    return bad;
+}
+
 int jobs_submit_type(const char *project, const char *type, const nmzp_val *req, const user *u, nmzp_mw *w,
                      api_error *e) {
     const char *model = nmzp_get_str(req, "model");
     const char *dataset, *validation = NULL, *norm_from = nmzp_get_str(req, "normalize_from");
-    char (*sets)[65] = NULL, (*vsets)[65] = NULL;
+    char (*sets)[NAME_N] = NULL, (*vsets)[NAME_N] = NULL;
     int n_sets = 0, n_vsets = 0, k, train = !strcmp(type, "train");
     const char *device = nmzp_get_str(req, "device"), *save = nmzp_get_str(req, "save"), *bid = nmzp_get_str(req, "batch");
     char path[CFG_PATH], format[16], labels[CFG_PATH], storage[8];
-    long version;
+    int64_t version;
     nmz_train_opts probe = nmz_train_defaults();
     nmzp_buf body;
     nmzp_mw bw;
     job *j;
     long long max_epochs;
-    char tags[104] = "";
+    const nmzp_val *tv = nmzp_get(req, "tags");
     const char *as = nmzp_get_str(req, "as");
     const char *into = nmzp_get_str(req, "output_model"); /* trains a copy of the model, named this */
     int copied = 0;
@@ -1660,9 +1705,9 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     if (train && !into && strchr(model, '@'))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only; train the model itself, or a "
                         "copy of it (output_model)", model);
-    if (as && (!train || !nmzp_name_valid(as) || strlen(as) > 24 || strlen(into ? into : model) + 1 + strlen(as) > 64))
-        return api_fail(e, NMZP_E_BAD_REQUEST, "\"as\" names the version a training job saves (a name of up to 24 "
-                        "characters; the model's name, @ and it at most 64)");
+    if (as && (!train || !nmzp_name_valid(as)))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"as\" names the version a training job saves (a name)");
+    if (as && version_name_check(into ? into : model, as, e)) return -1;
     { /* a plan's stage (the server's plans set it), the sample */
         const nmzp_val *st = nmzp_get(req, "stage");
         const char *sm = nmzp_get_str(req, "sample");
@@ -1675,37 +1720,33 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
                                                  f + sp > 1.000001))))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"stage\" is {\"k\", \"n\"} (stage k of n) and its share of the plan's "
                             "schedule {\"schedule_from\", \"schedule_span\"} (fractions, within 0..1)");
-        /* (a training job's; an importance job's "sample" is its rows, read with its options) */
-        if (train && !nmzp_is_nil(nmzp_get(req, "sample")) && (!sm || !*sm || strlen(sm) > 4000))
+        /* (a training job's; an importance job's "sample" is its rows, read with its options). (2.3.0) Of any length:
+         * the prime was at most 4000 bytes, and the sample 4000 characters */
+        if (train && !nmzp_is_nil(nmzp_get(req, "sample")) && (!sm || !*sm))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"sample\" is the text a training job continues after each epoch "
-                            "(1 to 4000 bytes)");
-        if (train && nmzp_get(req, "sample_length") &&
-            (!sm || !nmzp_get_int(req, "sample_length", &sl) || sl < 1 || sl > JOB_SAMPLE_MAX))
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sample_length\" is with \"sample\": 1 to %d characters", JOB_SAMPLE_MAX);
+                            "(one or more bytes)");
+        if (train && nmzp_get(req, "sample_length") && (!sm || !nmzp_get_int(req, "sample_length", &sl) || sl < 1))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"sample_length\" is with \"sample\": 1 or more characters");
     }
-    { /* "tags", at most 4 names (a name's rules, up to 24 characters) */
+    { /* "tags": names (2.3.0: any number, of any length; it was at most 4 of up to 24 characters) */
         long long ce = -1;
-        const nmzp_val *tv = nmzp_get(req, "tags");
+        /* (2.3.0) checkpoint_every and checkpoint_minutes: any int (they were at most 100000) */
         if (nmzp_get(req, "checkpoint_every") &&
-            (!train || !nmzp_get_int(req, "checkpoint_every", &ce) || ce < 0 || ce > 100000))
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_every\" is for jobs.train: an int, 0..100000 epochs");
+            (!train || !nmzp_get_int(req, "checkpoint_every", &ce) || ce < 0 || ce > INT_MAX))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_every\" is for jobs.train: an int, 0 or more epochs");
         if (nmzp_get(req, "checkpoint_minutes") &&
-            (!train || !nmzp_get_int(req, "checkpoint_minutes", &ce) || ce < 0 || ce > 100000))
-            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_minutes\" is for jobs.train: an int, 0..100000 minutes");
+            (!train || !nmzp_get_int(req, "checkpoint_minutes", &ce) || ce < 0 || ce > INT_MAX))
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"checkpoint_minutes\" is for jobs.train: an int, 0 or more minutes");
         if (nmzp_get(req, "checkpoint_batches") &&
             (!train || !nmzp_get_int(req, "checkpoint_batches", &ce) || ce < 0)) /* (2.3.0: any; it was 10^9 at most) */
             return api_fail(e, NMZP_E_BAD_REQUEST,
                             "\"checkpoint_batches\" is for jobs.train: an int, 0 or more mini-batches");
         size_t t;
         if (!nmzp_is_nil(tv)) {
-            if (tv->type != NMZP_ARRAY || tv->n > 4)
-                return api_fail(e, NMZP_E_BAD_REQUEST, "\"tags\" is an array of at most 4 names");
-            for (t = 0; t < tv->n; t++) {
-                const char *tg = nmzp_str(tv->items[t]);
-                if (!tg || !nmzp_name_valid(tg) || strlen(tg) > 24)
-                    return api_fail(e, NMZP_E_BAD_REQUEST, "a tag is a name of up to 24 characters (letters, digits, - _ .)");
-                snprintf(tags + strlen(tags), sizeof tags - strlen(tags), "%s%s", t ? "," : "", tg);
-            }
+            if (tv->type != NMZP_ARRAY) return api_fail(e, NMZP_E_BAD_REQUEST, "\"tags\" is an array of names");
+            for (t = 0; t < tv->n; t++)
+                if (!nmzp_str(tv->items[t]) || !nmzp_name_valid(nmzp_str(tv->items[t])))
+                    return api_fail(e, NMZP_E_BAD_REQUEST, "a tag is a name (letters, digits, - _ .)");
         }
     }
     if (request_sets(req, &sets, &n_sets, e)) return -1;
@@ -1749,7 +1790,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     if (!strcmp(save, "server") ? !g_srv.cfg.allow_server : !g_srv.cfg.allow_client)
         return free(sets), free(vsets), api_fail(e, NMZP_E_SAVE_NOT_ALLOWED, "this server does not allow save=%s", save);
     {
-        long keep;
+        int64_t keep;
         if (work_keep_alive(req, project, u->name, &keep, e)) {
             free(sets);
         free(vsets);
@@ -1861,7 +1902,21 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
         }
         snprintf(j->batch_id, sizeof j->batch_id, "%s", bid);
     }
-    snprintf(j->tags, sizeof j->tags, "%s", tags);
+    if (!nmzp_is_nil(tv) && tv->n) { /* comma-separated, in memory of their own */
+        nmzp_buf tb;
+        size_t t;
+        int bad = 0;
+        nmzp_buf_init(&tb);
+        for (t = 0; t < tv->n && !bad; t++) bad = nmzp_buf_printf(&tb, "%s%s", t ? "," : "", nmzp_str(tv->items[t]));
+        if (bad || nmzp_buf_add(&tb, "", 1)) {
+            plat_unlock(&g_mu);
+            nmzp_buf_free(&tb);
+            free_job(j);
+            if (copied) undo_copy(project, into, u);
+            return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        }
+        j->tags = tb.data; /* (NUL-terminated: the buffer's own) */
+    }
     snprintf(j->as, sizeof j->as, "%s", as ? as : "");
     {
         long long ce;
@@ -1883,7 +1938,8 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     }
     j->seq = ++g_seq;
     j->order = (double)j->seq;
-    snprintf(j->id, sizeof j->id, "j%ld", j->seq);
+    j->plan_making = t_plan_making;
+    snprintf(j->id, sizeof j->id, "j%" PRId64, j->seq);
     if (hold(j, e)) { /* a job that will write the model claims it (one writer at a time) */
         snprintf(e->job, sizeof e->job, "%s", j->id);
         plat_unlock(&g_mu);
@@ -1939,7 +1995,7 @@ int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error 
 /* tag is one of the job's tags */
 int has_tag(const job *j, const char *tag) {
     size_t n = strlen(tag);
-    const char *p = j->tags;
+    const char *p = JT(j->tags);
     while (*p) {
         const char *c = strchr(p, ',');
         size_t len = c ? (size_t)(c - p) : strlen(p);
@@ -1950,9 +2006,11 @@ int has_tag(const job *j, const char *tag) {
 }
 
 int jobs_list_json(const char *project, const char *state, const char *batch_id, const char *owner, const char *tag,
-                   const char *cursor, long limit, const user *u, nmzp_mw *w, api_error *e) {
+                   const char *cursor, int64_t limit, int narrow, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
-    long shown = 0, total = 0, after = 0;
+    nmzp_buf one;
+    nmzp_mw ow;
+    int64_t shown = 0, total = 0, after = 0;
     char last[24] = "";
     int more = 0;
     if (state && *state && state_of(state) == J_FAILED && strcmp(state, "failed"))
@@ -1975,7 +2033,27 @@ int jobs_list_json(const char *project, const char *state, const char *batch_id,
             more = 1;
             continue;
         }
-        job_object(j, w);
+        if (!narrow) {
+            job_object(j, w);
+        } else { /* (2.3.0) a client before 2.3 gets the list: a job with a size past 2^31-1 without that size */
+            size_note n;
+            api_size_take(&n); /* (none before: the answer so far has no size) */
+            nmzp_buf_init(&one);
+            nmzp_mw_init(&ow, &one);
+            job_object(j, &ow);
+            api_size_take(&n);
+            if (n.key[0]) {
+                nmzp_buf_clear(&one);
+                nmzp_mw_init(&ow, &one);
+                api_size_leave_out(1);
+                job_object(j, &ow);
+                api_size_leave_out(0);
+                api_size_take(NULL);
+            }
+            if (nmzp_mw_done(&ow)) w->bad = 1; /* (out of memory: the answer says so) */
+            else nmzp_mw_raw(w, one.data, one.len);
+            nmzp_buf_free(&one);
+        }
         snprintf(last, sizeof last, "%s", j->id);
         shown++;
     }
@@ -2078,11 +2156,11 @@ int jobs_move(const char *id, const char *before, const user *u, nmzp_mw *w, api
 }
 
 /* the bytes of owner's jobs' files (the job, its events, a predict job's rows); with w, each job as an item */
-int jobs_dataset(const char *id, const char *project, char out[65]) {
+int jobs_dataset(const char *id, const char *project, char out[NAME_N]) {
     job *j;
     plat_lock(&g_mu);
     j = id && *id ? find(id) : NULL;
-    snprintf(out, 65, "%s", j && !strcmp(j->project, project) && !strcmp(j->type, "train") ? j->dataset : "");
+    snprintf(out, NAME_N, "%s", j && !strcmp(j->project, project) && !strcmp(j->type, "train") ? j->dataset : "");
     plat_unlock(&g_mu);
     return out[0] ? 0 : -1;
 }
@@ -2111,6 +2189,47 @@ long long jobs_usage(const char *project, const char *owner, nmzp_mw *w) {
     return total;
 }
 
+/* what a retry sets again: it runs from the start */
+static void retry_reset(job *j) {
+    j->attempt++;
+    j->cancel = j->interrupt = 0;
+    j->started = j->finished = 0;
+    j->epoch = j->batch = 0;
+    j->batches_done = 0;
+    j->resume_epoch = 0; /* a retry runs from the start */
+    j->resume_batch = 0;
+    j->prog_done = j->prog_total = 0;
+    j->setup_s = 0;
+    j->has_result = 0;
+    j->retry_alone = 0;
+    j->restarted = 0; /* (2.3.0) from the start, whatever its model's file holds */
+    j->output_model[0] = j->err_code[0] = j->device[0] = '\0';
+    j->vloss = j->vacc = j->acc = NAN;
+}
+
+/* (2.3.0) for a client without wide_sizes: the job as the retry makes it (not as it is: a run's sizes go) has no
+ * size past 2^31-1, or payload_too_large, before anything changes */
+static int retry_fits(const job *j, api_error *e) {
+    job *c = malloc(sizeof *c);
+    nmzp_buf b;
+    nmzp_mw w;
+    int r;
+    if (!c) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    *c = *j; /* (a copy read once: what it points to stays the job's) */
+    retry_reset(c);
+    c->state = J_QUEUED;
+    c->n_samples = 0;
+    c->refused = c->err_msg = NULL;
+    nmzp_buf_init(&b);
+    nmzp_mw_init(&w, &b);
+    job_object(c, &w);
+    nmzp_buf_free(&b);
+    free(c);
+    r = api_commit_check(NULL, e);
+    api_size_take(NULL);
+    return r;
+}
+
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
     int r = 0, placed = J_QUEUED;
@@ -2122,26 +2241,14 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     else if (WAITING(j) || WORKING(j) || j->state == J_SUCCEEDED)
         r = api_fail(e, NMZP_E_CONFLICT, "the job %s %s %s: only a failed, cancelled or interrupted job is retried", id,
                      j->state == J_SUCCEEDED ? "has" : "is", k_state[j->state]);
-    else if (!(r = place(j, &placed, e)) && !(r = hold(j, e))) { /* queued, or held when its batch is past the limits */
-        long version;
+    else if (!(r = retry_fits(j, e)) && !(r = place(j, &placed, e)) && !(r = hold(j, e))) {
+        /* queued, or held when its batch is past the limits */
+        int64_t version;
         j->state = placed;
-        j->attempt++;
-        j->cancel = j->interrupt = 0;
-        j->started = j->finished = 0;
-        j->epoch = j->batch = 0;
-        j->batches_done = 0;
-        j->resume_epoch = 0; /* a retry runs from the start */
-        j->resume_batch = 0;
+        retry_reset(j);
         drop_samples(j);
-        j->prog_done = j->prog_total = 0;
-        j->setup_s = 0;
-        j->has_result = 0;
-        j->retry_alone = 0;
         job_text(&j->refused, NULL);
-        j->restarted = 0; /* (2.3.0) from the start, whatever its model's file holds */
-        j->output_model[0] = j->err_code[0] = j->device[0] = '\0';
         job_text(&j->err_msg, NULL);
-        j->vloss = j->vacc = j->acc = NAN;
         if (!store_model_version(j->project, j->model, &version)) j->model_version = version;
         store_dataset_sha(j->project, j->dataset, j->dataset_sha);
         if (j->n_vsets) sets_sha(j->project, j->vsets, j->n_vsets, j->validation_sha);
@@ -2153,7 +2260,7 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
             j->disk[JOB_EVENTS] = 0;
         }
         push_state(j, "state");
-        log_line(LOG_INFO, "job", "id=%s attempt=%ld message=%s user=%s", id, j->attempt, log_quote("retried"), log_quote(u->name));
+        log_line(LOG_INFO, "job", "id=%s attempt=%" PRId64 " message=%s user=%s", id, j->attempt, log_quote("retried"), log_quote(u->name));
         job_object(j, w);
         plat_cond_broadcast(&g_work);
     }
@@ -2163,9 +2270,9 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
 }
 
 int jobs_model_file(const char *id, const user *u, char *project, size_t pn, char *name, size_t nn, char *path, size_t n,
-                    long *version, api_error *e) {
+                    int64_t *version, api_error *e) {
     job *j;
-    char out[80] = "", proj[65] = "";
+    char out[NAME_N] = "", proj[NAME_N] = "";
     int ok;
     plat_lock(&g_mu);
     j = find(id);

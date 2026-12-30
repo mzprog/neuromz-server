@@ -54,7 +54,8 @@ static const key k_keys[] = {
      "use fewer: Linux's net.core.somaxconn)."},
     {"network", "shutdown_wait_s", T_INT, "15", 0, NO_MAX, NULL, F(shutdown_wait_s),
      "At a stop, the most seconds the connections get to send their last frames and close, before the\n"
-     "server goes on stopping."},
+     "server goes on stopping. Under systemd the unit's TimeoutStopSec must be longer than this and\n"
+     "[jobs] stop_wait_s together (dist/neuromz-server.service says how to set it)."},
     {"network", "heartbeat_s", T_INT, "5", 1, NO_MAX, NULL, F(heartbeat_s),
      "Told to clients in WELCOME: the server answers a PING within this many seconds while the\n"
      "connection lives, so a client that hears nothing for a few times as long knows the\n"
@@ -227,7 +228,8 @@ static const key k_keys[] = {
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
     {"jobs", "stop_wait_s", T_INT, "10", 0, NO_MAX, NULL, F(stop_wait_s),
      "At a stop, the most seconds the subscriptions to jobs (jobs.subscribe) get to send the jobs' end and\n"
-     "close, before the jobs' records are freed."},
+     "close, before the jobs' records are freed. Under systemd the unit's TimeoutStopSec must be longer\n"
+     "than this and [network] shutdown_wait_s together (dist/neuromz-server.service says how)."},
     {"jobs", "resume_interrupted", T_BOOL, "true", 0, 0, NULL, F(resume_interrupted),
      "After a restart, queue a job that was running again by itself when that is safe (its model\n"
      "and data unchanged since it started: the result is the one it would have had). Otherwise\n"
@@ -415,8 +417,8 @@ static int set_value(server_config *c, size_t k, const char *v, char **msg) {
         if (K->type == T_ENUM && !choice_ok(K->choices, v, strlen(v)))
             return BAD(text("[%s] %s: must be one of %s, got '%s'", K->section, K->name, K->choices, v));
         if (strlen(v) >= K->size)
-            return BAD(text("[%s] %s: too long (%lu bytes; a path has at most %lu, the system's limit)", K->section, K->name,
-                        (unsigned long)strlen(v), (unsigned long)K->size - 1));
+            return BAD(text("[%s] %s: too long (%llu bytes; a path has at most %llu, the system's limit)", K->section, K->name,
+                        (unsigned long long)strlen(v), (unsigned long long)K->size - 1));
         memcpy(field, v, strlen(v) + 1);
         return 0;
     case T_INT:
@@ -467,10 +469,10 @@ static int set_value(server_config *c, size_t k, const char *v, char **msg) {
 /* a message of set_value, as fail() takes it */
 #define MSG(m) ((m) ? (m) : "out of memory")
 
-static long find_key(const char *section, const char *name) {
+static int64_t find_key(const char *section, const char *name) {
     size_t k;
     for (k = 0; k < N_KEYS; k++)
-        if (!strcmp(k_keys[k].section, section) && !strcmp(k_keys[k].name, name)) return (long)k;
+        if (!strcmp(k_keys[k].section, section) && !strcmp(k_keys[k].name, name)) return (int64_t)k;
     return -1;
 }
 
@@ -492,7 +494,7 @@ int config_parse_text(server_config *c, const char *text_in, const char *name, c
         char *s, *eq, *v, *msg;
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        long k;
+        int64_t k;
         line_no++;
         if (len + 1 > line_cap) {
             char *nb = realloc(line, len + 1);
@@ -621,7 +623,7 @@ size_t config_mib(int64_t mb) {
 int config_set(server_config *c, const char *name, const char *value, char *err, size_t errn) {
     char sec[32], *msg;
     const char *dot = strchr(name, '.');
-    long kk;
+    int64_t kk;
     if (!dot || (size_t)(dot - name) >= sizeof sec) return fail(err, errn, "expected SECTION.KEY, got '%s'", name);
     memcpy(sec, name, (size_t)(dot - name));
     sec[dot - name] = '\0';
@@ -683,7 +685,7 @@ int config_load(server_config *c, const char *explicit_path, const config_flag *
     for (i = 0; i < n_flags; i++) {
         char sec[32], *msg;
         const char *dot = strchr(flags[i].key, '.');
-        long kk;
+        int64_t kk;
         if (!dot || (size_t)(dot - flags[i].key) >= sizeof sec)
             return fail(err, errn, "%s: expected SECTION.KEY=VALUE, got '%s'", flags[i].flag, flags[i].key);
         memcpy(sec, flags[i].key, (size_t)(dot - flags[i].key));

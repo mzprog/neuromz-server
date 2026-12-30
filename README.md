@@ -583,6 +583,13 @@ sudo systemctl daemon-reload && sudo systemctl enable --now neuromz-server
 journalctl -u neuromz-server -f
 ```
 
+At a stop the server waits for the running jobs' current mini-batch (and their save), then up to
+`[jobs] stop_wait_s` for subscriptions and `[network] shutdown_wait_s` for connections; systemd kills it
+after the unit's `TimeoutStopSec` (60 s). When server.conf makes those waits longer, or a mini-batch
+takes long, give systemd more than their sum in a drop-in (an update of the unit file keeps it):
+`sudo systemctl edit neuromz-server`, then `[Service]` and `TimeoutStopSec=300`. A job killed in
+the middle resumes from its last checkpoint at the next start.
+
 **Windows, a native service** (from an administrator's PowerShell):
 
 ```powershell

@@ -11,7 +11,7 @@
 #include <string.h>
 
 typedef struct chat_session {
-    char id[33], conn[24], user[65]; /* a user name: 1-64 bytes (PROTOCOL §1; 2.3.0: it was cut at 63) */
+    char id[33], conn[24], user[NAME_N]; /* a user name (2.3.0: of any length the file system takes, PROTOCOL §1; it was cut at 63) */
     char device[8]; /* "cpu" or "cuda": every turn computes there */
     int driver;     /* the GPU driver chat.open asked for (nmz_gpu_driver), -1: the server's */
     int holds_gpu;  /* counted in work_gpu_hold until it is freed */

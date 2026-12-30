@@ -30,6 +30,14 @@
  * date, UTC; in --version, the start-up log, server.info and server.capabilities */
 const char *server_build_id(void);
 
+/* (2.3.0) a name's buffer. User, project, model and dataset names become file names on the server, so the file
+ * system's limit for a file name bounds them (PROTOCOL.md §1: store_name_room says how far, with what the server adds
+ * to them); a longer one is refused (invalid_name) before it reaches one. Names that become no file name (tags,
+ * token names, the client's name in its HELLO) have any length, in memory of their own. It was 65 (64 characters) */
+#define NAME_N (PLAT_NAME_MAX + 1)
+/* a name with something of the server's around it (NAME.meta.json, NAME@checkpoint, ".projects/NAME", "user:NAME") */
+#define NAME_X (NAME_N + 32)
+
 /* ---------------------------------------------------------- the server */
 
 typedef struct server {
@@ -52,7 +60,7 @@ typedef struct api_error {
     int code;
     char *message; /* NULL = none */
     char job[24];       /* the job the error is about ("" = none): sent in details {"job": ...} */
-    long retry_after_s; /* > 0: sent in details {"retry_after_s": ...} */
+    int64_t retry_after_s; /* > 0: sent in details {"retry_after_s": ...} */
 } api_error;
 
 int api_fail(api_error *e, int code, const char *fmt, ...)
@@ -92,6 +100,11 @@ void api_size_again(const size_note *n); /* a stored answer's or event's note, n
  * result, an event's data), noted as sizes; the members named in skip (NULL-terminated, or NULL), and what they
  * hold, are not sizes of data (times, byte sizes, seeds, codes) */
 void api_size_scan(const void *mp, size_t n, const char *const *skip);
+/* key: the stored map mp, its ints noted as api_size_scan notes them */
+void api_size_raw(nmzp_mw *w, const char *key, const void *mp, size_t n, const char *const *skip);
+/* (2.3.0) on (1) while a job of a list goes to a client without wide_sizes: what api_size and api_size_raw would
+ * write past 2^31-1 is left out (api_size_item writes nil), and not noted; off (0) after */
+void api_size_leave_out(int on);
 /* models.parameters: a tensor's head in its stream (PROTOCOL §12.2): u32 layer and parameter, then rank, shape and
  * columns kept as u32, or as u64 when wide (a dimension of 2^32 or more: the head's "wide": true) */
 void api_param_head(nmzp_buf *out, int wide, int layer, int param, int rank, const int64_t *shape, int64_t keep);
@@ -112,12 +125,12 @@ int api_size_refuse(const size_note *n, api_error *e);
 #define PERM_ADMIN 4u
 
 typedef struct user {
-    char name[65];
+    char name[NAME_N];
     unsigned perms;        /* the session's scope: read, train, admin (admin = a system admin) */
     int legacy;            /* 1 = a token of the tokens file (no account) */
     char via[16];          /* "hmac-sha256" (a token), "password", "none" */
-    char token[65];        /* an API token's name, when one authenticated */
-    char project[65];      /* the default project */
+    const char *token;     /* an API token's name, when one authenticated (2.3.0: any length; NULL = none) */
+    char project[NAME_N];      /* the default project */
 } user;
 
 int auth_load(const char *path, int create_if_missing, char *err, size_t errn);
@@ -157,7 +170,7 @@ typedef struct retention {
 } retention;
 typedef struct setting_value {
     char value[64];  /* the effective value */
-    char source[96]; /* "system", "user:NAME", "project:NAME" */
+    char source[NAME_X]; /* "system", "user:NAME", "project:NAME" */
     char here[64];   /* the value set at the level asked about ("" = inherited) */
 } setting_value;
 
@@ -197,7 +210,7 @@ int accounts_check_password(const char *name, const unsigned char ns[32], const 
 int accounts_check_token(const unsigned char key_id[8], const unsigned char ns[32], const unsigned char nc[32],
                          const unsigned char proof[32], user *u, unsigned char key[32]);
 /* failures and locks (name: a user name, or "" for tokens): 1 = locked (*retry_after seconds) */
-int accounts_locked(const char *name, const char *ip, long *retry_after);
+int accounts_locked(const char *name, const char *ip, int64_t *retry_after);
 void accounts_failed(const char *name, const char *ip);
 void accounts_succeeded(const char *name, const char *ip);
 /* the audit log: logins and admin actions */
@@ -226,12 +239,12 @@ void store_shutdown(void);
 /* models (the model object of PROTOCOL.md §13.1, into w) */
 int store_model_json(const char *project, const char *name, int full, nmzp_mw *w, api_error *e);
 /* a page of the project's models, sorted by name, after cursor (NULL: the first) */
-void store_models_json(const char *project, const char *cursor, long limit, nmzp_mw *w);
+void store_models_json(const char *project, const char *cursor, int64_t limit, nmzp_mw *w);
 /* the model's file (path) and version, for reading; marks it used */
-int store_model_file(const char *project, const char *name, char *path, size_t n, long *version, char *storage,
+int store_model_file(const char *project, const char *name, char *path, size_t n, int64_t *version, char *storage,
                      api_error *e);
 /* a whole download of version: for retention "downloaded" */
-void store_model_downloaded(const char *project, const char *name, long version);
+void store_model_downloaded(const char *project, const char *name, int64_t version);
 /* Store a net under name (a new model, or a new version of it).
  * replace: 0 = it must not exist, 1 = it may (owner or admin), 2 = it must
  * exist (a job's result), 3 = it must exist and its current version is
@@ -256,6 +269,17 @@ int store_newest_version(const char *project, const char *name, char *out, size_
                          char job[24], api_error *e);
 void store_model_set_job(const char *project, const char *name, const char *job);
 int store_model_name_valid(const char *s); /* NAME or NAME@VERSION */
+/* (2.3.0) a name by PROTOCOL.md §1's characters, of any length up to the system's limit for a file name (it fits
+ * NAME_N): 1 = valid. The protocol's 64 is gone (§1) */
+int name_valid(const char *s);
+/* (2.3.0) the longest name of a kind the server's file system takes, with what the server adds to it: 'm' a model
+ * (NAME@checkpoint.meta.json its longest file), 'v' a saved version NAME@VERSION (NAME@VERSION.meta.json), 'd' a
+ * dataset (NAME.meta.json), 'p' a project (a folder of its name; a user's too: every user has a project of theirs) */
+int store_name_room(char kind);
+/* (2.3.0) invalid_name for s when it is not a name of the kind (§1's characters; a model's NAME or NAME@VERSION) or
+ * is longer than store_name_room says, saying how long it is and how long it may be; what: "model", "dataset",
+ * "project", "user". 0 = it is one */
+int store_name_check(const char *what, const char *s, api_error *e);
 /* a job trains the model: 0 = marked busy; -1 = busy already (conflict) or missing */
 int store_model_claim(const char *project, const char *name, const char *job, api_error *e);
 int store_model_handover(const char *project, const char *name, const char *from, const char *to);
@@ -270,7 +294,7 @@ int store_put_dataset(const char *project, const char *name, const user *u, cons
 int store_register_dataset(const char *project, const char *name, const user *u, const char *rel_path, const char *format,
                            const char *labels, int overwrite, int *created, nmzp_mw *w, api_error *e);
 int store_dataset_json(const char *project, const char *name, nmzp_mw *w, api_error *e);
-void store_datasets_json(const char *project, const char *sha, const char *cursor, long limit, nmzp_mw *w);
+void store_datasets_json(const char *project, const char *sha, const char *cursor, int64_t limit, nmzp_mw *w);
 /* what a project and/or a user (NULL: any) stores, in bytes, by kind; with w, each item as {"kind", "project",
  * "name", "size"} (kinds: model, client_model, dataset, job, upload, import) */
 typedef struct store_use {
@@ -280,7 +304,7 @@ void store_use_of(const char *project, const char *owner, store_use *u, nmzp_mw 
 long long store_use_total(const store_use *u);
 long long jobs_usage(const char *project, const char *owner, nmzp_mw *w);
 /* the dataset a training job of project trained on (its first): 0, else none (no such job, or it is gone) */
-int jobs_dataset(const char *id, const char *project, char out[65]);
+int jobs_dataset(const char *id, const char *project, char out[NAME_N]);
 /* the job that wrote the model's current version ("" for an upload, `new` or a request): 0 = the model exists */
 int store_model_job(const char *project, const char *name, char job[24]);
 /* a transfer of `add` bytes fits the project's quota, the user's and the disk: 0, else the error says the size,
@@ -302,7 +326,7 @@ int store_dataset_sha(const char *project, const char *name, char out[65]);  /* 
  * not one), and one stored */
 int store_image_path(const char *project, const char *hex, char *out, size_t n);
 int store_put_image(const char *project, const char *hex, const void *p, size_t n);
-int store_model_version(const char *project, const char *name, long *version); /* 0 = it exists */
+int store_model_version(const char *project, const char *name, int64_t *version); /* 0 = it exists */
 /* the model's file and its stamp: a number that changes at every write of the file, in this process */
 int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
                            api_error *e);
@@ -334,7 +358,7 @@ int import_stage_dir(const char *project, const char *who, const char *name, cha
 /* models kept loaded for inference */
 typedef struct mcache_ref {
     void *entry; /* the cache's entry this request checked out (NULL: a net of its own) */
-    char project[65], name[65], device[8];
+    char project[NAME_N], name[NAME_N], device[8];
     unsigned long long stamp;
     int hit;       /* 1 = from the cache */
     double load_s; /* the lookup and, on a miss, the file's load */
@@ -345,7 +369,7 @@ int mcache_load(const char *project, const char *name, const char *path, unsigne
                 nmz_net **net, mcache_ref *ref, api_error *e);
 /* the request is done with net: back to the cache, or freed (always when !ok: a failed request's net);
  * keep_s > 0 = the request's keep_alive */
-void mcache_done(mcache_ref *ref, nmz_net *net, long keep_s, int ok);
+void mcache_done(mcache_ref *ref, nmz_net *net, int64_t keep_s, int ok);
 void mcache_forget(const char *project, const char *name); /* name NULL: the whole project */
 void mcache_idle_check(void);
 size_t mcache_release_device_begin(void);
@@ -377,7 +401,7 @@ typedef struct dcache_ref {
 typedef struct dcache_stats_t {
     int tables;
     long long bytes;
-    long hits, disk_hits, parses;
+    int64_t hits, disk_hits, parses;
 } dcache_stats_t;
 int dcache_get(const char *sha, const char *path, const char *name, int binary, const nmz_table **out, dcache_ref *ref,
                api_error *e);
@@ -432,8 +456,8 @@ void work_device_done(void);
 void work_gpu_note(const char *after, int always); /* the per-thread GPU states in the log */
 /* GPU idle release: keep_alive of a request (seconds, -1 none given),
  * this thread's keep_alive, the periodic check, an admin release, the state */
-int work_keep_alive(const nmzp_val *req, const char *project, const char *who, long *out, api_error *e);
-void work_device_keep(long seconds);
+int work_keep_alive(const nmzp_val *req, const char *project, const char *who, int64_t *out, api_error *e);
+void work_device_keep(int64_t seconds);
 void work_gpu_idle_check(void);
 void work_memory_reclaim_init(void);
 /* a chat session opened on the GPU (+1) or ended there (-1): while any is open the GPU is not released */
@@ -514,10 +538,10 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
                      api_error *e);
 /* a predict job's rows, for jobs.output */
 int jobs_output_file(const char *id, const user *u, char *path, size_t n, api_error *e);
-/* a page, newest first: project NULL = every project u sees; filters may be NULL */
+/* a page, newest first: project NULL = every project u sees; filters may be NULL. narrow: for a client without
+ * wide_sizes (PROTOCOL §4.5): a job with a size past 2^31-1 is listed without it */
 int jobs_list_json(const char *project, const char *state, const char *batch, const char *owner, const char *tag,
-                   const char *cursor,
-                   long limit, const user *u, nmzp_mw *w, api_error *e);
+                   const char *cursor, int64_t limit, int narrow, const user *u, nmzp_mw *w, api_error *e);
 int jobs_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_delete(const char *id, const user *u, nmzp_mw *w, api_error *e); /* finished jobs */
 /* the finished jobs u may delete (project NULL: in every project u sees), filters NULL or 0 = any */
@@ -529,7 +553,7 @@ int jobs_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *
 int jobs_move(const char *id, const char *before, const user *u, nmzp_mw *w, api_error *e);
 /* the trained model of a job: its project, name, path to read and version */
 int jobs_model_file(const char *id, const user *u, char *project, size_t pn, char *name, size_t nn, char *path, size_t n,
-                    long *version, api_error *e);
+                    int64_t *version, api_error *e);
 int jobs_active_in(const char *project); /* queued or running jobs */
 /* a train job of the model queued, held or running: its id into id; 0 = none */
 int jobs_training(const char *project, const char *model, char *id, size_t n);
@@ -540,9 +564,9 @@ void jobs_forget_project(const char *project);
 /* jobs: the number of jobs about to be submitted to it, 0 = not said; refused whole when they do not fit */
 /* jobs.train with "stages" or "split": a plan of stages (jobs_plan.c) */
 int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nmzp_mw *w, api_error *e);
-int jobs_batch_create(const char *project, const char *label, long jobs, const user *u, nmzp_mw *w, api_error *e);
+int jobs_batch_create(const char *project, const char *label, int64_t jobs, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
-int jobs_batches_json(const char *project, const char *cursor, long limit, nmzp_mw *w, api_error *e);
+int jobs_batches_json(const char *project, const char *cursor, int64_t limit, nmzp_mw *w, api_error *e);
 int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e);
 
@@ -603,7 +627,7 @@ int op_settings_show(request *rq, nmzp_mw *w, api_error *e);
 int op_settings_set(request *rq, nmzp_mw *w, api_error *e);
 /* the project a request acts in ("project", else the session's default) with at least role: 0 = ok
  * (not a member, or no such project: not_found; a lower role: forbidden) */
-int api_project(const request *rq, int role, char project[65], api_error *e);
+int api_project(const request *rq, int role, char project[NAME_N], api_error *e);
 /* run one request and send its answer (RESPONSE, a stream, or ERROR) through conn_send */
 void api_run(request *rq);
 /* the frames of an answer: 0 = sent (conn.c) */

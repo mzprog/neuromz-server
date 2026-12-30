@@ -15,7 +15,7 @@ extern const char *const k_state[];
 #define WAITING(j) ((j)->state == J_QUEUED || (j)->state == J_HELD)
 
 typedef struct jevent {
-    long id;
+    int64_t id;
     char type[8];
     unsigned char *data; /* the event's data: an encoded map */
     size_t n;
@@ -23,20 +23,22 @@ typedef struct jevent {
 
 struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while this one trains */
 
-/* a job's files, by index into job.disk: its record, its events, a predict job's rows */
-#define JOB_FILE_EXT {".json", ".events", ".out.csv"}
-enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_FILES };
+/* a job's files, by index into job.disk: its record, its events, a predict job's rows, and (2.3.0) its record as a
+ * running job's progress made it, written without a sync (write_progress) */
+#define JOB_FILE_EXT {".json", ".events", ".out.csv", ".progress"}
+enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_PROGRESS, JOB_FILES };
 
 #define JOB_SAMPLES 10         /* the samples a job keeps (the newest) */
-#define JOB_SAMPLE_LENGTH 200  /* a sample's characters (tokens) when the request does not say */
-#define JOB_SAMPLE_MAX 4000    /* and at most */
+#define JOB_SAMPLE_LENGTH 200  /* a sample's characters (tokens) when the request does not say (2.3.0: of any number;
+                                * it was at most 4000) */
 
 typedef struct job {
-    char id[24], project[65], batch_id[24], owner[65], model[65], dataset[65], validation[65];
-    char tags[104]; /* the job's tags, comma-separated (at most 4 names) */
-    char as[32];    /* the version a training job saves as MODEL@as, "" = none */
+    char id[24], project[NAME_N], batch_id[24], owner[NAME_N], model[NAME_N], dataset[NAME_N], validation[NAME_N];
+    char *tags;        /* the job's tags, comma-separated, JT() (2.3.0: any number and length; it was 4 of 24) */
+    char as[NAME_N];   /* the version a training job saves as MODEL@as, "" = none (2.3.0: it was 24 at most) */
     double order;   /* waiting jobs start in this order (seq until jobs.move) */
     int paused;     /* a waiting job held back by jobs.pause */
+    int plan_making; /* (2.3.0) a stage of a plan still being made: it starts when the plan is whole (not in its file) */
     char *refused; /* why the server paused it: refused for memory, or it failed (2.3.0; until jobs.resume); JT() */
     int reserved_by; /* the worker (1 ...) keeping the model's trained net in memory for this training job: only
                       * that worker starts it (for an instant, between the job before it and this one) */
@@ -60,7 +62,7 @@ typedef struct job {
     int64_t resume_batch;
     /* --sample: a short text generated from the model after each epoch (each stage: at its end), the last ones kept */
     char *sample_prime;
-    int sample_length;
+    int64_t sample_length; /* (2.3.0: any; it was at most 4000) */
     struct job_sample {
         int epoch;
         char *text;
@@ -81,23 +83,24 @@ typedef struct job {
     int64_t wd_units, wd_relu;
     double wp_value;
     const user *run_owner;
-    char device_req[8], device[8], save[8], output_model[80], dataset_sha[65], validation_sha[65];
-    char from_model[65]; /* output_model: the model the job copied into its model at the submission ("" = none) */
+    char device_req[8], device[8], save[8], output_model[NAME_N], dataset_sha[65], validation_sha[65];
+    char from_model[NAME_N]; /* output_model: the model the job copied into its model at the submission ("" = none) */
     int model_gone;      /* its model was deleted since (or replaced by another of the same name): not that model's job */
     unsigned owner_perms;
     int owner_legacy;
-    long seq, model_version, attempt;
+    int64_t seq, model_version, attempt;
+    int64_t writes; /* (2.3.0) its record's writes: the newer of ID.json and ID.progress is read at a restart */
     int state, claimed, retry_alone, watchers, uses_sets, pending_resume; /* interrupted by a stop: decided at the start */
     long long created, started, finished;
     unsigned char *body; /* the request (an encoded map), decoded again by the worker */
     size_t body_n;
     char *config; /* the run's configuration, as the library says it; JT() */
     char type[12];            /* train, predict, importance */
-    char (*sets)[65];         /* the training datasets, in order (one, or a multi-file run) */
+    char (*sets)[NAME_N];         /* the training datasets, in order (one, or a multi-file run) */
     int n_sets;
-    char (*vsets)[65];        /* the validation datasets, joined in order (none, one, or several) */
+    char (*vsets)[NAME_N];        /* the validation datasets, joined in order (none, one, or several) */
     int n_vsets;
-    char norm_from[65];       /* normalize_from: a dataset the job reads too */
+    char norm_from[NAME_N];       /* normalize_from: a dataset the job reads too */
     unsigned char *result_mp; /* predict, importance: the result, an encoded map */
     size_t result_n;
     unsigned char *groups_mp; /* a running importance job: the groups finished so far ("partial"), an encoded map */
@@ -108,7 +111,7 @@ typedef struct job {
     long long batches_done; /* long long: epochs x batches overflows a 32-bit long (Windows) on big jobs */
     long long prog_done, prog_total; /* predict: rows, importance: passes; train counts batches */
     double loss, acc, vloss, vacc, lr, t0, elapsed, setup_s, target_loss; /* setup_s: preparing, until computing */
-    long batch_seq;
+    int64_t batch_seq;
     /* result */
     int has_result;
     nmz_train_result res;
@@ -123,10 +126,10 @@ typedef struct job {
 } job;
 
 typedef struct batch {
-    char id[24], project[65], owner[65];
+    char id[24], project[NAME_N], owner[NAME_N];
     char *label; /* (2.3.0) any length, NULL = none: it was at most 128 bytes */
-    long seq;
-    long expected; /* the jobs announced at batches.create ("jobs"), room reserved for them; 0 = none */
+    int64_t seq;
+    int64_t expected; /* the jobs announced at batches.create ("jobs"), room reserved for them; 0 = none */
     long long created;
     struct batch *next;
 } batch;
@@ -135,21 +138,21 @@ extern plat_mutex g_mu;
 extern plat_cond g_work, g_events;
 extern job *g_jobs;
 extern batch *g_batches;
-extern long g_seq, g_bseq, g_rr_tick;
+extern int64_t g_seq, g_bseq, g_rr_tick;
 extern int g_running_gpu, g_nworkers, g_stopping;
 extern plat_thread *g_workers;
 
 /* round robin: when each user last had a job started */
 typedef struct rr {
-    char user[65];
-    long tick;
+    char user[NAME_N];
+    int64_t tick;
 } rr;
 extern rr *g_rr;
 extern int g_nrr;
 
 /* a day's GPU seconds, per user and per project (usage.json) */
 typedef struct gpu_use {
-    char kind, name[65]; /* 'u' or 'p' */
+    char kind, name[NAME_N]; /* 'u' or 'p' */
     double seconds;
 } gpu_use;
 extern gpu_use *g_gpu;
@@ -159,12 +162,22 @@ extern long long g_gpu_day;
 /* functions of jobs.c shared between its files */
 int job_file(const char *id, const char *ext, char *out, size_t n);
 unsigned char *unhex(const char *h, size_t *n);
-int request_sets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
-int request_vsets(const nmzp_val *req, char (**out)[65], int *n, api_error *e);
-int sets_sha(const char *project, char (*sets)[65], int n, char out[65]);
+/* (2.3.0) MODEL@LABEL, a saved version's name, of any length the file system takes: invalid_name past it */
+int version_name_check(const char *model, const char *label, api_error *e);
+int request_sets(const nmzp_val *req, char (**out)[NAME_N], int *n, api_error *e);
+int request_vsets(const nmzp_val *req, char (**out)[NAME_N], int *n, api_error *e);
+int sets_sha(const char *project, char (*sets)[NAME_N], int n, char out[65]);
 void fill_from_body(job *j);
 void job_extras(job *j, const nmzp_val *req);
 void write_job(job *j);
+/* (2.3.0) a plan's stages: made with plan_making set on this thread (on), none starting until jobs_plan_made clears it
+ * on the n jobs ids once they are all queued, so that a stage refused for memory finds the stages after it */
+void jobs_plan_making(int on);
+void jobs_plan_made(char (*ids)[32], int n);
+/* (2.3.0) the same record as the progress of a running job made it (its epoch, its sample texts): written whole and
+ * renamed into place as ID.progress, without waiting for the disk. A crash loses at most that progress: ID.json,
+ * synced at every change of state and with every checkpoint, holds what resuming needs */
+void write_progress(job *j);
 void append_event(job *j, const jevent *ev);
 void remove_job_files(const char *id);
 void job_files_measure(job *j);
@@ -207,7 +220,7 @@ int has_tag(const job *j, const char *tag); /* one of its tags */
 int may_manage(const job *j, const user *u);
 void run_job(job *j);
 void promote(void);
-void jobs_room_now(const char *project, const char *owner, long *queue, long *hold); /* lock held */
+void jobs_room_now(const char *project, const char *owner, int64_t *queue, int64_t *hold); /* lock held */
 void worker(void *arg);
 
 #endif
