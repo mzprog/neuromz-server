@@ -57,6 +57,7 @@ typedef struct server_config {
     int64_t split_mb, split_rows; /* a training request's "split": the most bytes (MiB) and CSV rows of a part; 0 = no limit */
     char jobs_dir[CFG_PATH];
     int stop_wait_s; /* (2.3.0) was 10 s, fixed */
+    int64_t health_rows;    /* (round 6a) the rows of a training job's collapse checks (at most a mini-batch): it was 256 */
     int64_t kept_samples;   /* (2.3.0) the --sample texts a job keeps, the newest (0: every one): it was 10, fixed */
     int64_t batch_reserve_s; /* (2.3.0) how long a batch's announced jobs keep their room: it was 600 s, fixed */
     /* [limits] */

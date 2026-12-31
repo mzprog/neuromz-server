@@ -88,7 +88,24 @@ static quote_ring *ring_get(void) {
     return r;
 }
 
+static const char *log_quote_valid(const char *s);
+
+/* (round 6a) a value of a log line is valid UTF-8: text a model made or a file held (a BPE sample cut inside a
+ * character, a dataset's name) with each bad sequence as U+FFFD, as on the wire */
 const char *log_quote(const char *s) {
+    nmzp_buf fixed;
+    const char *q;
+    if (!s || nmzp_utf8_valid(s, strlen(s))) return log_quote_valid(s);
+    nmzp_buf_init(&fixed);
+    nmzp_utf8_fix(&fixed, s, strlen(s));
+    nmzp_buf_add(&fixed, "", 1); /* (its NUL) */
+    q = log_quote_valid(fixed.oom ? "(out of memory)" : fixed.data);
+    if (q == fixed.data) q = "(out of memory)"; /* (a plain value returned as it was: never the buffer freed here) */
+    nmzp_buf_free(&fixed);
+    return q;
+}
+
+static const char *log_quote_valid(const char *s) {
     quote_ring *r = ring_get();
     char *o;
     size_t i, w = 0, need = 3;

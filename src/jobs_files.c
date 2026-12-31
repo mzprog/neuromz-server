@@ -222,6 +222,15 @@ static void num_j(nmzp_jw *w, const char *k, double v) {
     if (isfinite(v)) nmzp_jw_knum(w, k, v);
 }
 
+/* (round 6a) numbers, a JSON null for one that is not finite */
+static void nums_j(nmzp_jw *w, const char *k, const double *v, int n) {
+    int i;
+    nmzp_jw_key(w, k);
+    nmzp_jw_arr(w);
+    for (i = 0; i < n; i++) nmzp_jw_num(w, v[i]); /* (not finite: null) */
+    nmzp_jw_end_arr(w);
+}
+
 /* (2.3.0) a result's value with every digit, so that it reads back as it was (9 digits before) */
 static void num17_j(nmzp_jw *w, const char *k, double v) {
     char t[40];
@@ -323,6 +332,10 @@ static void write_record(job *j, int sync) { /* lock held */
     num_j(&w, "accuracy", j->acc);
     num_j(&w, "val_loss", j->vloss);
     num_j(&w, "val_accuracy", j->vacc);
+    if (j->n_vparts > 0) { /* (round 6a: val-per-file) */
+        nums_j(&w, "val_losses", j->vpart_loss, j->n_vparts);
+        nums_j(&w, "val_accuracies", j->vpart_acc, j->n_vparts);
+    }
     num_j(&w, "learning_rate", j->lr);
     nmzp_jw_knum(&w, "elapsed_s", j->elapsed);
     if (j->has_result) {
@@ -333,6 +346,10 @@ static void write_record(job *j, int sync) { /* lock held */
         num17_j(&w, "accuracy", j->res.accuracy);
         num17_j(&w, "val_loss", j->res.val_loss);
         num17_j(&w, "val_accuracy", j->res.val_accuracy);
+        if (j->n_vparts > 0 && j->vbest_loss) { /* (round 6a) at the best epoch */
+            nums_j(&w, "val_losses", j->vbest_loss, j->n_vparts);
+            nums_j(&w, "val_accuracies", j->vbest_acc, j->n_vparts);
+        }
         num17_j(&w, "psnr", j->res.psnr);
         num17_j(&w, "val_psnr", j->res.val_psnr);
         nmzp_jw_kbool(&w, "converged", j->res.converged);

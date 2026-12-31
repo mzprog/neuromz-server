@@ -65,6 +65,8 @@ typedef struct conn {
     int wide_sizes;      /* (2.3.0) the HELLO said "wide_sizes": true: sizes of data past 2^31-1 may go to it (§4.5) */
     uint64_t max_values; /* (round 5e) what one payload to it may hold: its HELLO's max_values and max_depth, */
     int64_t max_depth;   /* or NMZP_MAX_VALUES and NMZP_MAX_DEPTH (payload-limits) */
+    int split;           /* (round 6a: split-messages) its HELLO said "split": true: what is past its limits goes split,
+                            and its requests may come split (§8.3), bounded by memory only */
 } conn;
 
 /* --------------------------------------------------------------- sending */
@@ -172,6 +174,8 @@ uint64_t conn_max_message_out(void *cv) { return ((conn *)cv)->msg_out; }
 
 int conn_wide_sizes(void *cv) { return ((conn *)cv)->wide_sizes; }
 
+int conn_split(void *cv) { return ((conn *)cv)->split; }
+
 void conn_payload_limits(void *cv, uint64_t *values, int64_t *depth) {
     const conn *c = (const conn *)cv;
     *values = c->max_values ? c->max_values : NMZP_MAX_VALUES;
@@ -240,7 +244,7 @@ static int read_frame(conn *c, nmzp_buf *rx, int handshake, nmzp_frame_head *h, 
                 return 0;
             }
             if (handshake && now > hs_deadline) {
-                fatal(c, NMZP_E_TIMEOUT, "no HELLO within the handshake timeout");
+                fatal(c, NMZP_E_TIMEOUT, "the program did not greet the server in time");
                 return 0;
             }
             plat_lock(&c->mu);
@@ -298,9 +302,9 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
     /* HELLO (§5.2) */
     if ((r = read_frame(c, rx, 1, &h, pl)) <= 0) return -1;
     if (h.type != NMZP_HELLO || h.id != 0)
-        return fatal(c, NMZP_E_PROTOCOL, "the client's first frame must be a HELLO with request id 0");
+        return fatal(c, NMZP_E_PROTOCOL, "the program did not start with a greeting (it may not be a NeuroMZ program)");
     if (nmzp_prefix_get(pl->data, pl->len, &major, &minor))
-        return fatal(c, NMZP_E_BAD_MAGIC, "the HELLO does not start with the protocol's magic (4e 4d 5a 50 0d 0a 1a 0a)");
+        return fatal(c, NMZP_E_BAD_MAGIC, "the program's greeting is not NeuroMZ's (it may not be a NeuroMZ program)");
     if (major != NMZP_PROTOCOL_MAJOR) {
         nmzp_buf d;
         nmzp_mw dw;
@@ -439,6 +443,10 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
     /* (round 5e: payload-limits) what the client reads in one payload: more than the defaults only when it says so */
     c->max_values = nmzp_get_int(v, "max_values", &mf) && mf > NMZP_MAX_VALUES ? (uint64_t)mf : NMZP_MAX_VALUES;
     c->max_depth = nmzp_get_int(v, "max_depth", &mf) && mf > NMZP_MAX_DEPTH ? (int64_t)mf : NMZP_MAX_DEPTH;
+    { /* (round 6a: split-messages) it joins split messages: so does the server, both ways (§8.3) */
+        int sp = 0;
+        c->split = nmzp_get_bool(v, "split", &sp) && sp;
+    }
     nmzp_val_free(v);
     /* WELCOME (§5.3) */
     {
@@ -467,6 +475,7 @@ static int handshake(conn *c, nmzp_buf *rx, nmzp_buf *pl) {
         nmzp_mw_kint(&w, "heartbeat_s", g_srv.cfg.heartbeat_s);
         nmzp_mw_kint(&w, "max_values", g_srv.cfg.max_payload_values); /* (round 5e: payload-limits) what it reads */
         nmzp_mw_kint(&w, "max_depth", g_srv.cfg.max_payload_depth);
+        if (c->split) nmzp_mw_kbool(&w, "split", 1);
         nmzp_mw_end_map(&w);
         r = nmzp_mw_done(&w) || conn_send(c, NMZP_WELCOME, 0, 0, out.data, out.len);
         nmzp_buf_free(&out);
@@ -595,7 +604,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     int stream, more = h->flags & NMZP_MORE, busy, body;
     long long size = 0;
     unsigned perm;
-    if (h->id == 0) return fatal(c, NMZP_E_PROTOCOL, "a REQUEST with request id 0");
+    if (h->id == 0) return fatal(c, NMZP_E_PROTOCOL, "a request without an id");
     plat_lock(&c->mu);
     if (find_req(c, h->id)) {
         plat_unlock(&c->mu);
@@ -624,20 +633,20 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     /* (an operation's name fits rq.op: every name longer is unknown, and said whole: 2.3.0, it was cut at 47 bytes,
      * and one of 48 bytes or more was called a missing "op") */
     if (strlen(op) >= sizeof f->rq.op || (stream = api_takes_stream(op)) < 0) {
-        char *m = str_printf("no operation '%s' (PROTOCOL.md §12)", op);
+        char *m = str_printf("this server does not know '%s' (it may be older than the program)", op);
         nmzp_val_free(v);
-        send_code(c, h->id, NMZP_E_UNKNOWN_OPERATION, m ? m : "no such operation (PROTOCOL.md §12)", NULL, 0);
+        send_code(c, h->id, NMZP_E_UNKNOWN_OPERATION, m ? m : "this server does not know what was asked (it may be older than the program)", NULL, 0);
         free(m);
         return 0;
     }
     body = more && !nmzp_is_nil(nmzp_get(v, "request_size")); /* a request larger than a frame (§8.3) */
-    if (body ? stream || !c->msg_in : stream != !!more) {
-        if (body && stream) snprintf(msg, sizeof msg, "%s takes a file: its request is one frame (§8.3)", op);
-        else if (body) snprintf(msg, sizeof msg, "this server takes no request larger than a frame (max_message_mb 0)");
+    if (body ? stream || (!c->msg_in && !c->split) : stream != !!more) {
+        if (body && stream) snprintf(msg, sizeof msg, "%s takes a file: its request itself must be sent whole, not in parts", op);
+        else if (body) snprintf(msg, sizeof msg, "this server takes no request larger than %u bytes (its max_message_mb is 0)", (unsigned)c->max_in);
         else
             snprintf(msg, sizeof msg,
-                     stream ? "%s takes a file: send the REQUEST with MORE and \"size\", then DATA frames and END"
-                            : "%s takes no file: send its REQUEST without MORE",
+                     stream ? "%s takes a file: send the request with its \"size\", then the file"
+                            : "%s takes no file: send the request alone",
                      op);
         nmzp_val_free(v);
         send_code(c, h->id, NMZP_E_BAD_REQUEST, msg, NULL, 0);
@@ -665,7 +674,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
         if (!nmzp_get_int(v, "request_size", &size) || size < 1) {
             code = NMZP_E_BAD_REQUEST;
             snprintf(msg, sizeof msg, "\"request_size\" is the size of the request's encoded map (an int above 0)");
-        } else if ((uint64_t)size > c->msg_in) {
+        } else if (!c->split && (uint64_t)size > c->msg_in) { /* (round 6a: a split one is bounded by memory only) */
             code = NMZP_E_PAYLOAD_TOO_LARGE;
             snprintf(msg, sizeof msg, "the request (%lld bytes) is over the server's max_message (%llu bytes)", size,
                      (unsigned long long)c->msg_in);
@@ -728,8 +737,8 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             if (off > held) {
                 nmzp_val_free(v);
                 free(f);
-                snprintf(msg, sizeof msg, "the server holds %lld bytes of this upload, not %lld: resume from %lld "
-                         "(%s)", held, off, held, imp ? "models.import_offset" : "datasets.upload_offset");
+                snprintf(msg, sizeof msg, "the server holds %lld bytes of this upload, not %lld: resume from %lld",
+                         held, off, held);
                 send_code(c, h->id, NMZP_E_CONFLICT, msg, NULL, 0);
                 return 0;
             }
@@ -854,7 +863,7 @@ static int on_data(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     if (!f) return 0; /* crossed its request's last frame (§7.4) */
     if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "DATA for a request that takes no file");
     if (!(h->flags & NMZP_MORE) || pl->len == 0)
-        return fatal(c, NMZP_E_PROTOCOL, "a DATA frame without MORE, or empty: a stream ends with END");
+        return fatal(c, NMZP_E_PROTOCOL, "a part of a transfer that is empty or says it is the last: the transfer is broken");
     if (f->zd) { /* compressed: decoded as it comes, within the announced size and the window limit */
         char err[200];
         if (f->got + pl->len > f->wire_max) {
@@ -903,8 +912,8 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     unsigned char digest[32];
     int zstd;
     if (!f) return 0;
-    if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "END for a request that takes no file");
-    if (h->flags & NMZP_MORE) return fatal(c, NMZP_E_PROTOCOL, "END with MORE");
+    if (!f->uploading) return fatal(c, NMZP_E_PROTOCOL, "the end of a transfer for a request that takes none");
+    if (h->flags & NMZP_MORE) return fatal(c, NMZP_E_PROTOCOL, "the end of a transfer says more follows: the transfer is broken");
     v = nmzp_decode(pl->data, pl->len, NULL, 0);
     hash = nmzp_bin(nmzp_get(v, "sha256"), &hn);
     nmzp_get_int(v, "size", &size);
@@ -925,11 +934,20 @@ static int on_end(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     }
     nmzp_val_free(v);
     if (f->body) { /* a request larger than a frame: its map is the REQUEST, of the head's operation */
-        char err[200], msg[300];
-        nmzp_val *m = nmzp_decode_ex(f->body_buf.data, f->body_buf.len, (uint64_t)g_srv.cfg.max_payload_values,
-                                     g_srv.cfg.max_payload_depth, err, sizeof err);
+        char err[300], msg[400];
+        int nomem = 0;
+        /* (round 6a: split-messages) a client that splits sends its requests past [limits]' values this way: bounded
+         * by memory only, its depth by max_payload_depth (a stack guard) */
+        nmzp_val *m = c->split ? nmzp_decode_joined(f->body_buf.data, f->body_buf.len, g_srv.cfg.max_payload_depth,
+                                                    &nomem, err, sizeof err)
+                               : nmzp_decode_ex(f->body_buf.data, f->body_buf.len, (uint64_t)g_srv.cfg.max_payload_values,
+                                                g_srv.cfg.max_payload_depth, err, sizeof err);
         const char *op = nmzp_get_str(m, "op");
         nmzp_buf_free(&f->body_buf);
+        if (!m && nomem) {
+            drop_upload(c, f, NMZP_E_OUT_OF_MEMORY, err);
+            return 0;
+        }
         if (!m || !op || strcmp(op, f->rq.op)) {
             if (!m) snprintf(msg, sizeof msg, "the request cannot be read: %s", err);
             else snprintf(msg, sizeof msg, "the request's \"op\" is not its head's (%s)", f->rq.op);

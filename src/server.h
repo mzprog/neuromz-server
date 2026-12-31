@@ -287,6 +287,8 @@ int store_model_claim(const char *project, const char *name, const char *job, ap
 int store_model_handover(const char *project, const char *name, const char *from, const char *to);
 void store_model_unclaim(const char *project, const char *name, const char *job);
 int store_model_exists(const char *project, const char *name);
+/* (round 6a) how many saved versions (NAME@LABEL) the model has; one: the first's name */
+int store_model_versions(const char *project, const char *model, char *one, size_t n);
 int store_model_image_output(const char *project, const char *name); /* 1: an image-output model (C:out) that needs noise */
 int store_model_stage_max(const char *project, const char *model); /* the largest N of its versions MODEL@stageN, 0 */
 /* datasets */
@@ -304,6 +306,11 @@ typedef struct store_use {
 } store_use;
 void store_use_of(const char *project, const char *owner, store_use *u, nmzp_mw *w);
 long long store_use_total(const store_use *u);
+/* (round 6a: project-info) the project's use by kind (u) and when it was last used (returned; 0: never) */
+long long store_project_info(const char *project, store_use *u);
+/* (round 6a) kept MessagePack made valid UTF-8 (each bad sequence as U+FFFD), *data replaced; else left as it is */
+void mp_repair(unsigned char **data, size_t *n);
+long long jobs_project_last(const char *project);
 long long jobs_usage(const char *project, const char *owner, nmzp_mw *w);
 /* the dataset a training job of project trained on (its first): 0, else none (no such job, or it is gone) */
 int jobs_dataset(const char *id, const char *project, char out[NAME_N]);
@@ -515,6 +522,8 @@ int work_load(const char *path, nmz_net **out, api_error *e);
 /* a model file read whole and checked (layout, sizes, checksum) as its structure: no value held, so the memory
  * does not grow with the model (to describe it, to check an upload) */
 int work_load_structure(const char *path, nmz_net **out, api_error *e);
+/* (round 6a) an nmz_model_env whose data_path maps the request's project's dataset names to their files */
+void work_data_env(nmz_model_env *env);
 /* load a dataset for a net (CSV inputs from the net, text with its vocabulary) */
 int work_data(nmz_net *net, const char *dataset, int64_t limit, int header, int64_t seq_len, nmz_dataset **out,
               api_error *e);
@@ -649,6 +658,8 @@ int jobs_model_file(const char *id, const user *u, char *project, size_t pn, cha
 int jobs_active_in(const char *project); /* queued or running jobs */
 /* a train job of the model queued, held or running: its id into id; 0 = none */
 int jobs_training(const char *project, const char *model, char *id, size_t n);
+/* (round 6a) a training job started on the model as it is (its id into id): it has been trained here */
+int jobs_trained_model(const char *project, const char *model, char *id, size_t n);
 /* a waiting or started job of any type on model (with versions: or on one of its saved versions), its id in id */
 int jobs_using_model(const char *project, const char *model, int versions, char *id, size_t n);
 void jobs_forget_project(const char *project);
@@ -660,6 +671,7 @@ int jobs_batch_create(const char *project, const char *label, int64_t jobs, cons
 int jobs_batch_json(const char *id, const user *u, nmzp_mw *w, api_error *e);
 int jobs_batches_json(const char *project, const char *cursor, int64_t limit, nmzp_mw *w, api_error *e);
 int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e);
+int jobs_batch_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *e); /* (round 6a) */
 int jobs_batch_delete(const char *id, const user *u, nmzp_mw *w, api_error *e);
 
 /* A subscription (PROTOCOL.md §9) writes its frames through send (type,
@@ -692,6 +704,7 @@ typedef struct request {
     char session[24], peer[64];
     volatile int abort;  /* ABORT, or the connection closing */
     void *conn;
+    api_error *sink_err; /* (round 6a) a subscription's: why a frame of it was refused or stopped part way */
 } request;
 
 /* 1 = op takes an upload stream (§8.1), 0 = not, -1 = no such op */
@@ -713,6 +726,7 @@ int op_projects_list(request *rq, nmzp_mw *w, api_error *e);
 int op_projects_describe(request *rq, nmzp_mw *w, api_error *e);
 int op_projects_create(request *rq, nmzp_mw *w, api_error *e);
 int op_projects_delete(request *rq, nmzp_mw *w, api_error *e);
+int op_projects_set(request *rq, nmzp_mw *w, api_error *e); /* (round 6a) */
 int op_projects_grant(request *rq, nmzp_mw *w, api_error *e);
 int op_projects_revoke(request *rq, nmzp_mw *w, api_error *e);
 int op_settings_show(request *rq, nmzp_mw *w, api_error *e);
@@ -729,6 +743,13 @@ uint32_t conn_max_out(void *conn); /* the largest payload the client takes */
 const char *conn_protocol(void *conn); /* the protocol version both sides speak on it ("1.1") */
 uint64_t conn_max_message_out(void *conn); /* the largest answer it takes as a stream of its map (§8.3); 0 = none */
 int conn_wide_sizes(void *conn); /* (2.3.0) its HELLO said "wide_sizes": true (PROTOCOL §4.5) */
+int conn_split(void *conn); /* (round 6a) its HELLO said "split": true: it joins split messages (PROTOCOL §8.3) */
+/* (round 6a) a structured frame for request id to the client: one frame, or split (§8.3) when it is past the client's
+ * limits and the client joins split messages; more_after: more frames of the request follow (a head). 0 = sent, 1 =
+ * refused (e: too large for a client that does not split, or nested too deep; nothing sent), 2 = stopped by abort
+ * part way (e: cancelled), -1 = the client is gone */
+int api_send_message(void *conn, int type, int flags, uint32_t id, const char *op, const void *p, size_t n,
+                     const volatile int *abort, api_error *e);
 /* (round 5e) what one payload to it may hold: its HELLO's max_values and max_depth, else the defaults */
 void conn_payload_limits(void *conn, uint64_t *values, int64_t *depth);
 

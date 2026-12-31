@@ -233,6 +233,10 @@ static const key k_keys[] = {
      "... and of at most this many rows of a CSV dataset (text is cut by size). 0 = no limit by rows."},
     {"jobs", "dir", T_STR, "@jobs", 0, 0, NULL, F(jobs_dir),
      "Where jobs and batches are kept (one file each), so the queue survives a restart."},
+    {"jobs", "health_rows", T_I64, "256", 1, NO_MAX64, NULL, F(health_rows),
+     "The rows a training job's collapse checks (dead units, a constant output, huge values) look at,\n"
+     "after its first epoch and every tenth of the run: at most a mini-batch. A job's own health_rows\n"
+     "overrides it."},
     {"jobs", "kept_samples", T_I64, "10", 0, NO_MAX64, NULL, F(kept_samples),
      "The texts a training job with --sample keeps (one after each epoch, or each stage), the newest:\n"
      "they are in its record and in jobs.status. 0 = every one."},
@@ -247,7 +251,7 @@ static const key k_keys[] = {
     {"jobs", "resume_interrupted", T_BOOL, "true", 0, 0, NULL, F(resume_interrupted),
      "After a restart, queue a job that was running again by itself when that is safe (its model\n"
      "and data unchanged since it started: the result is the one it would have had). Otherwise\n"
-     "it is interrupted, and `jobs.retry` runs it again."},
+     "it is interrupted, and retrying it (`jobs retry`) runs it again."},
     {"jobs", "gpu_minutes_per_day", T_INT, "0", 0, NO_MAX, NULL, F(gpu_minutes_per_day),
      "GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over\n"
      "it, device auto runs on the CPU and device cuda waits for the next day."},

@@ -1042,7 +1042,7 @@ static void test_sizes(void) {
     /* the refusal: payload_too_large, which size, and what the client needs */
     CHECK(api_size_refuse(&n, &e) != 0 && e.code == NMZP_E_PAYLOAD_TOO_LARGE && e.message &&
           strstr(e.message, "\"inputs\" is 4294967296") &&
-          strstr(e.message, "the client's HELLO did not say wide_sizes") && !strstr(e.message, "2.3"));
+          strstr(e.message, "the largest number this program reads") && !strstr(e.message, "2.3"));
     api_error_clear(&e);
     api_size_note_free(&n);
     { /* (2.3.0) the size's key whole in the message, however long (it was cut at 39 bytes) */

@@ -36,6 +36,7 @@ typedef struct job {
     char *tags;        /* the job's tags, comma-separated, JT() (2.3.0: any number and length; it was 4 of 24) */
     char as[NAME_N];   /* the version a training job saves as MODEL@as, "" = none (2.3.0: it was 24 at most) */
     double order;   /* waiting jobs start in this order (seq until jobs.move) */
+    struct job *ahead; /* (round 6a) model_ahead(), worked out for every job at once (jobs.c: ahead_build) */
     int paused;     /* a waiting job held back by jobs.pause */
     int plan_making; /* (2.3.0) a stage of a plan still being made: it starts when the plan is whole (not in its file) */
     char *refused; /* why the server paused it: refused for memory, or it failed (2.3.0; until jobs.resume); JT() */
@@ -106,6 +107,11 @@ typedef struct job {
     int n_sets;
     char (*vsets)[NAME_N];        /* the validation datasets, joined in order (none, one, or several) */
     int n_vsets;
+    /* (round 6a: val-per-file) with several validation datasets: each one's rows (while it trains), and each one's
+     * loss and accuracy at the last epoch and at the best one (the result's), n_vparts of each (0: none) */
+    int64_t *vpart_rows;
+    double *vpart_loss, *vpart_acc, *vbest_loss, *vbest_acc;
+    int n_vparts;
     char norm_from[NAME_N];       /* normalize_from: a dataset the job reads too */
     unsigned char *result_mp; /* predict, importance: the result, an encoded map */
     size_t result_n;
@@ -194,6 +200,10 @@ void gpu_save(void);
 double *gpu_slot(char kind, const char *name);
 int gpu_exhausted(const job *j);
 void num_or_null(nmzp_mw *w, const char *k, double v, int have);
+/* (round 6a: val-per-file) "key": [float or nil], n of them (nothing when n is 0 or v NULL) */
+void nums_or_null(nmzp_mw *w, const char *k, const double *v, int n);
+/* the job's per-file validation numbers: n of each (0: none, freed); best: the best epoch's too */
+void job_vparts(job *j, const double *loss, const double *acc, int n, int best);
 int64_t steps_total(const job *j); /* (an int64_t since 2.3.0's round 5d: it was a long long) */
 void job_object(const job *j, nmzp_mw *w);
 void job_phase(const job *j, nmzp_mw *w);

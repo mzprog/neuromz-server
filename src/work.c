@@ -53,8 +53,8 @@ static int data_path(const char *name, char *path, size_t n, char *err, size_t e
     (void)ud;
     if (!name_valid(name)) {
         snprintf(err, errn,
-                 "'%s' is not a dataset on this server: upload the text (datasets.upload, format text) and "
-                 "pass its name as \"dataset\" (or --data NAME)",
+                 "'%s' is not a dataset on this server: upload the text as a dataset (format text) and "
+                 "give its name",
                  name);
         return 1;
     }
@@ -69,6 +69,12 @@ static int data_path(const char *name, char *path, size_t n, char *err, size_t e
         return 1;
     }
     return 0;
+}
+
+/* (round 6a: vocab-review) the library's environment for a tokenizer learned again: dataset names to files */
+void work_data_env(nmz_model_env *env) {
+    memset(env, 0, sizeof *env);
+    env->data_path = data_path;
 }
 
 int work_build(char *const *args, int n, const user *u, nmz_net **out, nmzp_mw *lines, api_error *e) {
@@ -547,6 +553,10 @@ void work_describe(nmz_net *net, int full, nmzp_mw *w) {
     const nmz_vocab *v = nmz_net_vocab(net);
     const nmz_train_opts *o = nmz_net_train_config(net);
     api_size(w, "params", nmz_net_param_count(net));
+    /* (round 6a: model-summary) its kind in a word, as the program's lists say it; a text model's context: the positions
+     * it reads at once, 0 for a recurrent one, which reads any length (absent for others) */
+    nmzp_mw_kstr(w, "kind", nmz_net_kind_name(net));
+    if (nmz_net_unit_count(net) > 0 && nmz_net_is_sequence(net)) api_size(w, "context", nmz_net_context_length(net));
     nmzp_mw_kbool(w, "sequence", nmz_net_is_sequence(net));
     nmzp_mw_key(w, "input_shape");
     nmzp_mw_arr(w);
@@ -1082,6 +1092,18 @@ static void outputs_mp(nmzp_mw *w, nmz_net *net, const float *y, int64_t rows, i
     }
 }
 
+/* a unit and its probability, the likeliest first (the same: the smaller id first) */
+typedef struct unit_p {
+    float p;
+    int64_t id;
+} unit_p;
+
+static int unit_p_cmp(const void *a, const void *b) {
+    const unit_p *x = (const unit_p *)a, *y = (const unit_p *)b;
+    if (x->p != y->p) return x->p > y->p ? -1 : 1;
+    return x->id < y->id ? -1 : x->id > y->id;
+}
+
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const nmzp_val *in = nmzp_get(req, "inputs");
     const char *text = nmzp_get_str(req, "text"), *dataset = nmzp_get_str(req, "dataset");
@@ -1089,13 +1111,16 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     int bad = 0;
     nmz_status s;
     if (text) { /* the next unit of a text (character or token) */
-        int *ids = NULL, k;
-        int64_t n = 0, i, V, order[10];
+        int *ids = NULL;
+        int64_t n = 0, i, V, top = 10, k, m, *order;
         nmz_tensor x = NMZ_TENSOR_EMPTY;
         const nmz_tensor *y;
         int64_t shape[2];
         if (!nmz_net_is_sequence(net))
             return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"text\" is for text models; this one takes \"inputs\"");
+        /* (round 6a: count-options) "top": how many of the most likely next units (it was 10, fixed) */
+        get_int(req, "top", 1, INT64_MAX, &top, e, &bad);
+        if (bad) return -1;
         if (encode_text(net, text, 1, INT64_MAX, &ids, &n, e)) return -1; /* (2.3.0: any length; it was 100 000) */
         shape[0] = 1;
         shape[1] = n;
@@ -1109,19 +1134,18 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
         nmz_tensor_free(&x);
         if (s != NMZ_OK) return api_lib_fail(e, s, "predict");
         V = nout;
-        { /* the 10 most likely next units at the last position */
+        { /* the "top" most likely next units at the last position (10 by default), the likeliest first */
             const float *p = y->data + (size_t)(n - 1) * (size_t)V;
-            int m = V < 10 ? (int)V : 10;
-            int64_t j;
-            for (k = 0; k < m; k++) {
-                int64_t best = -1;
-                for (j = 0; j < V; j++) {
-                    int used = 0, q;
-                    for (q = 0; q < k; q++) used |= order[q] == j;
-                    if (!used && (best < 0 || p[j] > p[best])) best = j;
-                }
-                order[k] = best;
+            m = V < top ? V : top;
+            unit_p *up = malloc((size_t)V * sizeof *up);
+            if (!up || !(order = malloc((size_t)m * sizeof *order))) {
+                free(up);
+                return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
             }
+            for (k = 0; k < V; k++) up[k].p = p[k], up[k].id = k;
+            qsort(up, (size_t)V, sizeof *up, unit_p_cmp);
+            for (k = 0; k < m; k++) order[k] = up[k].id;
+            free(up);
             nmzp_mw_kstr(w, "text", text);
             nmzp_mw_key(w, "next");
             nmzp_mw_arr(w);
@@ -1150,6 +1174,7 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
                 nmzp_mw_end_map(w);
             }
             nmzp_mw_end_arr(w);
+            free(order);
         }
         return 0;
     }
@@ -1220,7 +1245,7 @@ int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
 
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     const char *dataset = nmzp_get_str(req, "dataset");
-    int64_t limit = 0, batch = 0, nout = nmz_net_output_size(net), r, c;
+    int64_t limit = 0, batch = 0, nout = nmz_net_output_size(net), r, c, cmax = 100;
     int bad = 0, header = -1, hb;
     double loss = 0, acc = 0;
     nmz_dataset *ds = NULL;
@@ -1228,6 +1253,8 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     get_int(req, "limit", 0, INT64_MAX, &limit, e, &bad); /* (2.3.0: whole; it was an int) */
     /* the rows (sequences) of a pass; 0 = the library's (2.3.0: any; it was at most 10^6) */
     get_int(req, "batch", 1, INT64_MAX, &batch, e, &bad);
+    /* (round 6a: count-options) the most outputs a confusion matrix is made for (it was 100, fixed) */
+    get_int(req, "confusion_max", 2, INT64_MAX, &cmax, e, &bad);
     if (bad) return -1;
     if (nmzp_get_bool(req, "header", &hb)) header = hb;
     if (!dataset) return api_fail(e, NMZP_E_BAD_REQUEST, "\"dataset\" is required");
@@ -1270,8 +1297,13 @@ int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
     }
     /* a confusion matrix, in batches: for a classifier only (the library's accuracy is defined; regression: n/a);
      * not for heads (bce outputs decide one by one: output_accuracy) */
-    if (!ds->time_steps && nout > 1 && nout <= 100 && isfinite(acc) && nmz_net_loss_kind(net) != NMZ_LOSS_HEADS) {
-        int64_t *cm = calloc((size_t)nout * (size_t)nout, sizeof *cm); /* (counts of rows: 64-bit, 2.3.0) */
+    if (!ds->time_steps && nout > 1 && nout <= cmax && isfinite(acc) && nmz_net_loss_kind(net) != NMZ_LOSS_HEADS) {
+        /* (counts of rows: 64-bit, 2.3.0); none (nil) when the memory has no room for it */
+        uint64_t avail = nmzp_memory_available();
+        int64_t *cm = (uint64_t)nout > (uint64_t)SIZE_MAX / 8 / (uint64_t)nout ||
+                              (avail && (uint64_t)nout * (uint64_t)nout * 8 > avail)
+                          ? NULL
+                          : calloc((size_t)nout * (size_t)nout, sizeof *cm);
         int nc = nmz_net_class_count(net);
         int64_t bsz = batch > 0 ? batch : nmz_net_fitting_rows(net, 256, 1), first; /* (as many as fit) */
         for (first = 0; cm && first < ds->n_samples; first += bsz) {

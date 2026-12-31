@@ -69,7 +69,7 @@ int chat_open(const char *conn, const char *owner, nmz_net *net, const char *dev
         session_free(s);
         return api_fail(e, NMZP_E_QUOTA_EXCEEDED,
                         "you have %" PRId64 " chat sessions open, the most this server allows ([chat] sessions_per_user = %" PRId64 "): "
-                        "end one (chat.close) first",
+                        "end one first",
                         mine, limit);
     }
     if (g_nchats == g_capchats) {
@@ -101,8 +101,8 @@ static chat_session *find(const char *id, const char *conn, api_error *e) {
     size_t i;
     for (i = 0; i < g_nchats; i++)
         if (!strcmp(g_chats[i]->id, id) && !strcmp(g_chats[i]->conn, conn)) return g_chats[i];
-    api_fail(e, NMZP_E_NOT_FOUND, "no chat session '%s' on this connection (it ended: chat.close, idle for [chat] "
-                                  "idle_minutes, or another connection opened it)",
+    api_fail(e, NMZP_E_NOT_FOUND, "no chat session '%s' on this connection (it was ended, it was idle longer than "
+                                  "[chat] idle_minutes, or another connection opened it)",
              id);
     return NULL;
 }

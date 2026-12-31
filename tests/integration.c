@@ -172,6 +172,9 @@ static void text_layers(req *r, const char *const *layers) {
 /* a character Transformer for the prose dataset it-prose (18 characters) */
 static const char *const k_prose_gpt[] = {"128", "32:embed", "32:heads=4", "32:heads=4", "18:out", NULL};
 
+/* (round 6a) 1: call() is a client of round 5e or older, whose HELLO has no "split": nothing goes split to it */
+static int g_old_client;
+
 /* one request on a connection of its own: 0 = answered (*v), 1 = an ERROR (e), -1 = no connection */
 static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
     nmzp_client c;
@@ -181,6 +184,7 @@ static int call(const char *token, req *r, nmzp_val **v, nmzp_error *e) {
     nmzp_mw_end_map(&r->w);
     nmzp_client_init(&c, "127.0.0.1", g_port, token);
     nmzp_client_program(&c, "server_it", NULL);
+    if (g_old_client) c.split_in = 0;
     c.timeout_ms = 120000;
     rc = nmzp_call(&c, &r->b, v, e);
     nmzp_client_free(&c);
@@ -538,7 +542,19 @@ static void t_malformed(void) {
             nmzp_mw_kstr(&r.w, "name", "it-xor");
             nmzp_mw_key(&r.w, "inputs");
             nmzp_mw_f32(&r.w, x, 1200000); /* 4.8 MB */
+            g_old_client = 1; /* (round 6a) a client that does not split: max_message holds for it */
             CHECK(!strcmp(result(g_admin, &r), "payload_too_large"), "a request over max_message");
+            g_old_client = 0;
+            begin(&r, "models.predict"); /* (round 6a) one that does: split, taken whatever max_message says */
+            nmzp_mw_kstr(&r.w, "name", "it-xor");
+            nmzp_mw_key(&r.w, "inputs");
+            nmzp_mw_f32(&r.w, x, 1200000);
+            n = 0;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_bin(nmzp_get(v, "outputs"), &n) && n == 2400000,
+                  "a request over max_message, split: answered (%s, %zu bytes of outputs)",
+                  v ? "answered" : nmzp_error_message(&e), n);
+            nmzp_val_free(v);
+            v = NULL;
         }
         free(x);
         nmzp_error_clear(&e);
@@ -1755,7 +1771,7 @@ static int wide_refusal(const nmzp_error *e, const char *key, const char *value)
     snprintf(want, sizeof want, "\"%s\" is %s", key, value);
     /* (round 5d) it names what the client lacks, not a version: a 2.3.0-dev client may lack it too */
     return e->code == NMZP_E_PAYLOAD_TOO_LARGE && m && strstr(m, want) &&
-           strstr(m, "the client's HELLO did not say wide_sizes") && !strstr(m, "2.3");
+           strstr(m, "the largest number this program reads") && !strstr(m, "2.3");
 }
 
 /* the subscription's head (as nmzp_call_events gives it), then it is left */
@@ -1979,7 +1995,7 @@ static void t_wide_sizes(void) {
     nmzp_error_clear(&e);
     begin(&r, "jobs.status");
     nmzp_mw_kstr(&r.w, "id", id);
-    CHECK(call_sized(0, &r, &v, &e) == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE && strstr(nmzp_error_message(&e), "wide_sizes"),
+    CHECK(call_sized(0, &r, &v, &e) == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE && strstr(nmzp_error_message(&e), "this program reads"),
           "refused to a client without wide_sizes: %s", nmzp_error_message(&e));
     nmzp_val_free(v);
     v = NULL;
@@ -7498,6 +7514,105 @@ static void t_weights_only(void) {
 
 /* (round 5e: payload-limits) [limits] max_payload_values and max_payload_depth: what one request may hold, said in
  * WELCOME; an answer stays within what the client's HELLO says it reads (the defaults when it says nothing) */
+/* (round 6a: split-messages) a job of 300000 tags (more values than a default client reads at once) to a client of
+ * default limits that splits: its status, a list with it, and a subscription's head arrive split and whole; and the
+ * same to a client that does not split are refused, as before */
+static void t_split_answers(const char *id) {
+    req r;
+    nmzp_val *v = NULL, *head = NULL;
+    nmzp_error e = {0};
+    nmzp_client c;
+    int rc, k;
+    const nmzp_val *items;
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    rc = call(g_admin, &r, &v, &e);
+    CHECK(rc == 0 && nmzp_get(v, "tags") && nmzp_get(v, "tags")->n == 300000,
+          "a client of default limits that splits reads the status whole: %s", nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    v = NULL;
+    begin(&r, "jobs.list");
+    nmzp_mw_kstr(&r.w, "tag", "t");
+    rc = call(g_admin, &r, &v, &e);
+    items = nmzp_get(v, "items");
+    {
+        int found = 0;
+        for (k = 0; items && k < (int)items->n; k++)
+            if (!strcmp(str_or(items->items[k], "id", ""), id))
+                found = nmzp_get(items->items[k], "tags") && nmzp_get(items->items[k], "tags")->n == 300000;
+        CHECK(rc == 0 && found, "jobs.list with that job, split: the job whole in it (%s)", nmzp_error_message(&e));
+    }
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    v = NULL;
+    g_old_client = 1;
+    begin(&r, "jobs.list");
+    nmzp_mw_kstr(&r.w, "tag", "t");
+    rc = call(g_admin, &r, &v, &e);
+    g_old_client = 0;
+    CHECK(rc == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE, "the same list to a client that does not split: refused (%s)",
+          nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    v = NULL;
+    for (k = 0; k < 2; k++) { /* a subscription's head (the job): split to one, refused to the other */
+        begin(&r, "jobs.subscribe");
+        nmzp_mw_kstr(&r.w, "id", id);
+        nmzp_mw_end_map(&r.w);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        c.timeout_ms = 120000;
+        c.split_in = !k;
+        head = NULL;
+        rc = nmzp_call_events(&c, &r.b, &head, leave_at_once, NULL, &e);
+        if (!k)
+            CHECK((rc == 0 || (rc == 1 && e.code == NMZP_E_CANCELLED)) && nmzp_get(nmzp_get(head, "job"), "tags") &&
+                      nmzp_get(nmzp_get(head, "job"), "tags")->n == 300000,
+                  "a subscription's head of 300000 values, split: whole (%s)", nmzp_error_message(&e));
+        else
+            CHECK(rc == 1 && e.code == NMZP_E_PAYLOAD_TOO_LARGE, "the same head to a client that does not split: refused (%s)",
+                  nmzp_error_message(&e));
+        nmzp_val_free(head);
+        nmzp_client_free(&c);
+        nmzp_buf_free(&r.b);
+        nmzp_error_clear(&e);
+    }
+    { /* a client that splits, with no more memory than its limits: still whole (the joined message is bounded by
+       * memory only); and a WELCOME has "split" only when the HELLO had it */
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        c.timeout_ms = 120000;
+        begin(&r, "server.info");
+        nmzp_mw_end_map(&r.w);
+        rc = nmzp_call(&c, &r.b, &v, &e);
+        nmzp_buf_free(&r.b);
+        CHECK(rc == 0 && c.split == 1, "a client that splits: the WELCOME said split (%d)", c.split);
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_client_free(&c);
+        nmzp_error_clear(&e);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        c.split_in = 0;
+        begin(&r, "server.info");
+        nmzp_mw_end_map(&r.w);
+        rc = nmzp_call(&c, &r.b, &v, &e);
+        nmzp_buf_free(&r.b);
+        CHECK(rc == 0 && c.split == 0, "a client that does not: no split in the WELCOME (%d)", c.split);
+        nmzp_val_free(v);
+        v = get("server.capabilities", NULL, NULL);
+        {
+            const nmzp_val *caps = nmzp_get(v, "capabilities");
+            int has = 0;
+            for (k = 0; caps && k < (int)caps->n; k++)
+                if (nmzp_str(caps->items[k]) && !strcmp(nmzp_str(caps->items[k]), "split-messages")) has = 1;
+            CHECK(has, "the capabilities name split-messages");
+        }
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_client_free(&c);
+        nmzp_error_clear(&e);
+    }
+}
+
 static void t_payload_limits(void) {
     req r;
     nmzp_val *v = NULL;
@@ -7516,11 +7631,29 @@ static void t_payload_limits(void) {
     nmzp_mw_arr(&r.w);
     for (k = 0; k < 300000; k++) nmzp_mw_str(&r.w, "t");
     nmzp_mw_end_arr(&r.w);
+    g_old_client = 1; /* (round 6a) a client that does not split */
     rc = call(g_admin, &r, &v, &e);
+    g_old_client = 0;
     CHECK(rc != 0 && strstr(nmzp_error_message(&e), "262144 values"), "300000 values to a default server: refused (%s)",
           nmzp_error_message(&e));
     nmzp_error_clear(&e);
     nmzp_val_free(v);
+    v = NULL;
+    /* (round 6a: split-messages) a client that splits sends it: the server reads it whole (the model is not there yet,
+     * so it is refused for that, not for its size) */
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "pl-none");
+    nmzp_mw_kstr(&r.w, "dataset", "pl-none");
+    nmzp_mw_key(&r.w, "tags");
+    nmzp_mw_arr(&r.w);
+    for (k = 0; k < 300000; k++) nmzp_mw_str(&r.w, "t");
+    nmzp_mw_end_arr(&r.w);
+    rc = call(g_admin, &r, &v, &e);
+    CHECK(rc == 1 && e.code == NMZP_E_NOT_FOUND, "300000 values to a default server, split: read whole (%s: %s)",
+          e.name ? e.name : "answered", nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    nmzp_val_free(v);
+    v = NULL;
     proc_stop(&g_proc);
     g_extra2 = "limits.max_payload_depth=64";
     CHECK(start_server("limits.max_payload_values", "1000000") == 0, "the server takes 1000000 values and depth 64");
@@ -7562,11 +7695,15 @@ static void t_payload_limits(void) {
     begin(&r, "jobs.status");
     nmzp_mw_kstr(&r.w, "id", id);
     v = NULL;
+    g_old_client = 1; /* (round 6a) a client that neither says it reads more nor splits */
     rc = call(g_admin, &r, &v, &e);
+    g_old_client = 0;
     CHECK(rc != 0 && !strcmp(e.name, "payload_too_large") && strstr(nmzp_error_message(&e), "262144"),
           "a client that did not say it reads more: payload_too_large (%s)", nmzp_error_message(&e));
     nmzp_error_clear(&e);
     nmzp_val_free(v);
+    v = NULL;
+    t_split_answers(id);
     nmzp_val_free(job_end(id)); /* (a short job) */
     begin(&r, "jobs.delete"); /* (a list of jobs with it holds more than a default client reads: the later tests') */
     nmzp_mw_kstr(&r.w, "id", id);
@@ -7682,6 +7819,534 @@ static void t_start_again(void) {
     }
 }
 
+/* (round 6a) the new operations and keys: tokenize, the vocabulary's listing and review, a model's kind and context,
+ * predict's "top", a batch paused after its running stage and resumed, a plan item's whole version, a project's use by
+ * kind and last use, each validation dataset's loss, and the capabilities that say so */
+static int has_capability(const char *cap) {
+    nmzp_val *v = get("server.capabilities", NULL, NULL);
+    const nmzp_val *caps = nmzp_get(v, "capabilities");
+    size_t k;
+    int has = 0;
+    for (k = 0; caps && k < caps->n; k++)
+        if (nmzp_str(caps->items[k]) && !strcmp(nmzp_str(caps->items[k]), cap)) has = 1;
+    nmzp_val_free(v);
+    return has;
+}
+
+static nmzp_val *vocab_remove(const char *text, int dry, long long version, nmzp_error *e) {
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, "models.vocab_remove");
+    nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+    nmzp_mw_key(&r.w, "tokens");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, text);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "dry_run", dry);
+    if (version > 0) nmzp_mw_kint(&r.w, "version", version);
+    if (call(g_admin, &r, &v, e) != 0) {
+        nmzp_val_free(v);
+        return NULL;
+    }
+    return v;
+}
+
+static void t_round6a(void) {
+    static const char *const bpe[] = {"text", "32", "16:embed", "16:heads=2", "280:out", "--vocab", "r6-text", "--bpe",
+                                      "280", "--seed", "4", NULL};
+    static const char *const caps[] = {"split-messages", "tokenize", "vocab-review", "model-summary", "batch-pause",
+                                       "project-info", "val-per-file", "count-options", NULL};
+    const char *sample = "the cat sat on the mat and the dog ate the bone";
+    static char text[200 * 96], csv[200 * 24 + 32];
+    char merged[256] = "", id[24], bid[32] = "";
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    size_t n = 0, k;
+    long long count = -1, version = 0, ver2 = 0, mid = -1, total = 0;
+    int i;
+    printf("round 6a: tokenize, the vocabulary's review, kinds, top, a batch paused, projects, validations\n");
+    for (i = 0; caps[i]; i++) CHECK(has_capability(caps[i]), "the capability %s", caps[i]);
+    for (i = 0; i < 200; i++) n += (size_t)snprintf(text + n, sizeof text - n, "%s while the bird sang.\n", sample);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6-text", "text", text, n, NULL), "ok"), "upload r6-text");
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (i = 0; bpe[i]; i++) nmzp_mw_str(&r.w, bpe[i]);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a BPE model learned from the dataset r6-text: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    /* tokenize */
+    begin(&r, "models.tokenize");
+    nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+    nmzp_mw_kstr(&r.w, "text", sample);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.tokenize: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *toks = nmzp_get(v, "tokens"), *labels = nmzp_get(v, "labels");
+        size_t idn = 0;
+        nmzp_buf joined;
+        nmzp_buf_init(&joined);
+        nmzp_get_int(v, "count", &count);
+        nmzp_bin(nmzp_get(v, "ids"), &idn);
+        for (k = 0; toks && k < toks->n; k++) nmzp_buf_add(&joined, toks->items[k]->s, toks->items[k]->len);
+        CHECK(count > 1 && count < (long long)strlen(sample) && idn == (size_t)count * 4 && toks && toks->n == (size_t)count &&
+                  labels && labels->n == (size_t)count && joined.len == strlen(sample) &&
+                  !memcmp(joined.data, sample, joined.len) && !strcmp(str_or(v, "tokenizer", ""), "bpe"),
+              "%lld tokens, each its id, bytes and label; together the text", count);
+        nmzp_buf_free(&joined);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    for (i = 0; i < 2; i++) { /* a special token's text: the token, or (special false) plain text */
+        long long sp = -1;
+        const unsigned char *ids;
+        size_t idn = 0, q;
+        int found = 0;
+        begin(&r, "models.tokenize");
+        nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+        nmzp_mw_kstr(&r.w, "text", "a<|endoftext|>b");
+        if (i) nmzp_mw_kbool(&r.w, "special", 0);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "models.tokenize with a special token: %s", nmzp_error_message(&e));
+        nmzp_int(nmzp_at(nmzp_get(v, "special_ids"), 0), &sp);
+        ids = nmzp_bin(nmzp_get(v, "ids"), &idn);
+        for (q = 0; ids && q + 4 <= idn; q += 4) {
+            int32_t x;
+            nmzp_i32_read(ids + q, 1, &x);
+            found |= x == sp;
+        }
+        CHECK(sp >= 0 && found == !i, "<|endoftext|> %s (special %s)", found ? "is its token" : "is plain text",
+              i ? "false" : "true");
+        nmzp_val_free(v);
+        v = NULL;
+    }
+    begin(&r, "models.tokenize");
+    nmzp_mw_kstr(&r.w, "name", "it-xor");
+    nmzp_mw_kstr(&r.w, "text", "x");
+    CHECK(call(g_admin, &r, &v, &e) == 1 && e.code == NMZP_E_INVALID_ARGUMENT && !strchr(nmzp_error_message(&e), '_'),
+          "a model that reads no text: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* the listing: a page, then the merged tokens from 256 on */
+    begin(&r, "models.vocab");
+    nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+    nmzp_mw_kint(&r.w, "limit", 100);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.vocab: %s", nmzp_error_message(&e));
+    {
+        int ed = 0;
+        long long target = 0;
+        nmzp_get_int(v, "size", &total);
+        nmzp_get_int(v, "target", &target);
+        nmzp_get_bool(v, "editable", &ed);
+        nmzp_get_int(v, "version", &version);
+        CHECK(total == 280 && target == 280 && nmzp_get(v, "items") && nmzp_get(v, "items")->n == 100 &&
+                  !strcmp(str_or(v, "next", ""), "100") && ed &&
+                  !strcmp(str_or(nmzp_get(v, "source"), "dataset", ""), "r6-text") && nmzp_get(v, "rules"),
+              "280 tokens, a page of 100, learned from r6-text, reviewable (%lld, %s)", total, str_or(v, "why_not", ""));
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    begin(&r, "models.vocab");
+    nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+    nmzp_mw_kstr(&r.w, "cursor", "256");
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.vocab from 256: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *items = nmzp_get(v, "items");
+        for (k = 0; items && k < items->n && !merged[0]; k++) {
+            const nmzp_val *it = items->items[k];
+            int req_ = 0, sp = 0;
+            nmzp_get_bool(it, "required", &req_);
+            nmzp_get_bool(it, "special", &sp);
+            if (nmzp_get(it, "merge") && nmzp_get(it, "merge")->n == 2 && !req_ && !sp && nmzp_get_str(it, "text") &&
+                strlen(nmzp_get_str(it, "text")) < sizeof merged) {
+                snprintf(merged, sizeof merged, "%s", nmzp_get_str(it, "text"));
+                nmzp_get_int(it, "id", &mid);
+            }
+        }
+        CHECK(merged[0] && mid >= 256, "a merged token in the listing: '%s' (%lld), its two parts", merged, mid);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    /* the review: a dry run, a stale version refused, the removal (a new version, the places filled again) */
+    if (merged[0]) {
+        long long cnt = 0, size = 0;
+        int asked = 0;
+        v = vocab_remove(merged, 1, 0, &e);
+        CHECK(v != NULL, "a dry run: %s", nmzp_error_message(&e));
+        nmzp_get_int(v, "count", &cnt);
+        for (k = 0; nmzp_get(v, "remove") && k < nmzp_get(v, "remove")->n; k++) {
+            long long x = -1;
+            int a = 0;
+            nmzp_get_int(nmzp_get(v, "remove")->items[k], "id", &x);
+            nmzp_get_bool(nmzp_get(v, "remove")->items[k], "asked", &a);
+            if (x == mid && a) asked = 1;
+        }
+        nmzp_get_int(v, "version", &ver2);
+        CHECK(cnt >= 1 && asked && ver2 == version, "the dry run lists %lld token(s) that would go, '%s' among them", cnt,
+              merged);
+        nmzp_val_free(v);
+        v = vocab_remove(merged, 0, version + 5, &e);
+        CHECK(!v && e.code == NMZP_E_CONFLICT, "a removal for another version: refused (%s)", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+        v = vocab_remove(merged, 0, version, &e);
+        CHECK(v != NULL, "the removal: %s", nmzp_error_message(&e));
+        nmzp_get_int(v, "size", &size);
+        nmzp_get_int(nmzp_get(v, "model"), "version", &ver2);
+        CHECK(size == 280 && ver2 == version + 1 && nmzp_get(v, "added") && nmzp_get(v, "added")->n >= (size_t)cnt,
+              "back to 280 tokens, %lu added, a new version (%lld)", nmzp_get(v, "added") ? (unsigned long)nmzp_get(v, "added")->n : 0UL, ver2);
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        begin(&r, "models.vocab"); /* the listing says what was removed */
+        nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+        nmzp_mw_kint(&r.w, "limit", 1);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "models.vocab after the removal: %s", nmzp_error_message(&e));
+        {
+            const nmzp_val *rt = nmzp_get(v, "removed_tokens");
+            long long rm = 0;
+            int seen = 0;
+            nmzp_get_int(nmzp_get(v, "source") ? v : NULL, "removed", &rm);
+            for (k = 0; rt && k < rt->n; k++)
+                if (rt->items[k]->len == strlen(merged) && !memcmp(rt->items[k]->s, merged, rt->items[k]->len)) seen = 1;
+            CHECK(seen && rm == (long long)rt->n && rm >= 1, "'%s' among the %lld removed tokens it lists", merged, rm);
+        }
+        nmzp_val_free(v);
+        v = NULL;
+    }
+    /* the list's kind and context */
+    v = get("models.list", NULL, NULL);
+    {
+        const nmzp_val *it = named_in(v, "items", "r6-bpe"), *x = named_in(v, "items", "it-xor");
+        long long ctx = -1;
+        nmzp_get_int(it, "context", &ctx);
+        CHECK(it && !strcmp(str_or(it, "kind", ""), "text") && ctx > 0 && x && str_or(x, "kind", NULL) &&
+                  !nmzp_get(x, "context"),
+              "models.list: r6-bpe a %s model of context %lld; it-xor a %s one, without context", str_or(it, "kind", "?"),
+              ctx, str_or(x, "kind", "?"));
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    /* predict's top */
+    for (i = 0; i < 2; i++) {
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+        nmzp_mw_kstr(&r.w, "text", sample);
+        nmzp_mw_kint(&r.w, "top", i ? 0 : 3);
+        if (!i)
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get(v, "next") && nmzp_get(v, "next")->n == 3,
+                  "predict top 3: three next tokens (%s)", nmzp_error_message(&e));
+        else
+            CHECK(call(g_admin, &r, &v, &e) == 1 && e.code == NMZP_E_BAD_REQUEST, "top 0: refused (%s)",
+                  nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+    }
+    /* trained: the review is refused, before anything is asked */
+    {
+        CHECK(!strcmp(train_on("r6-bpe", "r6-text", NULL, NULL, 1, id, sizeof id), "succeeded"), "r6-bpe trains an epoch");
+        v = vocab_remove(merged[0] ? merged : "the", 1, 0, &e);
+        CHECK(!v && e.code == NMZP_E_CONFLICT && strstr(nmzp_error_message(&e), "trained"),
+              "a dry run on a trained model: refused (%s)", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+        begin(&r, "models.vocab");
+        nmzp_mw_kstr(&r.w, "name", "r6-bpe");
+        nmzp_mw_kint(&r.w, "limit", 1);
+        v = NULL;
+        {
+            int ed = 1;
+            CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get_bool(v, "editable", &ed) && !ed && nmzp_get_str(v, "why_not"),
+                  "the listing says why not: %s", str_or(v, "why_not", "?"));
+        }
+        nmzp_val_free(v);
+        v = NULL;
+    }
+    /* a plan paused after its running stage, resumed, cancelled; its items' whole versions */
+    n = xor_rows(csv, sizeof csv, 200, 0);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6-plan", "csv", csv, n, NULL), "ok"), "upload r6-plan");
+    mc_create("r6-plan", "2", "4:tanh", "1:sigmoid", NULL);
+    {
+        static const char *const big[] = {"--epochs", "10000", "--batch", "1", "--target-loss", "0", NULL};
+        const nmzp_val *items, *paused;
+        long long bp = -1;
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "r6-plan");
+        nmzp_mw_kstr(&r.w, "dataset", "r6-plan");
+        nmzp_mw_kbool(&r.w, "split", 1);
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        for (i = 0; big[i]; i++) nmzp_mw_str(&r.w, big[i]);
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "a plan of long stages: %s", nmzp_error_message(&e));
+        items = nmzp_get(nmzp_get(v, "plan"), "items");
+        snprintf(bid, sizeof bid, "%s", str_or(nmzp_get(v, "plan"), "batch", ""));
+        CHECK(items && items->n >= 3 && !strcmp(str_or(items->items[0], "version", ""), "r6-plan@stage1") &&
+                  !strcmp(str_or(items->items[1], "version", ""), "r6-plan@stage2"),
+              "its items name their versions whole: %s, ...", items && items->n ? str_or(items->items[0], "version", "?") : "?");
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "batches.pause");
+        nmzp_mw_kstr(&r.w, "id", bid);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "batches.pause: %s", nmzp_error_message(&e));
+        paused = nmzp_get(v, "paused");
+        nmzp_get_int(nmzp_get(v, "batch"), "paused", &bp);
+        CHECK(paused && paused->n >= 2 && bp == (long long)paused->n, "%lu waiting stages paused, the batch says %lld",
+              paused ? (unsigned long)paused->n : 0UL, bp);
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "batches.pause");
+        nmzp_mw_kstr(&r.w, "id", bid);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && e.code == NMZP_E_CONFLICT, "paused again: refused (%s)", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        begin(&r, "batches.resume");
+        nmzp_mw_kstr(&r.w, "id", bid);
+        CHECK(call(g_admin, &r, &v, &e) == 0 && nmzp_get(v, "resumed") && nmzp_get(v, "resumed")->n >= 2,
+              "batches.resume: %s", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "batches.cancel");
+        nmzp_mw_kstr(&r.w, "id", bid);
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "the plan cancelled");
+    }
+    /* a project's use by kind, and its last use */
+    v = get("projects.describe", NULL, NULL);
+    {
+        long long lu = 0, models = -1;
+        nmzp_get_int(v, "last_used", &lu);
+        nmzp_get_int(nmzp_get(v, "usage_detail"), "models", &models);
+        CHECK(lu > 0 && models > 0 && nmzp_get(v, "description"), "the project: %lld bytes of models, last used %lld", models,
+              lu);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    /* each validation dataset's loss, from the one pass */
+    n = xor_rows(csv, sizeof csv, 40, 0);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6-v1", "csv", csv, n, NULL), "ok"), "upload r6-v1");
+    n = xor_rows(csv, sizeof csv, 24, 1);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6-v2", "csv", csv, n, NULL), "ok"), "upload r6-v2");
+    mc_create("r6-val", "2", "4:tanh", "1:sigmoid", NULL);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "r6-val");
+    nmzp_mw_kstr(&r.w, "dataset", "r6-plan");
+    nmzp_mw_key(&r.w, "validations");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "r6-v1");
+    nmzp_mw_str(&r.w, "r6-v2");
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kint(&r.w, "health_rows", 8);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id, sizeof id, "a job with two validation datasets");
+    nmzp_val_free(job_end(id));
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    nmzp_mw_kbool(&r.w, "history", 1);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "its status: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *pv = nmzp_get(nmzp_get(v, "progress"), "val_losses"), *rv = nmzp_get(nmzp_get(v, "result"), "val_losses");
+        const nmzp_val *h = nmzp_get(v, "history");
+        int epochs = 0;
+        double a = NAN, b = NAN;
+        for (k = 0; h && k < h->n; k++)
+            if (nmzp_get(h->items[k], "val_losses") && nmzp_get(h->items[k], "val_losses")->n == 2) epochs++;
+        nmzp_num(nmzp_at(pv, 0), &a);
+        nmzp_num(nmzp_at(pv, 1), &b);
+        CHECK(!strcmp(str_or(v, "state", ""), "succeeded") && pv && pv->n == 2 && rv && rv->n == 2 && epochs == 2 &&
+                  isfinite(a) && isfinite(b),
+              "each validation dataset's loss: %g and %g (2 epochs of history with both, and the result)", a, b);
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "r6-val");
+    nmzp_mw_kstr(&r.w, "dataset", "r6-plan");
+    nmzp_mw_kint(&r.w, "health_rows", 0);
+    CHECK(call(g_admin, &r, &v, &e) == 1 && e.code == NMZP_E_BAD_REQUEST, "health_rows 0: refused (%s)",
+          nmzp_error_message(&e));
+    nmzp_val_free(v);
+    nmzp_error_clear(&e);
+}
+
+/* (round 6a) the sample events of a subscription: their count, and whether one held U+FFFD */
+typedef struct sample_seen {
+    int samples, replaced;
+} sample_seen;
+
+static int count_samples(void *user, const char *event, long long seq, const nmzp_val *data) {
+    sample_seen *s = user;
+    const char *t = nmzp_get_str(data, "text");
+    (void)seq;
+    if (!strcmp(event, "sample")) {
+        s->samples++;
+        if (t && strstr(t, "\xef\xbf\xbd")) s->replaced = 1;
+    }
+    return 0;
+}
+
+/* (round 6a) a job's answers and events, read whole and valid: its status, the list, a subscription (0 = all read) */
+static int job_reads(const char *id, sample_seen *seen, int *replaced_in_status) {
+    req r;
+    nmzp_val *v = NULL, *head = NULL;
+    nmzp_error e = {0};
+    nmzp_client c;
+    int ok = 1, rc;
+    const nmzp_val *texts;
+    size_t k;
+    begin(&r, "jobs.status");
+    nmzp_mw_kstr(&r.w, "id", id);
+    nmzp_mw_kbool(&r.w, "history", 1);
+    ok &= call(g_admin, &r, &v, &e) == 0;
+    texts = nmzp_get(nmzp_get(v, "sample"), "texts");
+    *replaced_in_status = 0;
+    for (k = 0; texts && k < texts->n; k++)
+        if (str_or(texts->items[k], "text", NULL) && strstr(str_or(texts->items[k], "text", ""), "\xef\xbf\xbd"))
+            *replaced_in_status = 1;
+    ok &= texts && texts->n > 0;
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.list");
+    if (call(g_admin, &r, &v, &e) != 0) {
+        fprintf(stderr, "  jobs.list: %s\n", nmzp_error_message(&e));
+        ok = 0;
+    } else {
+        const nmzp_val *items = nmzp_get(v, "items");
+        int found = 0;
+        for (k = 0; items && k < items->n; k++) found |= !strcmp(str_or(items->items[k], "id", ""), id);
+        ok &= found;
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.subscribe");
+    nmzp_mw_kstr(&r.w, "id", id);
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    c.timeout_ms = 60000;
+    memset(seen, 0, sizeof *seen);
+    rc = nmzp_call_events(&c, &r.b, &head, count_samples, seen, &e);
+    ok &= rc == 0 && seen->samples > 0;
+    if (rc) fprintf(stderr, "  subscription: %s\n", nmzp_error_message(&e));
+    nmzp_val_free(head);
+    nmzp_client_free(&c);
+    nmzp_buf_free(&r.b);
+    nmzp_error_clear(&e);
+    return ok ? 0 : -1;
+}
+
+/* (round 6a) a BPE model's --sample: its texts can stop inside a character (nmz_net_generate's tokens are bytes):
+ * every answer, event and record is valid UTF-8 (each bad sequence as U+FFFD), and so are a record and events kept
+ * with bad bytes by a server before this one, after a restart */
+static void t_sample_utf8(void) {
+    static const char *const bpe[] = {"text", "32", "16:embed", "16:heads=2", "280:out", "--vocab", "r6-text", "--bpe",
+                                      "280", "--seed", "5", NULL};
+    char id[24] = "", jobs[1100], path[1200], name[48], *text;
+    size_t len;
+    sample_seen seen;
+    int rs = 0, i;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    printf("round 6a: a BPE model's samples, valid UTF-8 however they end\n");
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "r6-smp");
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (i = 0; bpe[i]; i++) nmzp_mw_str(&r.w, bpe[i]);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "a BPE model r6-smp: %s", nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.train");
+    nmzp_mw_kstr(&r.w, "model", "r6-smp");
+    nmzp_mw_kstr(&r.w, "dataset", "r6-text");
+    nmzp_mw_kstr(&r.w, "sample", "hello");
+    nmzp_mw_kint(&r.w, "sample_length", 40);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "--epochs");
+    nmzp_mw_str(&r.w, "2");
+    nmzp_mw_end_arr(&r.w);
+    submit_req(&r, id, sizeof id, "a BPE job with --sample");
+    v = id[0] ? job_end(id) : NULL;
+    CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "it succeeds (%s)", v ? str_or(v, "state", "?") : "none");
+    nmzp_val_free(v);
+    v = NULL;
+    CHECK(id[0] && job_reads(id, &seen, &rs) == 0, "its status, the list and its events are read whole (%d samples)",
+          seen.samples);
+    if (!id[0]) return;
+    /* a record and an event kept with bad bytes (as a server before this one wrote them): read after a restart */
+    proc_stop(&g_proc);
+    path_in(jobs, sizeof jobs, "jobs");
+    snprintf(name, sizeof name, "%s.json", id);
+    plat_join(path, sizeof path, jobs, name);
+    text = plat_read_file(path, SIZE_MAX, &len);
+    {
+        char *at = text ? strstr(text, "\"texts\"") : NULL, *q = at ? strstr(at, "\"text\":\"") : NULL;
+        if (!at) q = text ? strstr(text, "\"samples\"") : NULL, q = q ? strstr(q, "\"text\":\"") : NULL;
+        CHECK(q != NULL, "the job's record holds its samples");
+        if (q) { /* its first text: "ab" then a character cut short */
+            char *end = strchr(q + 8, '"');
+            if (end) {
+                size_t pre = (size_t)(q + 8 - text), post = len - (size_t)(end - text);
+                char *o = malloc(pre + 4 + post + 1);
+                if (o) {
+                    memcpy(o, text, pre);
+                    memcpy(o + pre, "ab\xe4\xb8", 4);
+                    memcpy(o + pre + 4, end, post);
+                    o[pre + 4 + post] = '\0';
+                    plat_write_file(path, o, pre + 4 + post);
+                    free(o);
+                }
+            }
+        }
+    }
+    free(text);
+    snprintf(name, sizeof name, "%s.events", id);
+    plat_join(path, sizeof path, jobs, name);
+    text = plat_read_file(path, SIZE_MAX, &len);
+    if (text) { /* one more sample event, its text cut inside a character: {"epoch": 3, "text": "a\xe4"} */
+        long long last = 0;
+        const char *line = text;
+        char add[128];
+        while (line && *line) {
+            long long x = atoll(line);
+            if (x > last) last = x;
+            line = strchr(line, '\n');
+            if (line) line++;
+        }
+        snprintf(add, sizeof add, "%s%lld sample 82a565706f636803a474657874a261e4\n",
+                 len && text[len - 1] != '\n' ? "\n" : "", last + 1);
+        {
+            char *o = malloc(len + strlen(add) + 1);
+            if (o) {
+                memcpy(o, text, len);
+                memcpy(o + len, add, strlen(add) + 1);
+                plat_write_file(path, o, len + strlen(add));
+                free(o);
+            }
+        }
+    }
+    CHECK(text != NULL, "the job's events file");
+    free(text);
+    CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+    CHECK(job_reads(id, &seen, &rs) == 0 && rs && seen.replaced,
+          "the kept bad bytes are sent as U+FFFD: its status, the list and its events read whole (%d samples)",
+          seen.samples);
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     const char *only = NULL;
@@ -7777,8 +8442,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(only, "weights_only")) t_weights_only();
         else if (!strcmp(only, "payload_limits")) t_payload_limits();
         else if (!strcmp(only, "after_live")) t_after_live();
+        else if (!strcmp(only, "round6a")) setup_xor(), t_round6a();
+        else if (!strcmp(only, "sample_utf8")) setup_xor(), t_round6a(), t_sample_utf8();
         else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes, "
-                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits or after_live "
+                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live or round6a "
                      "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
@@ -7870,6 +8537,8 @@ int main(int argc, char **argv) {
     t_no_fixed_limits();
     t_model_ops();
     t_token_model();
+    t_round6a();
+    t_sample_utf8();
     t_text_rows();
     t_cancel_readonly();
     t_limits();

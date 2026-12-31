@@ -46,6 +46,7 @@ typedef struct a_project {
     a_member *members;
     int n_members;
     char set[SET_N][64]; /* "" = not set here */
+    char *description;   /* (round 6a: project-info) its owner's words about it, malloc'd; NULL: none */
 } a_project;
 
 typedef struct a_uset { /* a user's settings (any name: tokens-mode users have no account) */
@@ -232,6 +233,7 @@ static int save(void) { /* lock held */
         nmzp_jw_kstr(&w, "name", p->name);
         nmzp_jw_kstr(&w, "owner", p->owner);
         nmzp_jw_kint(&w, "created", p->created);
+        if (p->description) nmzp_jw_kstr(&w, "description", p->description); /* (round 6a; an older server ignores it) */
         nmzp_jw_key(&w, "members");
         nmzp_jw_arr(&w);
         for (j = 0; j < p->n_members; j++) {
@@ -340,6 +342,8 @@ static int load(char *err, size_t errn) {
             snprintf(p.name, sizeof p.name, "%s", nmzp_json_get_str(o, "name"));
             snprintf(p.owner, sizeof p.owner, "%s", nmzp_json_get_str(o, "owner") ? nmzp_json_get_str(o, "owner") : "");
             if (nmzp_json_get_num(o, "created", &d)) p.created = (long long)d;
+            if (nmzp_json_get_str(o, "description") && *nmzp_json_get_str(o, "description"))
+                p.description = dup_str(nmzp_json_get_str(o, "description"));
             if ((m = nmzp_json_get(o, "members")) && m->type == NMZP_JSON_ARRAY && m->n)
                 for (j = 0; j < m->n; j++) {
                     const char *mu = nmzp_json_get_str(m->items[j], "user");
@@ -350,7 +354,7 @@ static int load(char *err, size_t errn) {
                 }
             settings_read(nmzp_json_get(o, "settings"), p.set);
             if (GROW(g_projects, g_np, 1)) g_projects[g_np++] = p;
-            else free(p.members);
+            else free(p.members), free(p.description);
         }
     if ((a = nmzp_json_get(root, "user_settings")) && a->type == NMZP_JSON_OBJECT)
         for (i = 0; i < a->n; i++) {
@@ -519,7 +523,7 @@ static plat_mutex g_fail_mu = PLAT_MUTEX_INIT;
 void accounts_shutdown(void) {
     int i;
     plat_lock(&g_mu);
-    for (i = 0; i < g_np; i++) free(g_projects[i].members);
+    for (i = 0; i < g_np; i++) free(g_projects[i].members), free(g_projects[i].description);
     for (i = 0; i < g_nimp; i++) free(g_imported[i]);
     for (i = 0; i < g_nt; i++) free(g_tokens[i].name);
     free(g_projects);
@@ -986,7 +990,7 @@ static int read_verifier(const request *rq, a_user *a, api_error *e) {
     if (!salt || sn != 16 || !sk || kn != 32 || !vk || vn != 32 || !nmzp_get_int(rq->args, "iterations", &it))
         return api_fail(e, NMZP_E_BAD_REQUEST,
                         "a password is set by its verifier: salt (bin, 16 bytes), iterations (int), stored_key and "
-                        "server_key (bin, 32 bytes each), computed by the client (PROTOCOL §12.7)"),
+                        "server_key (bin, 32 bytes each), computed by the client from the password"),
                -1;
     if (it < g_srv.cfg.password_iterations || it > (long long)NMZP_PW_MAX_ITERATIONS)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "this server takes %d to %lld PBKDF2 iterations, got %lld",
@@ -1050,7 +1054,7 @@ int op_users_create(request *rq, nmzp_mw *w, api_error *e) {
     if (need_users(e)) return -1;
     if (!is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "creating users is for admins");
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
-    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid user name (PROTOCOL §1)", name);
+    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid user name: a name has letters, digits, '.', '_' and '-', starts with a letter or digit, does not end with '.' and is not a device name such as con or nul", name);
     if (store_name_check("user", name, e)) return -1; /* (2.3.0) any length the file system takes: it was 64 */
     memset(&a, 0, sizeof a);
     snprintf(a.name, sizeof a.name, "%s", name);
@@ -1290,8 +1294,21 @@ int op_tokens_delete(request *rq, nmzp_mw *w, api_error *e) {
 /* ------------------------------------------------------------ projects */
 
 /* (usage first, outside the lock: the store may ask for settings, which take this lock) */
-static void project_object(const a_project *p, const request *rq, long long usage, nmzp_mw *w) { /* lock held */
+/* (round 6a: project-info) what the project object says of its use: computed before the lock */
+typedef struct p_info {
+    int have;
+    store_use use;
+    long long last_used;
+} p_info;
+
+static void p_info_of(const char *project, p_info *pi) {
+    pi->last_used = store_project_info(project, &pi->use);
+    pi->have = 1;
+}
+
+static void project_object(const a_project *p, const request *rq, const p_info *pi, nmzp_mw *w) { /* lock held */
     int i;
+    long long usage = pi && pi->have ? store_use_total(&pi->use) : -1;
     nmzp_mw_map(w);
     nmzp_mw_kstr(w, "name", p->name);
     nmzp_mw_kstr(w, "owner", p->owner[0] ? p->owner : NULL);
@@ -1308,6 +1325,20 @@ static void project_object(const a_project *p, const request *rq, long long usag
     nmzp_mw_end_arr(w);
     if (usage >= 0) nmzp_mw_kint(w, "usage", usage);
     else nmzp_mw_knil(w, "usage");
+    if (pi && pi->have) { /* (round 6a: project-info) the use by kind ("the rest": jobs, uploads, imports) */
+        nmzp_mw_key(w, "usage_detail");
+        nmzp_mw_map(w);
+        nmzp_mw_kint(w, "models", pi->use.models);
+        nmzp_mw_kint(w, "client_models", pi->use.client_models);
+        nmzp_mw_kint(w, "datasets", pi->use.datasets);
+        nmzp_mw_kint(w, "jobs", pi->use.jobs);
+        nmzp_mw_kint(w, "uploads", pi->use.uploads);
+        nmzp_mw_kint(w, "imports", pi->use.imports);
+        nmzp_mw_end_map(w);
+        if (pi->last_used > 0) nmzp_mw_kint(w, "last_used", pi->last_used);
+        else nmzp_mw_knil(w, "last_used");
+    }
+    nmzp_mw_kstr(w, "description", p->description); /* (NULL: nil) */
     nmzp_mw_end_map(w);
 }
 
@@ -1330,9 +1361,10 @@ int op_projects_list(request *rq, nmzp_mw *w, api_error *e) {
         if ((cursor && strcmp(names[i], cursor) <= 0) || !accounts_role(names[i], &rq->u)) continue;
         if (shown == limit) break;
         {
-            long long usage = store_project_usage(names[i]);
+            p_info pi;
+            p_info_of(names[i], &pi);
             plat_lock(&g_mu);
-            if ((p = find_project(names[i]))) project_object(p, rq, usage, w);
+            if ((p = find_project(names[i]))) project_object(p, rq, &pi, w);
         }
         plat_unlock(&g_mu);
         shown++;
@@ -1347,32 +1379,51 @@ int op_projects_list(request *rq, nmzp_mw *w, api_error *e) {
 int op_projects_describe(request *rq, nmzp_mw *w, api_error *e) {
     const char *name = nmzp_get_str(rq->args, "name");
     a_project *p;
-    long long usage;
+    p_info pi;
     if (!name) name = rq->u.project[0] ? rq->u.project : DEFAULT_PROJECT;
     if (!accounts_role(name, &rq->u)) return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' (or not yours)", name);
-    usage = store_project_usage(name);
+    p_info_of(name, &pi);
     plat_lock(&g_mu);
     p = find_project(name);
-    if (p) project_object(p, rq, usage, w);
+    if (p) project_object(p, rq, &pi, w);
     plat_unlock(&g_mu);
     return p ? 0 : api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s'", name);
 }
 
+/* (round 6a: project-info) "description": a str (any length; "" or nil: none) */
+static int description_arg(const request *rq, const char **out, int *given, api_error *e) {
+    const nmzp_val *v = nmzp_get(rq->args, "description");
+    *out = NULL;
+    *given = v != NULL;
+    if (nmzp_is_nil(v)) return 0;
+    if (!nmzp_str(v) || strlen(nmzp_str(v)) != v->len)
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"description\" is a str (\"\" or nil: none)");
+    *out = *nmzp_str(v) ? nmzp_str(v) : NULL;
+    return 0;
+}
+
 int op_projects_create(request *rq, nmzp_mw *w, api_error *e) {
-    const char *name = nmzp_get_str(rq->args, "name"), *owner = nmzp_get_str(rq->args, "owner");
-    int r = 0;
+    const char *name = nmzp_get_str(rq->args, "name"), *owner = nmzp_get_str(rq->args, "owner"), *desc;
+    int r = 0, given;
+    if (description_arg(rq, &desc, &given, e)) return -1;
     if (need_users(e)) return -1;
     if (!(rq->u.perms & PERM_TRAIN)) return api_fail(e, NMZP_E_FORBIDDEN, "a session of scope read creates no projects");
     if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
-    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid project name (PROTOCOL §1)", name);
+    if (!nmzp_name_valid(name)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid project name: a name has letters, digits, '.', '_' and '-', starts with a letter or digit, does not end with '.' and is not a device name such as con or nul", name);
     if (store_name_check("project", name, e)) return -1; /* (2.3.0) any length its folder takes: it was 64 */
     if (owner && strcmp(owner, rq->u.name) && !is_admin(rq)) return api_fail(e, NMZP_E_FORBIDDEN, "only admins create projects for others");
     if (!owner) owner = rq->u.name;
     plat_lock(&g_mu);
     if (!find_user(owner)) r = api_fail(e, NMZP_E_NOT_FOUND, "no user named '%s'", owner);
     else if (find_project(name)) r = api_fail(e, NMZP_E_CONFLICT, "a project named '%s' exists", name);
-    else if (add_project(name, owner) || save()) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the project");
-    else project_object(find_project(name), rq, 0, w);
+    else if (add_project(name, owner) || (desc && !(find_project(name)->description = dup_str(desc))) || save())
+        r = api_fail(e, NMZP_E_INTERNAL, "cannot store the project");
+    else {
+        p_info pi;
+        memset(&pi, 0, sizeof pi);
+        pi.have = 1; /* (a new project: nothing in it) */
+        project_object(find_project(name), rq, &pi, w);
+    }
     plat_unlock(&g_mu);
     if (r) return -1;
     audit_line("project_created", "by=%s project=%s owner=%s", log_quote(rq->u.name), log_quote(name), log_quote(owner));
@@ -1397,6 +1448,7 @@ int op_projects_delete(request *rq, nmzp_mw *w, api_error *e) {
     for (i = 0; i < g_np; i++)
         if (!strcmp(g_projects[i].name, name)) {
             free(g_projects[i].members);
+            free(g_projects[i].description);
             g_projects[i] = g_projects[--g_np];
             break;
         }
@@ -1408,6 +1460,43 @@ int op_projects_delete(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_map(w);
     nmzp_mw_end_map(w);
     audit_line("project_deleted", "by=%s project=%s force=%d", log_quote(rq->u.name), log_quote(name), force);
+    return 0;
+}
+
+/* (round 6a: project-info) projects.set: a project's description, by its owner or an admin */
+int op_projects_set(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name = nmzp_get_str(rq->args, "name"), *desc;
+    int r = 0, given;
+    a_project *p;
+    char *copy = NULL;
+    p_info pi;
+    if (need_users(e)) return -1;
+    if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (a str) is required");
+    if (description_arg(rq, &desc, &given, e)) return -1;
+    if (!given) return api_fail(e, NMZP_E_BAD_REQUEST, "\"description\": what to set");
+    if (accounts_role(name, &rq->u) < ROLE_OWNER && !(is_admin(rq) && accounts_role(name, &rq->u)))
+        return api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s' that you own", name);
+    if (desc && !(copy = dup_str(desc))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    p_info_of(name, &pi);
+    plat_lock(&g_mu);
+    if (!(p = find_project(name))) {
+        r = api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s'", name);
+        free(copy);
+    } else {
+        char *old = p->description;
+        p->description = copy;
+        if (save()) {
+            p->description = old;
+            free(copy);
+            r = api_fail(e, NMZP_E_INTERNAL, "cannot store the change");
+        } else {
+            free(old);
+            project_object(p, rq, &pi, w);
+        }
+    }
+    plat_unlock(&g_mu);
+    if (r) return -1;
+    audit_line("project_described", "by=%s project=%s", log_quote(rq->u.name), log_quote(name));
     return 0;
 }
 
@@ -1425,7 +1514,7 @@ int op_projects_grant(request *rq, nmzp_mw *w, api_error *e) {
     else if (!p) r = api_fail(e, NMZP_E_NOT_FOUND, "no project named '%s'", name);
     else if (!strcmp(p->owner, who) && role != ROLE_OWNER) r = api_fail(e, NMZP_E_CONFLICT, "'%s' owns project '%s'", who, name);
     else if (set_member(p, who, role) || save()) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the change");
-    else project_object(p, rq, -1, w);
+    else project_object(p, rq, NULL, w);
     plat_unlock(&g_mu);
     if (r) return -1;
     audit_line("granted", "by=%s project=%s user=%s role=%s", log_quote(rq->u.name), log_quote(name), log_quote(who), rs);
@@ -1450,7 +1539,7 @@ int op_projects_revoke(request *rq, nmzp_mw *w, api_error *e) {
         }
     if (!r && !found) r = api_fail(e, NMZP_E_NOT_FOUND, "'%s' is not a member of '%s'", who, name);
     if (!r && save()) r = api_fail(e, NMZP_E_INTERNAL, "cannot store the change");
-    if (!r) project_object(p, rq, -1, w);
+    if (!r) project_object(p, rq, NULL, w);
     plat_unlock(&g_mu);
     if (r) return -1;
     audit_line("revoked", "by=%s project=%s user=%s", log_quote(rq->u.name), log_quote(name), log_quote(who));

@@ -787,6 +787,52 @@ static void t_users_projects(void) {
     nmzp_mw_kstr(&r.w, "role", "trainer");
     CHECK(!strcmp(call_as(&g_alice, &r, NULL), "ok"), "then trainer");
     CHECK(!strcmp(train(&g_bob, "alice", "am", "d", 1, NULL, NULL, 0), "ok"), "the trainer trains");
+    { /* (round 6a: project-info) a description, by the project's owner (not a trainer); its use by kind, its last use */
+        const char *d = "alice's experiments: small models of the xor data, kept for the report";
+        begin(&r, "projects.set");
+        nmzp_mw_kstr(&r.w, "name", "alice");
+        nmzp_mw_kstr(&r.w, "description", d);
+        CHECK(!strcmp(call_as(&g_bob, &r, NULL), "not_found"), "a trainer does not describe alice's project");
+        begin(&r, "projects.set");
+        nmzp_mw_kstr(&r.w, "name", "alice");
+        nmzp_mw_kstr(&r.w, "description", d);
+        res = call_as(&g_alice, &r, &v);
+        CHECK(!strcmp(res, "ok") && v && nmzp_get_str(v, "description") && !strcmp(nmzp_get_str(v, "description"), d),
+              "her project's description, set by her (%s)", res);
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "projects.describe");
+        nmzp_mw_kstr(&r.w, "name", "alice");
+        res = call_as(&g_bob, &r, &v);
+        {
+            long long lu = 0, models = -1, sum = 0, usage = -1, x;
+            const nmzp_val *ud = nmzp_get(v, "usage_detail");
+            size_t k;
+            nmzp_get_int(v, "last_used", &lu);
+            nmzp_get_int(ud, "models", &models);
+            nmzp_get_int(v, "usage", &usage);
+            for (k = 0; ud && k < ud->n; k++)
+                if (nmzp_int(ud->items[k], &x)) sum += x;
+            CHECK(!strcmp(res, "ok") && nmzp_get_str(v, "description") && !strcmp(nmzp_get_str(v, "description"), d) &&
+                      models > 0 && sum == usage && lu > 0,
+                  "a member reads it, with its use by kind (%lld bytes of models, adding up to %lld) and its last use",
+                  models, usage);
+        }
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "projects.set");
+        nmzp_mw_kstr(&r.w, "name", "alice");
+        nmzp_mw_kstr(&r.w, "description", "");
+        res = call_as(&g_alice, &r, &v);
+        CHECK(!strcmp(res, "ok") && v && nmzp_get(v, "description") && nmzp_is_nil(nmzp_get(v, "description")),
+              "an empty description clears it (%s)", res);
+        nmzp_val_free(v);
+        v = NULL;
+        begin(&r, "projects.set");
+        nmzp_mw_kstr(&r.w, "name", "alice");
+        nmzp_mw_kstr(&r.w, "description", d);
+        CHECK(!strcmp(call_as(&g_alice, &r, NULL), "ok"), "described again (kept over the restarts that follow)");
+    }
     begin(&r, "models.delete");
     nmzp_mw_kstr(&r.w, "project", "alice");
     nmzp_mw_kstr(&r.w, "name", "am");

@@ -152,8 +152,8 @@ void api_size_raw(nmzp_mw *w, const char *key, const void *mp, size_t n, const c
 
 int api_size_refuse(const size_note *n, api_error *e) {
     return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
-                    "the answer's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read: the "
-                    "client's HELLO did not say wide_sizes",
+                    "the answer's \"%s\" is %lld, larger than 2147483647, the largest number this program reads: "
+                    "a newer program reads it",
                     n->key ? n->key : "size", n->v);
 }
 
@@ -166,8 +166,8 @@ static int refuse_change(const char *whose, api_error *e) {
     int r;
     api_size_take(&n);
     r = api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
-                    "the %s's \"%s\" is %lld, past 2^31-1 (2147483647), which this client cannot read: nothing "
-                    "was changed; the client's HELLO did not say wide_sizes",
+                    "the %s's \"%s\" is %lld, larger than 2147483647, the largest number this program reads: "
+                    "nothing was changed (a newer program reads it)",
                     whose, n.key ? n.key : "size", n.v);
     api_size_note_free(&n);
     return r;
@@ -385,7 +385,8 @@ static int send_stream(request *rq, const nmzp_buf *head, const void *data, size
     nmzp_mw w;
     int r;
     if (size_check(rq, e)) return 1; /* the head's sizes, and the stream's (§4.5) */
-    if (conn_send(rq->conn, NMZP_RESPONSE, NMZP_MORE, rq->id, head->data, head->len)) return -1;
+    r = api_send_message(rq->conn, NMZP_RESPONSE, NMZP_MORE, rq->id, NULL, head->data, head->len, &rq->abort, e);
+    if (r) return r < 0 ? -1 : 1; /* (round 6a: a head past the client's limits goes split, or is refused) */
     while (off < n) {
         size_t k = n - off < chunk ? n - off : chunk;
         if (rq->abort) return api_fail(e, NMZP_E_CANCELLED, "the download was aborted"), 1;
@@ -557,6 +558,15 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "plan-pause-failed");  /* 2.3: a training job that fails with training jobs behind it is paused */
     nmzp_mw_str(w, "wide-sizes"); /* 2.3: sizes of data past 2^31-1 read whole, and sent to a HELLO with wide_sizes */
     nmzp_mw_str(w, "no-fixed-limits"); /* 2.3: tags, validations, an import's files, names: any number and length (§1) */
+    /* (2.3.0's round 6a) */
+    nmzp_mw_str(w, "split-messages"); /* HELLO/WELCOME "split": a message past the other's limits goes split (§8.3) */
+    nmzp_mw_str(w, "tokenize");       /* models.tokenize: how a model's tokenizer cuts a text */
+    nmzp_mw_str(w, "vocab-review");   /* models.vocab (the listing), models.vocab_remove (before the model trains) */
+    nmzp_mw_str(w, "model-summary");  /* a model's "kind" and a text model's "context" in lists and descriptions */
+    nmzp_mw_str(w, "batch-pause");    /* batches.pause, batches.resume; a batch's "paused"; plan items' "version" */
+    nmzp_mw_str(w, "project-info");   /* a project's "usage_detail", "description", "last_used"; projects.set */
+    nmzp_mw_str(w, "val-per-file");   /* "val_losses", "val_accuracies": each validation dataset's */
+    nmzp_mw_str(w, "count-options");  /* models.predict "top", models.test "confusion_max", jobs.train "health_rows" */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -1031,8 +1041,8 @@ static int op_rename_model(request *rq, nmzp_mw *w, api_error *e) {
         name_arg(rq, "new_name", "model", &to, e) || save_arg(rq, save, e))
         return -1;
     if (strchr(name, '@') || strchr(to, '@'))
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "models.rename takes a model's name and its new name, not a saved "
-                        "version (%s): the versions go with their model", strchr(name, '@') ? name : to);
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "a saved version (%s) is not renamed by itself: rename its model, "
+                        "and the versions go with it", strchr(name, '@') ? name : to);
     if (!strcmp(name, to)) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "'%s' is the model's name already", name);
     if (jobs_using_model(proj, name, 1, job, sizeof job))
         return api_fail(e, NMZP_E_CONFLICT, "job %s uses %s or one of its saved versions: cancel it or wait for it to end",
@@ -1547,8 +1557,8 @@ static int op_chat_open(request *rq, nmzp_mw *w, api_error *e) {
     }
     if (!nmz_net_chat_user(net) || !nmz_net_chat_agent(net)) {
         nmz_net_free(net);
-        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "model '%s' has no chat format: set its chat_user and chat_agent "
-                                                     "(models.set) to the format it was trained on",
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "model '%s' has no chat format: set its chat user and chat agent "
+                                                     "to the format it was trained on",
                         name);
     }
     if (g_srv.cfg.chat_sessions_per_user < 1) {
@@ -1580,7 +1590,7 @@ static int op_chat_turn(request *rq, api_error *e) {
     gs.rq = rq;
     gs.chat = 1;
     nmzp_sha256_init(&gs.sha);
-    if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one chat.open returned"), 1;
+    if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one opening the chat returned"), 1;
     if (!(cs = chat_take(sid, rq->session, &net, &gen, e))) return 1;
     if (work_device(chat_device(cs), gs.used, sizeof gs.used, e)) { /* where its model and cache are */
         chat_give_back(cs);
@@ -1596,7 +1606,7 @@ static int op_chat_turn(request *rq, api_error *e) {
 
 static int op_chat_close(request *rq, nmzp_mw *w, api_error *e) {
     const char *sid = nmzp_get_str(rq->args, "session");
-    if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one chat.open returned");
+    if (!sid) return api_fail(e, NMZP_E_BAD_REQUEST, "\"session\" is required: the one opening the chat returned");
     if (chat_close(sid, rq->session, e)) return -1;
     nmzp_mw_map(w);
     nmzp_mw_end_map(w);
@@ -2530,7 +2540,7 @@ static int op_import(request *rq, nmzp_mw *w, api_error *e) {
                 goto out;
             }
         if (partial_held(proj, rq->u.name, name, f->sha, f->size, 1) != f->size) {
-            api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is not on the server yet (models.import_upload sends it)", f->rel);
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is not on the server yet: send it first", f->rel);
             goto out;
         }
     }
@@ -2868,8 +2878,8 @@ static int op_truncate_datasets(request *rq, nmzp_mw *w, api_error *e) {
     memset(&t, 0, sizeof t);
     if (api_project(rq, ROLE_TRAINER, proj, e) || flag_arg(rq, "dry_run", &dry, e)) return -1;
     if ((n = jobs_project_active(proj, one)) > 0 && !dry) /* (a dry run lists them: "waiting_or_running") */
-        return api_fail(e, NMZP_E_CONFLICT, "project %s has %d waiting or running job(s) (%s%s): datasets.truncate deletes "
-                        "every dataset only when none is (cancel them, or wait for them to end)", proj, n, one,
+        return api_fail(e, NMZP_E_CONFLICT, "project %s has %d waiting or running job(s) (%s%s): every dataset is deleted "
+                        "only when none is (cancel them, or wait for them to end)", proj, n, one,
                         n > 1 ? " ..." : "");
     if (store_datasets_select(proj, &rq->u, NULL, 0, NULL, 0, 1, &sel, e)) return -1;
     if (store_datasets_apply(proj, &rq->u, &sel, dry, &t, e)) {
@@ -2985,7 +2995,7 @@ static int op_move(request *rq, nmzp_mw *w, api_error *e) {
     int first = 0;
     if (job_id(rq, &id, e) || flag_arg(rq, "first", &first, e)) return -1;
     if (!before == !first)
-        return api_fail(e, NMZP_E_BAD_REQUEST, "jobs.move takes \"before\" (a job id) or \"first\": true, one of them");
+        return api_fail(e, NMZP_E_BAD_REQUEST, "a move takes \"before\" (a job id) or \"first\": true, one of them");
     return job_fits(rq, id, e) || jobs_move(id, before, &rq->u, w, e) ? -1 : 0;
 }
 
@@ -3019,6 +3029,16 @@ static int op_batch_status(request *rq, nmzp_mw *w, api_error *e) {
 static int op_batch_cancel(request *rq, nmzp_mw *w, api_error *e) {
     const char *id;
     return job_id(rq, &id, e) || jobs_batch_cancel(id, &rq->u, w, e) ? -1 : 0;
+}
+
+static int op_batch_pause(request *rq, nmzp_mw *w, api_error *e) {
+    const char *id;
+    return job_id(rq, &id, e) || jobs_batch_pause(id, 1, &rq->u, w, e) ? -1 : 0;
+}
+
+static int op_batch_resume(request *rq, nmzp_mw *w, api_error *e) {
+    const char *id;
+    return job_id(rq, &id, e) || jobs_batch_pause(id, 0, &rq->u, w, e) ? -1 : 0;
 }
 
 static int op_batch_delete(request *rq, nmzp_mw *w, api_error *e) {
@@ -3060,9 +3080,12 @@ static int op_cancel(request *rq, nmzp_mw *w, api_error *e) {
     return job_id(rq, &id, e) || job_fits(rq, id, e) || jobs_cancel(id, &rq->u, w, e) ? -1 : 0;
 }
 
+/* a subscription's head and events (round 6a: split past the client's limits, §8.3): 0 sent, -1 gone, 1 refused or
+ * stopped part way (the sink's err says why) */
 static int sub_send(void *ud, int type, int flags, const void *p, size_t n) {
     request *rq = (request *)ud;
-    return conn_send(rq->conn, type, flags, rq->id, p, n);
+    int r = api_send_message(rq->conn, type, flags, rq->id, NULL, p, n, &rq->abort, rq->sink_err);
+    return r < 0 ? -1 : r ? 1 : 0;
 }
 
 static int sub_ping(void *ud) {
@@ -3082,6 +3105,7 @@ static int op_subscribe(request *rq, api_error *e) {
     s.abort = &rq->abort;
     s.user = rq;
     s.wide = conn_wide_sizes(rq->conn);
+    rq->sink_err = e;
     return jobs_subscribe(id, after, &rq->u, &s, e);
 }
 
@@ -3130,6 +3154,411 @@ enum {
     OP_CHANGES = 4    /* (2.3.0) it changes what the server keeps: checked for sizes before it does (§4.5) */
 };
 
+/* ------------------------------------------- the vocabulary: tokenize, list, review (round 6a)
+ * models.tokenize (capability tokenize): how the model's tokenizer cuts a text. models.vocab and models.vocab_remove
+ * (capability vocab-review): the vocabulary listed, and tokens removed from a tokenizer `new --bpe` learned here,
+ * before the model trains, the places filled again from the same data (the library's nmz_net_vocab_remove). */
+
+/* a unit's label as the views show it (nmz_net_unit_label, whole), malloc'd; NULL: out of memory */
+static char *unit_label(const nmz_net *net, int id) {
+    size_t n = nmz_net_unit_label_size(net, id, 0);
+    char *b = malloc(n ? n : 1);
+    if (b) {
+        b[0] = '\0';
+        nmz_net_unit_label(net, id, 0, b, n ? n : 1);
+    }
+    return b;
+}
+
+/* a unit's own bytes: a token's (bin; a byte-level token need not be whole UTF-8), a character's UTF-8 */
+static const unsigned char *unit_bytes(const nmz_net *net, int id, size_t *len, char ch[5]) {
+    const nmz_bpe *b = nmz_net_tokenizer(net);
+    const nmz_vocab *v = nmz_net_vocab(net);
+    *len = 0;
+    if (b) return nmz_bpe_token(b, id, len);
+    if (v && id >= 0 && id < v->size) {
+        int k = nmz_utf8_encode(v->codepoints[id], ch);
+        *len = k > 0 ? (size_t)k : 0;
+        return (const unsigned char *)ch;
+    }
+    return NULL;
+}
+
+/* {"id", "bytes", "text" (when whole UTF-8), "label"} and, full, the listing's "merge", "required", "special", "count";
+ * asked: "asked" true (a token a removal named, not one that goes with it) */
+static void unit_item(nmzp_mw *w, const nmz_net *net, int id, int full, int asked) {
+    const nmz_bpe *b = nmz_net_tokenizer(net);
+    const nmz_vocab *v = nmz_net_vocab(net);
+    char ch[5], *label = unit_label(net, id);
+    size_t len = 0;
+    const unsigned char *bytes = unit_bytes(net, id, &len, ch);
+    int left = -1, right = -1;
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "id", id);
+    nmzp_mw_key(w, "bytes");
+    if (bytes) nmzp_mw_bin(w, bytes, len);
+    else nmzp_mw_nil(w);
+    if (bytes && nmzp_utf8_valid((const char *)bytes, len)) {
+        nmzp_mw_key(w, "text");
+        nmzp_mw_strn(w, (const char *)bytes, len);
+    }
+    nmzp_mw_kstr(w, "label", label ? label : "");
+    if (asked) nmzp_mw_kbool(w, "asked", 1);
+    if (full && b) {
+        if (nmz_bpe_token_parts(b, id, &left, &right)) {
+            nmzp_mw_key(w, "merge");
+            nmzp_mw_arr(w);
+            nmzp_mw_int(w, left);
+            nmzp_mw_int(w, right);
+            nmzp_mw_end_arr(w);
+        }
+        if (nmz_bpe_is_required(b, id)) nmzp_mw_kbool(w, "required", 1);
+        if (nmz_bpe_is_special(b, id)) nmzp_mw_kbool(w, "special", 1);
+    }
+    if (full && !b && v && v->counts && id >= 0 && id < v->size) nmzp_mw_kint(w, "count", (long long)v->counts[id]);
+    nmzp_mw_end_map(w);
+    free(label);
+}
+
+/* models.tokenize: "name", "text", "special" (bool, default true: a special token's text is that token, as training
+ * data and a prime are read; false: read as plain text) */
+static int op_tokenize(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[NAME_N];
+    const char *name;
+    const nmzp_val *tv = nmzp_get(rq->args, "text");
+    int64_t version = 0, count = 0, i, unknown = 0;
+    int special = 1, r = -1;
+    nmz_net *net = NULL;
+    nmz_unit_span *sp = NULL;
+    nmz_status s;
+    const nmz_bpe *b;
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e)) return -1;
+    if (!tv || tv->type != NMZP_STR) return api_fail(e, NMZP_E_BAD_REQUEST, "\"text\" (a str) is required");
+    if (!nmzp_is_nil(nmzp_get(rq->args, "special")) && !nmzp_get_bool(rq->args, "special", &special))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"special\" is a bool");
+    if (store_model_file(proj, name, path, sizeof path, &version, NULL, e) || work_load_structure(path, &net, e)) return -1;
+    if (!nmz_net_unit_count(net)) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' reads no text: it has no vocabulary or tokenizer", name);
+        goto out;
+    }
+    s = nmz_net_tokenize(net, (const char *)tv->s, tv->len, NMZ_TOKENIZE_UNKNOWN | (special ? NMZ_TOKENIZE_SPECIAL : 0u),
+                         &sp, &count);
+    if (s != NMZ_OK) {
+        api_fail(e, s == NMZ_ERR_NOMEM ? NMZP_E_OUT_OF_MEMORY : NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
+        goto out;
+    }
+    b = nmz_net_tokenizer(net);
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "model", name);
+    nmzp_mw_kint(w, "version", version);
+    nmzp_mw_kstr(w, "tokenizer", b ? "bpe" : "characters");
+    api_size(w, "count", count);
+    { /* the ids in order, a bin (i32) */
+        int32_t *ids = malloc((size_t)(count ? count : 1) * sizeof *ids);
+        if (!ids) {
+            nmzp_mw_end_map(w);
+            api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " ids", count);
+            goto out;
+        }
+        for (i = 0; i < count; i++) ids[i] = sp[i].id, unknown += sp[i].id < 0;
+        nmzp_mw_key(w, "ids");
+        nmzp_mw_i32(w, ids, (size_t)count);
+        free(ids);
+    }
+    nmzp_mw_key(w, "tokens"); /* each unit's bytes in the text given */
+    nmzp_mw_arr(w);
+    for (i = 0; i < count; i++) nmzp_mw_bin(w, tv->s + sp[i].at, (size_t)sp[i].len);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "labels"); /* and as the views show the unit (a character outside the vocabulary: itself) */
+    nmzp_mw_arr(w);
+    for (i = 0; i < count; i++) {
+        char *l = sp[i].id >= 0 ? unit_label(net, sp[i].id) : NULL;
+        if (l) nmzp_mw_str(w, l);
+        else nmzp_mw_strn(w, (const char *)tv->s + sp[i].at, (size_t)sp[i].len);
+        free(l);
+    }
+    nmzp_mw_end_arr(w);
+    api_size(w, "unknown", unknown);
+    nmzp_mw_key(w, "special_ids");
+    nmzp_mw_arr(w);
+    for (i = 0; b && i < nmz_bpe_special_count(b); i++) nmzp_mw_int(w, nmz_bpe_special_id(b, (int)i));
+    nmzp_mw_end_arr(w);
+    nmzp_mw_end_map(w);
+    r = 0;
+out:
+    free(sp);
+    nmz_net_free(net);
+    return r;
+}
+
+/* whether the model's tokens may be removed now: 0 yes, else the error (its code and a sentence); net: its file's */
+static int vocab_editable(const char *proj, const char *name, const nmz_net *net, api_error *e) {
+    const nmz_bpe *b = nmz_net_tokenizer(net);
+    nmz_bpe_recipe rc;
+    char one[NAME_N * 2 + 2], job[48];
+    int n;
+    if (strchr(name, '@'))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s is a saved version: it is read-only, and its tokens stay as they are",
+                        name);
+    if (!b)
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' reads characters: only a tokenizer learned when the "
+                        "model was made can have tokens removed", name);
+    if (!nmz_bpe_get_recipe(b, &rc))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' has a tokenizer that was not learned when it was made "
+                        "(imported, or made by an older version), so nothing says how to learn tokens in place of the "
+                        "ones removed", name);
+    if (nmz_net_trained(net))
+        return api_fail(e, NMZP_E_CONFLICT, "the model '%s' has been trained (%" PRId64 " steps): its tokens can only be "
+                        "removed before it trains", name, (int64_t)nmz_net_step(net));
+    if ((n = store_model_versions(proj, name, one, sizeof one)) > 0)
+        return api_fail(e, NMZP_E_CONFLICT, "the model '%s' has %d saved version%s (%s): its tokens can only be removed "
+                        "before it trains or is saved", name, n, n == 1 ? "" : "s", one);
+    if (jobs_training(proj, name, job, sizeof job))
+        return api_fail(e, NMZP_E_CONFLICT, "the model '%s' has a training job waiting or running (%s): its tokens can "
+                        "only be removed before it trains", name, job);
+    if (jobs_trained_model(proj, name, job, sizeof job))
+        return api_fail(e, NMZP_E_CONFLICT, "the model '%s' has been trained (job %s): its tokens can only be removed "
+                        "before it trains", name, job);
+    return 0;
+}
+
+/* models.vocab: the vocabulary, a page at a time ("limit", "cursor": the next id); with whether it may be reviewed */
+static int op_vocab(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[NAME_N];
+    const char *name, *cursor;
+    int64_t version = 0, limit, from = 0, id, total;
+    nmz_net *net = NULL;
+    const nmz_bpe *b;
+    nmz_bpe_recipe rc;
+    int have_rc = 0, r = -1;
+    api_error why = {0};
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        page_args(rq, 1000, &limit, &cursor, e))
+        return -1;
+    if (cursor) {
+        char *end;
+        long long c = strtoll(cursor, &end, 10);
+        if (!*cursor || *end || c < 0) return api_fail(e, NMZP_E_BAD_REQUEST, "cursor is a str (an answer's \"next\")");
+        from = c;
+    }
+    if (store_model_file(proj, name, path, sizeof path, &version, NULL, e) || work_load_structure(path, &net, e)) return -1;
+    total = nmz_net_unit_count(net);
+    if (!total) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' reads no text: it has no vocabulary or tokenizer", name);
+        goto out;
+    }
+    b = nmz_net_tokenizer(net);
+    have_rc = b && nmz_bpe_get_recipe(b, &rc);
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "model", name);
+    nmzp_mw_kint(w, "version", version);
+    nmzp_mw_kstr(w, "tokenizer", b ? "bpe" : "characters");
+    api_size(w, "size", total);
+    if (have_rc) {
+        nmzp_mw_kint(w, "target", rc.size);
+        nmzp_mw_key(w, "rules");
+        nmzp_mw_map(w);
+        if (rc.rules.digits == NMZ_BPE_DIGITS_GROUPED) nmzp_mw_kstr(w, "digits", "grouped");
+        else if (rc.rules.digits == NMZ_BPE_DIGITS_RUNS) nmzp_mw_kstr(w, "digits", "runs");
+        else nmzp_mw_kint(w, "digits", rc.rules.digits);
+        nmzp_mw_kint(w, "max_repeat", rc.rules.max_repeat);
+        nmzp_mw_kbool(w, "symbols_apart", rc.rules.symbols_apart);
+        nmzp_mw_end_map(w);
+        nmzp_mw_key(w, "source");
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "dataset", rc.data);
+        nmzp_mw_kstr(w, "sha256", rc.sha256);
+        nmzp_mw_kint(w, "bytes", (long long)rc.data_bytes);
+        nmzp_mw_end_map(w);
+        nmzp_mw_kint(w, "required", rc.n_required);
+        nmzp_mw_kint(w, "removed", rc.n_removed);
+        { /* the tokens themselves, as given (bin: a token's bytes need not be UTF-8) */
+            int q;
+            size_t tl;
+            const unsigned char *t;
+            nmzp_mw_key(w, "required_tokens");
+            nmzp_mw_arr(w);
+            for (q = 0; (t = nmz_bpe_required_token(b, q, &tl)) != NULL; q++) nmzp_mw_bin(w, t, tl);
+            nmzp_mw_end_arr(w);
+            nmzp_mw_key(w, "removed_tokens");
+            nmzp_mw_arr(w);
+            for (q = 0; (t = nmz_bpe_removed_token(b, q, &tl)) != NULL; q++) nmzp_mw_bin(w, t, tl);
+            nmzp_mw_end_arr(w);
+        }
+    } else {
+        nmzp_mw_knil(w, "target");
+        nmzp_mw_knil(w, "source");
+    }
+    if (vocab_editable(proj, name, net, &why)) {
+        nmzp_mw_kbool(w, "editable", 0);
+        nmzp_mw_kstr(w, "why_not", api_error_text(&why));
+    } else {
+        nmzp_mw_kbool(w, "editable", 1);
+    }
+    api_error_clear(&why);
+    nmzp_mw_key(w, "items");
+    nmzp_mw_arr(w);
+    for (id = from; id < total && id - from < limit; id++) unit_item(w, net, (int)id, 1, 0);
+    nmzp_mw_end_arr(w);
+    if (id < total) {
+        char next[24];
+        snprintf(next, sizeof next, "%" PRId64, id);
+        nmzp_mw_kstr(w, "next", next);
+    } else {
+        nmzp_mw_knil(w, "next");
+    }
+    api_size(w, "total", total);
+    nmzp_mw_end_map(w);
+    r = 0;
+out:
+    nmz_net_free(net);
+    return r;
+}
+
+/* the ids of "tokens" (each a str or bin: its bytes, or as the views label it) and "ids" (ints), in that order */
+static int vocab_ids(const request *rq, const nmz_net *net, int **ids, int *n, api_error *e) {
+    const nmzp_val *t = nmzp_get(rq->args, "tokens"), *iv = nmzp_get(rq->args, "ids");
+    size_t k, cap;
+    int total = nmz_net_unit_count(net);
+    *ids = NULL;
+    *n = 0;
+    if ((!nmzp_is_nil(t) && t->type != NMZP_ARRAY) || (!nmzp_is_nil(iv) && iv->type != NMZP_ARRAY))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"tokens\" is an array of str or bin and \"ids\" an array of ints");
+    cap = (nmzp_is_nil(t) ? 0 : t->n) + (nmzp_is_nil(iv) ? 0 : iv->n);
+    if (!cap) return api_fail(e, NMZP_E_BAD_REQUEST, "\"tokens\" or \"ids\": the tokens to remove");
+    if (cap > (size_t)INT_MAX || !(*ids = malloc(cap * sizeof **ids))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    for (k = 0; !nmzp_is_nil(t) && k < t->n; k++) {
+        const nmzp_val *x = t->items[k];
+        char *z;
+        int id;
+        if (x->type != NMZP_STR && x->type != NMZP_BIN) {
+            free(*ids), *ids = NULL;
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"tokens\" is an array of str or bin");
+        }
+        if (!(z = malloc(x->len + 1))) {
+            free(*ids), *ids = NULL;
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        }
+        memcpy(z, x->s, x->len);
+        z[x->len] = '\0';
+        id = strlen(z) == x->len ? nmz_net_unit_find(net, z) : -1;
+        if (id < 0) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "the vocabulary has no token '%s'", z);
+            free(z);
+            free(*ids), *ids = NULL;
+            return -1;
+        }
+        free(z);
+        (*ids)[(*n)++] = id;
+    }
+    for (k = 0; !nmzp_is_nil(iv) && k < iv->n; k++) {
+        long long v;
+        if (!nmzp_int(iv->items[k], &v)) {
+            free(*ids), *ids = NULL;
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is an array of ints");
+        }
+        if (v < 0 || v >= total) {
+            free(*ids), *ids = NULL;
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the vocabulary has no token of id %lld (its ids are 0 to %d)", v,
+                            total - 1);
+        }
+        (*ids)[(*n)++] = (int)v;
+    }
+    return 0;
+}
+
+static int vocab_lib_fail(api_error *e, nmz_status s) { /* the library's sentence, as it wrote it */
+    int code = s == NMZ_ERR_NOMEM ? NMZP_E_OUT_OF_MEMORY
+               : s == NMZ_ERR_STATE ? NMZP_E_CONFLICT
+               : s == NMZ_ERR_IO    ? NMZP_E_NOT_FOUND
+                                    : NMZP_E_INVALID_ARGUMENT;
+    return api_fail(e, code, "%s", nmz_last_error());
+}
+
+static int asked_of(const int *ids, int n, int id) {
+    int k;
+    for (k = 0; k < n; k++)
+        if (ids[k] == id) return 1;
+    return 0;
+}
+
+/* models.vocab_remove: "name", "tokens" and/or "ids", "dry_run" (bool: what would go, nothing changed), "version"
+ * (int: refused when the model is no longer that version, so a yes to a dry run's list removes what it listed) */
+static int op_vocab_remove(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[NAME_N], storage[8], claim[48] = "";
+    const char *name;
+    int64_t version = 0;
+    long long want = -1;
+    int dry = 0, *ids = NULL, n = 0, *going = NULL, n_going = 0, *added = NULL, n_added = 0, r = -1, k, target = 0;
+    nmz_net *net = NULL;
+    nmz_model_env env;
+    nmz_bpe_recipe rc;
+    nmz_status s;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
+        flag_arg(rq, "dry_run", &dry, e))
+        return -1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "version")) && (!nmzp_get_int(rq->args, "version", &want) || want < 1))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"version\" is an int of at least 1");
+    if (store_model_file(proj, name, path, sizeof path, &version, storage, e)) return -1;
+    if (want > 0 && want != version)
+        return api_fail(e, NMZP_E_CONFLICT, "the model '%s' is at version %" PRId64 " now, not %lld: look at what would be "
+                        "removed again", name, version, want);
+    if (!dry && change_begin(proj, name, "vocab", claim, e)) return -1;
+    if (dry ? work_load_structure(path, &net, e) : work_load(path, &net, e)) goto out;
+    if (vocab_editable(proj, name, net, e) || vocab_ids(rq, net, &ids, &n, e)) goto out;
+    if (nmz_bpe_get_recipe(nmz_net_tokenizer(net), &rc)) target = rc.size;
+    work_data_env(&env);
+    if ((s = nmz_net_vocab_remove_check(net, ids, n, &env, &going, &n_going)) != NMZ_OK) {
+        vocab_lib_fail(e, s);
+        goto out;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kbool(w, "dry_run", dry);
+    nmzp_mw_key(w, dry ? "remove" : "removed"); /* (their ids before the removal) */
+    nmzp_mw_arr(w);
+    for (k = 0; k < n_going; k++) unit_item(w, net, going[k], 0, asked_of(ids, n, going[k]));
+    nmzp_mw_end_arr(w);
+    nmzp_mw_kint(w, "count", n_going);
+    nmzp_mw_kint(w, "target", target);
+    if (dry) {
+        nmzp_mw_kint(w, "size", nmz_net_unit_count(net));
+        nmzp_mw_kint(w, "version", version);
+        nmzp_mw_end_map(w);
+        r = 0;
+        goto out;
+    }
+    if ((s = nmz_net_vocab_remove(net, ids, n, &env, &added, &n_added)) != NMZ_OK) {
+        nmzp_mw_end_map(w);
+        vocab_lib_fail(e, s);
+        goto out;
+    }
+    nmzp_mw_key(w, "added"); /* (ids of the new tokenizer) */
+    nmzp_mw_arr(w);
+    for (k = 0; k < n_added; k++) unit_item(w, net, added[k], 0, 0);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_kint(w, "size", nmz_net_unit_count(net));
+    if (store_put_model(proj, name, &rq->u, storage, net, 1, claim, NULL, NULL, e)) {
+        nmzp_mw_end_map(w);
+        goto out;
+    }
+    nmzp_mw_key(w, "model");
+    if (store_model_json(proj, name, 1, w, e)) {
+        nmzp_mw_end_map(w);
+        goto out;
+    }
+    nmzp_mw_end_map(w);
+    log_line(LOG_INFO, "model", "project=%s model=%s message=%s removed=%d added=%d user=%s", proj, log_quote(name),
+             log_quote("tokens removed"), n_going, n_added, log_quote(rq->u.name));
+    r = 0;
+out:
+    if (claim[0]) store_model_unclaim(proj, name, claim);
+    nmz_net_free(net);
+    free(ids);
+    free(going);
+    free(added);
+    return r;
+}
+
 static const struct op {
     const char *name;
     unsigned perm;
@@ -3165,6 +3594,9 @@ static const struct op {
              {"models.reinit", PERM_TRAIN, OP_CHANGES, op_reinit, NULL},
              {"models.grow", PERM_TRAIN, OP_CHANGES, op_grow_model, NULL},
              {"models.set", PERM_TRAIN, OP_CHANGES, op_set, NULL},
+             {"models.tokenize", PERM_READ, 0, op_tokenize, NULL},
+             {"models.vocab", PERM_READ, 0, op_vocab, NULL},
+             {"models.vocab_remove", PERM_TRAIN, OP_CHANGES, op_vocab_remove, NULL},
              {"datasets.upload", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_upload_dataset, NULL},
              {"datasets.upload_offset", PERM_TRAIN, 0, op_upload_offset, NULL},
              {"models.import_offset", PERM_TRAIN, 0, op_import_offset, NULL},
@@ -3199,6 +3631,8 @@ static const struct op {
              {"batches.status", PERM_READ, 0, op_batch_status, NULL},
              {"batches.cancel", PERM_TRAIN, OP_CHANGES, op_batch_cancel, NULL},
              {"batches.delete", PERM_TRAIN, OP_CHANGES, op_batch_delete, NULL},
+             {"batches.pause", PERM_TRAIN, OP_CHANGES, op_batch_pause, NULL},
+             {"batches.resume", PERM_TRAIN, OP_CHANGES, op_batch_resume, NULL},
              {"users.list", PERM_READ, 0, op_users_list, NULL},
              {"users.describe", PERM_READ, 0, op_users_describe, NULL},
              {"users.create", PERM_READ, OP_CHANGES, op_users_create, NULL},
@@ -3211,6 +3645,7 @@ static const struct op {
              {"projects.describe", PERM_READ, 0, op_projects_describe, NULL},
              {"projects.create", PERM_TRAIN, OP_CHANGES, op_projects_create, NULL},
              {"projects.delete", PERM_TRAIN, OP_CHANGES, op_projects_delete, NULL},
+             {"projects.set", PERM_TRAIN, OP_CHANGES, op_projects_set, NULL},
              {"projects.grant", PERM_TRAIN, OP_CHANGES, op_projects_grant, NULL},
              {"projects.revoke", PERM_TRAIN, OP_CHANGES, op_projects_revoke, NULL},
              {"settings.show", PERM_READ, 0, op_settings_show, NULL},
@@ -3234,20 +3669,44 @@ unsigned api_permission(const char *op) {
     return o ? o->perm : PERM_ADMIN;
 }
 
-/* (round 5e: payload-limits) an answer within what the client reads in one payload (its HELLO's max_values and
- * max_depth, else 262144 and 32): counted only when it could be past them (a value takes a byte at least) */
-static int payload_check(request *rq, const nmzp_buf *out, api_error *e) {
-    uint64_t mv, nv = 0;
-    int64_t md, nd = 0;
-    conn_payload_limits(rq->conn, &mv, &md);
-    if (out->len <= mv && out->len <= (uint64_t)md) return 0;
-    if (nmzp_payload_within(out->data, out->len, mv, md, &nv, &nd) != 0) return 0;
-    if (nd > md)
-        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the answer nests deeper than the %lld levels this client reads in "
-                        "one payload (its HELLO did not say it reads more)", (long long)md);
-    return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the answer holds more than the %llu values this client reads in one "
-                    "payload (its HELLO did not say it reads more): ask for less (a smaller page: \"limit\")",
-                    (unsigned long long)mv);
+static int send_cb(void *cn, int type, int flags, uint32_t id, const void *p, size_t n) {
+    return conn_send(cn, type, flags, id, p, n);
+}
+
+/* (round 5e: payload-limits; round 6a: split-messages) a structured frame within what the client reads in one payload
+ * (its HELLO's max_values and max_depth, else 262144 and 32) and one frame; past them, split for a client that joins
+ * split messages (§8.3: bounded by memory only), an answer larger than a frame as a stream for an older client with
+ * max_message, else refused */
+int api_send_message(void *cn, int type, int flags, uint32_t id, const char *op, const void *p, size_t n,
+                     const volatile int *abort, api_error *e) {
+    uint64_t mv;
+    int64_t md;
+    int ns, r;
+    conn_payload_limits(cn, &mv, &md);
+    ns = nmzp_needs_split(p, n, conn_max_out(cn), mv, md);
+    if (ns == 0) return conn_send(cn, type, flags, id, p, n) ? -1 : 0;
+    if (ns == 2)
+        return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE, "the answer nests deeper than the %lld levels this program reads",
+                        (long long)md), 1;
+    if (ns < 0) return api_fail(e, NMZP_E_INTERNAL, "the answer could not be written whole"), 1;
+    if (!conn_split(cn)) {
+        if (nmzp_needs_split(p, n, 0, mv, md) == 1)
+            return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
+                            "the answer holds more than the %llu values this program reads at once: ask for fewer "
+                            "items at a time, or use a newer program, which takes it in parts",
+                            (unsigned long long)mv), 1;
+        if (type != NMZP_RESPONSE || (flags & NMZP_MORE) || n > conn_max_message_out(cn))
+            return api_fail(e, NMZP_E_PAYLOAD_TOO_LARGE,
+                            "the answer (%llu bytes) is larger than this program takes (%llu bytes): ask for less",
+                            (unsigned long long)n,
+                            (unsigned long long)(type == NMZP_RESPONSE && !(flags & NMZP_MORE) &&
+                                                         conn_max_message_out(cn)
+                                                     ? conn_max_message_out(cn)
+                                                     : conn_max_out(cn))), 1;
+    }
+    r = nmzp_send_split(send_cb, cn, type, id, (flags & NMZP_MORE) != 0, op, p, n, conn_max_out(cn), abort);
+    if (r == 1) return api_fail(e, NMZP_E_CANCELLED, "the request was aborted"), 2;
+    return r < 0 ? -1 : 0;
 }
 
 void api_run(request *rq) {
@@ -3278,29 +3737,11 @@ void api_run(request *rq) {
         if (rq->abort) api_fail(&e, NMZP_E_CANCELLED, "the request was aborted");
         else if (nmzp_mw_done(&w)) api_fail(&e, NMZP_E_INTERNAL, "the answer could not be written (out of memory?)");
         else if (size_check(rq, &e)) ; /* a size past 2^31-1 for a client that cuts it (§4.5): e says so */
-        else if (payload_check(rq, &out, &e)) ; /* (round 5e) more than the client reads in one payload */
-        else if (out.len > conn_max_out(rq->conn) && out.len > conn_max_message_out(rq->conn))
-            api_fail(&e, NMZP_E_PAYLOAD_TOO_LARGE,
-                     "the answer (%llu bytes) is over the client's limit (%llu bytes%s): ask for less",
-                     (unsigned long long)out.len,
-                     (unsigned long long)(conn_max_message_out(rq->conn) ? conn_max_message_out(rq->conn)
-                                                                         : conn_max_out(rq->conn)),
-                     conn_max_message_out(rq->conn) ? "" : "; it takes no answer as a stream");
-        else if (out.len > conn_max_out(rq->conn)) { /* as a stream of its map (§8.3) */
-            nmzp_buf head;
-            nmzp_mw hw;
-            nmzp_buf_init(&head);
-            nmzp_mw_init(&hw, &head);
-            nmzp_mw_map(&hw);
-            nmzp_mw_kint(&hw, "response_size", (long long)out.len);
-            nmzp_mw_end_map(&hw);
-            r = send_stream(rq, &head, out.data, out.len, &e);
-            nmzp_buf_free(&head);
+        else {
+            /* one frame, or (round 6a) split past the client's limits; an older client's refusal (round 5e) */
+            r = api_send_message(rq->conn, NMZP_RESPONSE, 0, rq->id, NULL, out.data, out.len, &rq->abort, &e);
             if (r < 0) gone = 1;
             else if (r == 0) done = 1;
-        } else {
-            if (conn_send(rq->conn, NMZP_RESPONSE, 0, rq->id, out.data, out.len)) gone = 1;
-            done = 1;
         }
     } else if (!e.code) {
         api_fail(&e, NMZP_E_INTERNAL, "the operation failed without saying why");

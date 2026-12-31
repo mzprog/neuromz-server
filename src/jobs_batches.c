@@ -12,7 +12,7 @@
 
 static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     job *j;
-    int64_t counts[N_STATES] = {0}, njobs = 0, unknown = 0;
+    int64_t counts[N_STATES] = {0}, njobs = 0, unknown = 0, paused = 0;
     long long done = 0, total = 0; /* epochs x batches of big jobs */
     int i;
     const char *state;
@@ -21,6 +21,7 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
         if (strcmp(j->batch_id, b->id)) continue;
         njobs++;
         counts[j->state]++;
+        if (WAITING(j) && j->paused) paused++;
         done += j->batches_done;
         t = steps_total(j);
         if (j->state == J_SUCCEEDED && t < j->batches_done) t = j->batches_done;
@@ -51,6 +52,7 @@ static void batch_object(const batch *b, nmzp_mw *w) { /* lock held */
     api_size(w, "done", done);
     api_size(w, "total", total);
     nmzp_mw_kint(w, "total_unknown", unknown); /* jobs that have not started: their batches are not known yet */
+    nmzp_mw_kint(w, "paused", paused); /* (round 6a: batch-pause) its waiting jobs held back (a user's or the server's) */
     nmzp_mw_kstr(w, "unit", "batches");
     nmzp_mw_end_map(w);
 }
@@ -151,6 +153,61 @@ int jobs_batch_cancel(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     plat_cond_broadcast(&g_work);
     plat_unlock(&g_mu);
     log_line(LOG_INFO, "batch", "id=%s cancelled=%d user=%s", id, n, log_quote(u->name));
+    return 0;
+}
+
+/* (round 6a: batch-pause) batches.pause: every waiting job of the batch is paused, as jobs.pause pauses one: the one
+ * running finishes, and nothing more of it starts (a plan stops after its current stage). batches.resume: the jobs a
+ * user paused start again; one the server paused (it failed, or did not fit in memory) is left for its own resume,
+ * which runs it again. Into w: {"batch": the batch, "paused" | "resumed": [ids]} */
+int jobs_batch_pause(const char *id, int pause, const user *u, nmzp_mw *w, api_error *e) {
+    batch *b;
+    job *j;
+    int n = 0, server_paused = 0, waiting = 0;
+    plat_lock(&g_mu);
+    b = find_batch(id);
+    if (!b || accounts_role(b->project, u) < ROLE_READER) {
+        plat_unlock(&g_mu);
+        return api_fail(e, NMZP_E_NOT_FOUND, "no batch %s", id);
+    }
+    for (j = g_jobs; j; j = j->next) {
+        if (strcmp(j->batch_id, id) || !WAITING(j) || !may_manage(j, u)) continue;
+        waiting++;
+        if (pause ? j->paused : !j->paused) continue;
+        if (!pause && j->refused) {
+            server_paused++;
+            continue;
+        }
+        n++;
+    }
+    if (!n) {
+        plat_unlock(&g_mu);
+        if (!waiting) return api_fail(e, NMZP_E_CONFLICT, "nothing of the batch %s is waiting to start, so there is nothing to %s", id, pause ? "pause" : "resume");
+        if (pause) return api_fail(e, NMZP_E_CONFLICT, "every waiting job of the batch %s is paused already", id);
+        if (server_paused)
+            return api_fail(e, NMZP_E_CONFLICT, "the batch %s has no job you paused: the server paused %d of its jobs (a "
+                            "failure or too little memory), and resuming each of those runs it again", id, server_paused);
+        return api_fail(e, NMZP_E_CONFLICT, "no job of the batch %s is paused", id);
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, pause ? "paused" : "resumed");
+    nmzp_mw_arr(w);
+    for (j = g_jobs; j; j = j->next) {
+        if (strcmp(j->batch_id, id) || !WAITING(j) || !may_manage(j, u)) continue;
+        if (pause ? j->paused : !j->paused || j->refused) continue;
+        j->paused = pause;
+        if (pause) job_text(&j->waiting, "paused with its batch (resuming the batch lets it start)");
+        else job_text(&j->waiting, NULL);
+        push_state(j, "state");
+        nmzp_mw_str(w, j->id);
+    }
+    nmzp_mw_end_arr(w);
+    nmzp_mw_key(w, "batch");
+    batch_object(b, w);
+    nmzp_mw_end_map(w);
+    plat_cond_broadcast(&g_work);
+    plat_unlock(&g_mu);
+    log_line(LOG_INFO, "batch", "id=%s %s=%d user=%s", id, pause ? "paused" : "resumed", n, log_quote(u->name));
     return 0;
 }
 
@@ -439,7 +496,8 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
         return 1;
     }
     plat_unlock(&g_mu);
-    if (nmzp_mw_done(&w) || s->send(s->user, NMZP_RESPONSE, NMZP_MORE, head.data, head.len)) r = -1;
+    if (nmzp_mw_done(&w)) r = -1;
+    else if ((r = s->send(s->user, NMZP_RESPONSE, NMZP_MORE, head.data, head.len)) > 0) r = 4; /* refused: e says */
     nmzp_buf_free(&head);
     last_send = nmzp_clock();
     plat_lock(&g_mu);
@@ -459,7 +517,8 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
             bad = event_payload(&b, j->ev[sent].type, j->ev[sent].id, j->ev[sent].data, j->ev[sent].n);
             sent++;
             plat_unlock(&g_mu);
-            if (bad || s->send(s->user, NMZP_EVENT, last ? 0 : NMZP_MORE, b.data, b.len)) r = -1;
+            if (bad) r = -1;
+            else if ((r = s->send(s->user, NMZP_EVENT, last ? 0 : NMZP_MORE, b.data, b.len)) > 0) r = 4;
             last_send = nmzp_clock();
             plat_lock(&g_mu);
             if (last) break; /* the subscription's last frame went out */
@@ -481,7 +540,8 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
             sent_seq = j->batch_seq;
             last_batch = now;
             plat_unlock(&g_mu);
-            if (bad || s->send(s->user, NMZP_EVENT, NMZP_MORE, b.data, b.len)) r = -1;
+            if (bad) r = -1;
+            else if ((r = s->send(s->user, NMZP_EVENT, NMZP_MORE, b.data, b.len)) > 0) r = 4;
             last_send = nmzp_clock();
             plat_lock(&g_mu);
             continue;
@@ -507,7 +567,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
     if (r == 2) {
         snprintf(e->job, sizeof e->job, "%.23s", id);
         if (g_stopping) api_fail(e, NMZP_E_SHUTTING_DOWN, "the server is stopping: job %s continues after the restart", id);
-        else api_fail(e, NMZP_E_SHUTTING_DOWN, "job %s was interrupted by a restart: jobs.retry runs it again", id);
+        else api_fail(e, NMZP_E_SHUTTING_DOWN, "job %s was interrupted by a restart: retrying it runs it again", id);
         return 1;
     }
     if (r == 3) { /* the subscription ends with the refusal (§4.5) */
@@ -516,6 +576,7 @@ int jobs_subscribe(const char *id, long long after, const user *u, sub_sink *s, 
         api_size_note_free(&wide);
         return 1;
     }
+    if (r == 4) return 1; /* (round 6a) a frame past the client's limits for a client that does not split: e says */
     if (r == 1) api_fail(e, NMZP_E_CANCELLED, "unsubscribed");
     return r;
 }

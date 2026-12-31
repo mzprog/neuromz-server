@@ -693,6 +693,18 @@ int jobs_submit_plan(const char *project, const nmzp_val *req, const user *u, nm
         nmzp_mw_kint(w, "k", k + 1);
         nmzp_mw_kstr(w, "job", ids[k]);
         nmzp_mw_kstr(w, "label", names[k][0] ? names[k] : NULL);
+        if (names[k][0]) { /* (round 6a) the version it saves, whole: MODEL@LABEL (the copy's, with output_model) */
+            const char *mm = into ? into : model;
+            size_t ml = strlen(mm), ll = strlen(names[k]);
+            char *ver = malloc(ml + ll + 2);
+            if (ver) {
+                memcpy(ver, mm, ml);
+                ver[ml] = '@';
+                memcpy(ver + ml + 1, names[k], ll + 1);
+                nmzp_mw_kstr(w, "version", ver);
+                free(ver);
+            }
+        }
         nmzp_mw_key(w, "datasets");
         nmzp_mw_arr(w);
         for (p = 0; p < pl.n; p++)

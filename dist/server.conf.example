@@ -335,6 +335,12 @@ split_rows = 10000
 # default (state): jobs
 # dir =
 
+# The rows a training job's collapse checks (dead units, a constant output, huge values) look at,
+# after its first epoch and every tenth of the run: at most a mini-batch. A job's own health_rows
+# overrides it.
+# 1 or more
+health_rows = 256
+
 # The texts a training job with --sample keeps (one after each epoch, or each stage), the newest:
 # they are in its record and in jobs.status. 0 = every one.
 # 0 or more
@@ -354,7 +360,7 @@ stop_wait_s = 10
 
 # After a restart, queue a job that was running again by itself when that is safe (its model
 # and data unchanged since it started: the result is the one it would have had). Otherwise
-# it is interrupted, and `jobs.retry` runs it again.
+# it is interrupted, and retrying it (`jobs retry`) runs it again.
 resume_interrupted = true
 
 # GPU time each user and each project may use per day (UTC), in minutes; 0 = no budget. Over

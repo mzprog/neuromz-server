@@ -119,6 +119,40 @@ speaks has its own number (protocol 1,
   `payload-limits`). An answer stays within what the client's HELLO says it
   reads, the old 262144 values and depth 32 when it says nothing.
 
+- (round 6a) Messages past the limits are split (capability `split-messages`,
+  PROTOCOL §8.4): to a client whose HELLO says `split`, a request, answer or
+  event larger than the other side's payload limits goes as a head, DATA
+  frames and an END with its size and SHA-256, and is joined on the other
+  side. `jobs.list` of a job that holds more than a payload no longer fails.
+  The joined message is bounded only by the memory check and `max_depth`. A
+  client without `split` (round 4a and older) gets `payload_too_large` as
+  before.
+- (round 6a) `models.tokenize` (capability `tokenize`): how the model's
+  tokenizer cuts a text, each token's id, bytes and label, and the count.
+- (round 6a) The vocabulary's review (capability `vocab-review`):
+  `models.vocab` lists a model's tokens by pages (its id, text, parts,
+  whether required or special, the rules and the dataset it was learned
+  from, and whether it can still change), and `models.vocab_remove` removes
+  tokens (with those built on them), fills the places with the next merges
+  from the same data and saves a new version; `dry_run` lists what would go.
+  It is refused, saying why, for a model that has trained.
+- (round 6a) `models.list` and `models.describe` give each model's `kind`, and
+  a text sequence model's `context` (capability `model-summary`). Models of
+  an older store are described again in the background at start.
+- (round 6a) `batches.pause` and `batches.resume` (capability `batch-pause`):
+  a plan pauses after its running stage and waits until resumed; a batch
+  gives its `paused` count. A plan's items give their whole `version`
+  (`model@stage1`).
+- (round 6a) Projects give their use by kind (`usage_detail`: models,
+  datasets, the rest), `last_used` and a `description`, set by
+  `projects.create` or `projects.set` (capability `project-info`).
+- (round 6a) A job that validates on several datasets gives each one's loss
+  and accuracy (`val_losses`, `val_accuracies`) in its epoch events, progress,
+  result, history and record (capability `val-per-file`).
+- (round 6a) Fixed counts are options (capability `count-options`): predict's
+  `top` (10), test's `confusion_max` (100), and a training job's
+  `health_rows`, with `[jobs] health_rows` (256) as its default.
+
 ### Changed
 
 - (round 5e) `[limits] max_page` may be less than 1000, and the server starts
@@ -248,7 +282,29 @@ speaks has its own number (protocol 1,
   `shutdown_wait_s` and `stop_wait_s` are made longer (a drop-in from
   `systemctl edit`).
 
+- (round 6a) Error messages are plain sentences: no error names, op names or
+  PROTOCOL references (bad_request still names the request's keys).
+
 ### Fixed
+
+- (round 6a) A BPE model's `--sample` broke `jobs.list` as a whole: a text
+  that stops inside a character (the model's tokens are bytes) went out as a
+  str that is not UTF-8, and a client refused the whole answer, the job's
+  sample events and its progress. Every str the server sends is valid UTF-8
+  now (the protocol's writer puts U+FFFD for each bad sequence), and so are
+  its records, events, logs and models' descriptions; the records, events,
+  results and descriptions an older server kept with bad bytes are read and
+  sent repaired.
+
+- (round 6a) Scheduling grew with the queue: each worker's pass asked, of
+  every queued job, which earlier job on its model it waits for, by a pass
+  over every job (n^2 under the jobs' lock, which held back the submits),
+  and so did `jobs.list` for each job's `after`. With 2000 queued jobs a
+  submit took 75 ms (Release) and up to 600 ms (sanitizer build), and the
+  queue took minutes to start. Now each pass works that out for every job at
+  once (sorted, n log n), reads each user's and project's running jobs once,
+  and takes the held jobs oldest first from one sort (the reasons stay the
+  same): a submit takes about 7 ms whatever the queue holds.
 
 - (round 5e) A fresh start hung: the links' backfill took the jobs' lock
   that the start held (a build of this round only).

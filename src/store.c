@@ -51,6 +51,7 @@ typedef struct mrec {
     size_t desc_n, desc_short_n;
     int wonly; /* (round 5e: weights-only-versions) its file holds its weights only, no optimizer state (0: not known) */
     int strip_failed; /* (round 5e) its strip failed: not tried again before a restart */
+    int no_kind; /* (round 6a: model-summary) its description is an older store's, without "kind": described again */
     struct mrec *next;
 } mrec;
 
@@ -313,6 +314,34 @@ long long store_project_usage(const char *project) {
     store_use u;
     store_use_of(project, NULL, &u, NULL);
     return store_use_total(&u);
+}
+
+/* (round 6a: project-info) its use by kind, and when it was last used: the latest time a model or dataset of it was
+ * made, changed or read, or a job of it was submitted, started or finished (0: never) */
+long long store_project_info(const char *project, store_use *u) {
+    mrec *m;
+    drec *d;
+    long long last = 0;
+    store_use_of(project, NULL, u, NULL);
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next) {
+        if (strcmp(m->project, project)) continue;
+        if (m->created > last) last = m->created;
+        if (m->updated > last) last = m->updated;
+        if (m->last_used > last) last = m->last_used;
+    }
+    for (d = g_sets; d; d = d->next) {
+        if (strcmp(d->project, project)) continue;
+        if (d->created > last) last = d->created;
+        if (d->last_used > last) last = d->last_used;
+        if (d->trained > last) last = d->trained;
+    }
+    plat_unlock(&g_mu);
+    {
+        long long j = jobs_project_last(project);
+        if (j > last) last = j;
+    }
+    return last;
 }
 
 long long store_owner_usage(const char *owner) {
@@ -750,6 +779,8 @@ static void load_model_meta(const char *file, void *ud) {
     m->last_used = nmzp_json_get_num(j, "last_used", &d) ? (long long)d : m->updated;
     m->desc = unhex(nmzp_json_get_str(j, "desc_mp"), &m->desc_n);
     m->desc_short = unhex(nmzp_json_get_str(j, "desc_short_mp"), &m->desc_short_n);
+    if (m->desc) mp_repair(&m->desc, &m->desc_n); /* (round 6a: text not UTF-8, kept before it was repaired) */
+    if (m->desc_short) mp_repair(&m->desc_short, &m->desc_short_n);
     {
         double fs = -1, fst = 0;
         model_path(m, nmz, sizeof nmz);
@@ -759,6 +790,11 @@ static void load_model_meta(const char *file, void *ud) {
             repair_meta(m, nmz);
     }
     nmzp_json_free(j);
+    if (m->desc_short) { /* (round 6a) an older store's description, without the kind: described again, after start */
+        nmzp_val *v = nmzp_decode_ex(m->desc_short, m->desc_short_n, 0, 0, NULL, 0);
+        m->no_kind = v && !nmzp_get(v, "kind");
+        nmzp_val_free(v);
+    }
     if (m->size >= 0 && (!m->desc || !m->desc_short)) { /* an older store: described afresh, once */
         if (!describe_file(nmz, m)) {
             write_model_meta(m);
@@ -915,6 +951,55 @@ static void load_project(const char *project, void *ud) {
     }
 }
 
+/* (round 6a: model-summary) the descriptions of an older store, which say no kind nor context, made again from their
+ * files, one at a time after the start (a file is read whole: a big store takes a while, and the server answers
+ * meanwhile; such a model lists without them until its turn) */
+static plat_thread g_redescribe;
+static volatile int g_redescribe_stop, g_redescribe_on;
+
+static void redescribe_thread(void *arg) {
+    (void)arg;
+    while (!g_redescribe_stop) {
+        mrec *m;
+        char path[CFG_PATH], project[NAME_N], name[NAME_N];
+        unsigned char *desc = NULL, *desc_short = NULL;
+        size_t dn = 0, dsn = 0;
+        long long wseq;
+        nmz_net *net = NULL;
+        api_error e = {0};
+        plat_lock(&g_mu);
+        for (m = g_models; m && !(m->no_kind && m->size >= 0); m = m->next) {
+        }
+        if (m) {
+            snprintf(project, sizeof project, "%s", m->project);
+            snprintf(name, sizeof name, "%s", m->name);
+            model_path(m, path, sizeof path);
+            wseq = m->wseq;
+            m->no_kind = 0; /* (tried once) */
+        }
+        plat_unlock(&g_mu);
+        if (!m) break;
+        if (!work_load_structure(path, &net, &e)) {
+            desc = members_of(net, 1, &dn);
+            desc_short = members_of(net, 0, &dsn);
+        }
+        api_error_clear(&e);
+        nmz_net_free(net);
+        plat_lock(&g_mu);
+        if (desc && desc_short && (m = find_model(project, name)) && m->wseq == wseq) { /* (not written since) */
+            free(m->desc);
+            free(m->desc_short);
+            m->desc = desc, m->desc_n = dn;
+            m->desc_short = desc_short, m->desc_short_n = dsn;
+            desc = desc_short = NULL;
+            write_model_meta(m);
+        }
+        plat_unlock(&g_mu);
+        free(desc);
+        free(desc_short);
+    }
+}
+
 int store_init(char *err, size_t errn) {
     int nm = 0, nd = 0;
     mrec *m;
@@ -935,10 +1020,25 @@ int store_init(char *err, size_t errn) {
     for (d = g_sets; d; d = d->next) nd++;
     log_line(LOG_INFO, "store", "models=%d datasets=%d models_dir=%s datasets_dir=%s", nm, nd,
              log_quote(g_srv.cfg.models_dir), log_quote(g_srv.cfg.datasets_dir));
+    {
+        int old = 0;
+        for (m = g_models; m; m = m->next) old += m->no_kind;
+        if (old) {
+            log_line(LOG_INFO, "store", "models=%d message=%s", old,
+                     log_quote("described again in the background: their kind and context"));
+            g_redescribe_stop = 0;
+            g_redescribe_on = !plat_thread_start(&g_redescribe, redescribe_thread, NULL);
+        }
+    }
     return 0;
 }
 
 void store_shutdown(void) { /* client models stay (with their metadata): their retention decides */
+    if (g_redescribe_on) { /* (it stops after the model it reads) */
+        g_redescribe_stop = 1;
+        plat_thread_join(&g_redescribe);
+        g_redescribe_on = 0;
+    }
     plat_lock(&g_mu);
     while (g_models) {
         mrec *m = g_models;
@@ -1051,6 +1151,21 @@ int store_model_stage_max(const char *project, const char *model) {
     }
     plat_unlock(&g_mu);
     return best;
+}
+
+/* (round 6a) the saved versions of a model (NAME@LABEL, a checkpoint too); one: the first's name */
+int store_model_versions(const char *project, const char *model, char *one, size_t n) {
+    mrec *m;
+    size_t len = strlen(model);
+    int count = 0;
+    plat_lock(&g_mu);
+    for (m = g_models; m; m = m->next)
+        if (!strcmp(m->project, project) && !strncmp(m->name, model, len) && m->name[len] == '@') {
+            if (!count && one && n) snprintf(one, n, "%s", m->name);
+            count++;
+        }
+    plat_unlock(&g_mu);
+    return count;
 }
 
 int store_model_exists(const char *project, const char *name) {
@@ -1202,7 +1317,7 @@ int store_name_check(const char *what, const char *s, api_error *e) {
     int room, fs;
     size_t n = strlen(s);
     char adds[120];
-    if (!chars_ok(s, model)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid %s name (PROTOCOL.md §1)", s, what);
+    if (!chars_ok(s, model)) return api_fail(e, NMZP_E_INVALID_NAME, "'%s' is not a valid %s name: a name has letters, digits, '.', '_' and '-', starts with a letter or digit, does not end with '.' and is not a device name such as con or nul", s, what);
     if (n <= (size_t)(room = store_name_room(kind))) return 0;
     if (kind == 'm' || kind == 'v') {
         const char *ext = kind == 'm' ? ROOM_MODEL : ROOM_VERSION;
@@ -2849,7 +2964,7 @@ int store_datasets_select(const char *project, const user *u, const char *const 
             int hits = 0;
             if (l == 1) {
                 r = api_fail(e, NMZP_E_INVALID_ARGUMENT, "a pattern is the start of a name and *: * alone would be "
-                             "every dataset of the project (datasets.truncate deletes them all)");
+                             "every dataset of the project (it would delete them all)");
                 break;
             }
             for (d = g_sets; d && !r; d = d->next) {

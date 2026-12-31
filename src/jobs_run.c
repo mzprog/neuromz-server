@@ -155,6 +155,12 @@ static int on_epoch(const nmz_epoch_info *info, void *ud) {
         num_or_null(&w, "psnr", info->psnr, 1);
         num_or_null(&w, "val_psnr", info->val_psnr, 1);
     }
+    if (info->n_val_parts > 0 && info->val_part_loss && info->val_part_accuracy) {
+        /* (round 6a: val-per-file) each validation dataset's, from the one pass, in the order of "validations" */
+        nums_or_null(&w, "val_losses", info->val_part_loss, info->n_val_parts);
+        nums_or_null(&w, "val_accuracies", info->val_part_accuracy, info->n_val_parts);
+        job_vparts(j, info->val_part_loss, info->val_part_accuracy, info->n_val_parts, info->improved || !j->vbest_loss);
+    }
     nmzp_mw_kfloat(&w, "learning_rate", info->learning_rate);
     /* (2.3.0: int64_t in the library) an event's ints are sizes to a client without wide_sizes (api_size_scan) */
     nmzp_mw_kint(&w, "clipped_batches", info->clipped_batches);
@@ -699,7 +705,7 @@ static void stopped_by_server(job *j) {
     snprintf(j->err_code, sizeof j->err_code, "shutting_down");
     job_text(&j->err_msg,
              "the server stopped while job %s ran: nothing was written; it runs again after the restart when that is "
-             "safe, or with jobs.retry",
+             "safe, or when it is retried",
              j->id);
     push_state(j, "state");
 }
@@ -1152,6 +1158,14 @@ void run_job(job *j) {
                 api_lib_fail(&e, cs, "joining the validation datasets");
                 bad = 1;
             }
+            if (!bad) { /* (round 6a: val-per-file) each one's rows: the pass reports each one's loss and accuracy */
+                free(j->vpart_rows);
+                if ((j->vpart_rows = malloc((size_t)j->n_vsets * sizeof *j->vpart_rows)) != NULL) {
+                    for (k2 = 0; k2 < j->n_vsets; k2++) j->vpart_rows[k2] = vp[k2]->n_samples;
+                    o.val_part_rows = j->vpart_rows;
+                    o.n_val_parts = j->n_vsets;
+                }
+            }
             for (k2 = 0; vp && k2 < j->n_vsets; k2++) work_dataset_free(vp[k2]);
             free(vp);
             if (bad) goto failed;
@@ -1254,7 +1268,12 @@ void run_job(job *j) {
     j->ckpt_at = j->batches_done; /* ... and checkpoint_batches */
     j->restarted = 0; /* it trains: its model's file is not its result (found again at the next restart) */
     j->run_ds = parts ? parts[0] : ds; /* the health checks' rows, as the program takes them */
-    j->health_rows = o.batch_size > 0 && o.batch_size < 256 ? o.batch_size : 256;
+    { /* (round 6a: count-options) the collapse checks' rows: the request's "health_rows", else [jobs] health_rows (it was
+       * 256, fixed), at most a mini-batch */
+        long long hr = g_srv.cfg.health_rows;
+        if (!nmzp_get_int(req, "health_rows", &hr) || hr < 1) hr = g_srv.cfg.health_rows;
+        j->health_rows = o.batch_size > 0 && o.batch_size < hr ? o.batch_size : (int64_t)hr;
+    }
     j->health_every = o.max_epochs >= 10 ? o.max_epochs / 10 : 1;
     j->warned = 0;
     plat_unlock(&g_mu);
