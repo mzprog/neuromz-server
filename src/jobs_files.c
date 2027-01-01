@@ -190,10 +190,12 @@ void job_extras(job *j, const nmzp_val *req) {
         }
     }
     { /* --sample (a training job's) */
-        const char *sm = req && !strcmp(j->type, "train") ? nmzp_get_str(req, "sample") : NULL;
+        const nmzp_val *sm = req && !strcmp(j->type, "train") ? nmzp_get(req, "sample") : NULL;
         long long sl = 0;
         free(j->sample_prime);
-        j->sample_prime = sm ? job_strdup(sm) : NULL;
+        /* (round 6c) its bytes whole, a 0x00 among them: it was cut there */
+        j->sample_prime = sm && sm->type == NMZP_STR ? job_memdup(sm->s, sm->len) : NULL;
+        j->sample_prime_n = j->sample_prime ? sm->len : 0;
         j->sample_length = req && nmzp_get_int(req, "sample_length", &sl) && sl > 0 ? sl : JOB_SAMPLE_LENGTH;
     }
 }

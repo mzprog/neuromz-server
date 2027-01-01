@@ -69,6 +69,7 @@ typedef struct job {
     /* --sample: a short text generated from the model after each epoch (each stage: at its end), the last [jobs]
      * kept_samples kept (2.3.0: config; it was 10, fixed) */
     char *sample_prime;
+    size_t sample_prime_n; /* (round 6c) its bytes: a 0x00 among them is one (a NUL after them) */
     int64_t sample_length; /* (2.3.0: any; it was at most 4000) */
     struct job_sample {
         int epoch;
@@ -222,6 +223,7 @@ batch *find_batch(const char *id);
 void free_job(job *j);
 void drop_samples(job *j);
 char *job_strdup(const char *s); /* malloc'd copy, NULL when out of memory */
+char *job_memdup(const void *p, size_t n); /* n bytes and a NUL after them, malloc'd; NULL when out of memory */
 /* (2.3.0) a job's texts (refused, config, err_msg, waiting) are whole, in memory of their own (they were fixed
  * arrays that cut them): JT(text) reads one ("" for NULL), job_text sets one (fmt NULL: none), freeing what it had
  * (after formatting: an argument may be the old text) */

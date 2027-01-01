@@ -336,7 +336,8 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         size_t k;
         nmzp_mw_key(w, "sample");
         nmzp_mw_map(w);
-        nmzp_mw_kstr(w, "prime", j->sample_prime);
+        nmzp_mw_key(w, "prime"); /* (round 6c) its bytes, a 0x00 one too */
+        nmzp_mw_strn(w, j->sample_prime, j->sample_prime_n);
         nmzp_mw_kint(w, "length", j->sample_length);
         nmzp_mw_key(w, "texts");
         nmzp_mw_arr(w);
@@ -512,6 +513,15 @@ char *job_strdup(const char *s) {
     size_t n = strlen(s) + 1;
     char *d = malloc(n);
     if (d) memcpy(d, s, n);
+    return d;
+}
+
+char *job_memdup(const void *p, size_t n) {
+    char *d = malloc(n + 1);
+    if (d) {
+        if (n) memcpy(d, p, n);
+        d[n] = '\0';
+    }
     return d;
 }
 
@@ -2105,7 +2115,7 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
             return api_fail(e, NMZP_E_BAD_REQUEST, "a stage's \"parts\" are the server's: the parts a plan cuts");
         /* (a training job's; an importance job's "sample" is its rows, read with its options). (2.3.0) Of any length:
          * the prime was at most 4000 bytes, and the sample 4000 characters */
-        if (train && !nmzp_is_nil(nmzp_get(req, "sample")) && (!sm || !*sm))
+        if (train && !nmzp_is_nil(nmzp_get(req, "sample")) && (!sm || !nmzp_get(req, "sample")->len))
             return api_fail(e, NMZP_E_BAD_REQUEST, "\"sample\" is the text a training job continues after each epoch "
                             "(one or more bytes)");
         if (train && nmzp_get(req, "sample_length") && (!sm || !nmzp_get_int(req, "sample_length", &sl) || sl < 1))

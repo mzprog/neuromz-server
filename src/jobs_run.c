@@ -98,6 +98,7 @@ static void make_sample(job *j, nmz_net *net, int epoch) {
     if (!j->sample_prime) return;
     g = nmz_net_gen_opts(net); /* the model's temperature and end */
     g.prime = j->sample_prime;
+    g.prime_n = j->sample_prime_n; /* (round 6c) whole, a 0x00 among its bytes */
     g.length = j->sample_length;
     g.seed = 1; /* the same draw each time: the texts differ by what the model learned */
     if ((s = nmz_net_generate_n(net, &g, &text, NULL, &len)) != NMZ_OK || !text) { /* (round 6b) its bytes */

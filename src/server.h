@@ -570,7 +570,12 @@ int work_gpu_release(size_t *freed, size_t *held, api_error *e);
 void work_gpu_remember_cc(int major, int minor); /* the compute capability, kept across releases */
 int work_gpu_state(nmzp_mw *w, nmz_device_info *snap);
 /* the inference operations: their members (without the device) into w, an open map */
+/* a unit's label as the views show it, and its raw bytes (*len, a 0x00 after them), malloc'd (NULL: no memory) */
+char *work_unit_label(const nmz_net *net, int id);
+unsigned char *work_unit_bytes(const nmz_net *net, int id, size_t *len);
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
+/* (round 6c, explore) models.stage_values: one pass, the asked units' Input, Z and A */
+int work_stage_values(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_test(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e);
 int work_generate_stream(nmz_net *net, const nmzp_val *req, int (*on_text)(void *, const char *, size_t), void *arg,

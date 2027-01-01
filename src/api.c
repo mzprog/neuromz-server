@@ -569,6 +569,8 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "count-options");  /* models.predict "top", models.test "confusion_max", jobs.train "health_rows" */
     /* (2.3.0's round 6b) */
     nmzp_mw_str(w, "predict-ids"); /* models.predict "ids", "special"; the answer's "ids", each unit's "bytes", "label" */
+    /* (2.3.0's round 6c) */
+    nmzp_mw_str(w, "explore"); /* models.stages, models.stage_weights, models.stage_values: the network explorer */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -1392,7 +1394,7 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
             cache_fields(w, &ref);
             /* (round 6b, predict-ids) the stored model's revision: a client building a text step by step sees the
              * model change between two steps */
-            if (fn == work_predict) nmzp_mw_kstr(w, "revision", rev);
+            if (fn == work_predict || fn == work_stage_values) nmzp_mw_kstr(w, "revision", rev);
             nmzp_mw_end_map(w);
             r = 0;
         }
@@ -1406,6 +1408,7 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
 }
 
 static int op_predict(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, work_predict, w, e); }
+static int op_stage_values(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, work_stage_values, w, e); }
 static int op_test(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, work_test, w, e); }
 static int op_generate(request *rq, nmzp_mw *w, api_error *e) { return infer(rq, work_generate, w, e); }
 
@@ -3165,39 +3168,14 @@ enum {
  * (capability vocab-review): the vocabulary listed, and tokens removed from a tokenizer `new --bpe` learned here,
  * before the model trains, the places filled again from the same data (the library's nmz_net_vocab_remove). */
 
-/* a unit's label as the views show it (nmz_net_unit_label, whole), malloc'd; NULL: out of memory */
-static char *unit_label(const nmz_net *net, int id) {
-    size_t n = nmz_net_unit_label_size(net, id, 0);
-    char *b = malloc(n ? n : 1);
-    if (b) {
-        b[0] = '\0';
-        nmz_net_unit_label(net, id, 0, b, n ? n : 1);
-    }
-    return b;
-}
-
-/* a unit's own bytes: a token's (bin; a byte-level token need not be whole UTF-8), a character's UTF-8 */
-static const unsigned char *unit_bytes(const nmz_net *net, int id, size_t *len, char ch[5]) {
-    const nmz_bpe *b = nmz_net_tokenizer(net);
-    const nmz_vocab *v = nmz_net_vocab(net);
-    *len = 0;
-    if (b) return nmz_bpe_token(b, id, len);
-    if (v && id >= 0 && id < v->size) {
-        int k = nmz_utf8_encode(v->codepoints[id], ch);
-        *len = k > 0 ? (size_t)k : 0;
-        return (const unsigned char *)ch;
-    }
-    return NULL;
-}
-
 /* {"id", "bytes", "text" (when whole UTF-8), "label"} and, full, the listing's "merge", "required", "special", "count";
  * asked: "asked" true (a token a removal named, not one that goes with it) */
 static void unit_item(nmzp_mw *w, const nmz_net *net, int id, int full, int asked) {
     const nmz_bpe *b = nmz_net_tokenizer(net);
     const nmz_vocab *v = nmz_net_vocab(net);
-    char ch[5], *label = unit_label(net, id);
+    char *label = work_unit_label(net, id);
     size_t len = 0;
-    const unsigned char *bytes = unit_bytes(net, id, &len, ch);
+    unsigned char *bytes = id >= 0 && id < nmz_net_unit_count(net) ? work_unit_bytes(net, id, &len) : NULL;
     int left = -1, right = -1;
     nmzp_mw_map(w);
     nmzp_mw_kint(w, "id", id);
@@ -3224,6 +3202,7 @@ static void unit_item(nmzp_mw *w, const nmz_net *net, int id, int full, int aske
     if (full && !b && v && v->counts && id >= 0 && id < v->size) nmzp_mw_kint(w, "count", (long long)v->counts[id]);
     nmzp_mw_end_map(w);
     free(label);
+    free(bytes);
 }
 
 /* models.tokenize: "name", "text", "special" (bool, default true: a special token's text is that token, as training
@@ -3278,7 +3257,7 @@ static int op_tokenize(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_key(w, "labels"); /* and as the views show the unit (a character outside the vocabulary: itself) */
     nmzp_mw_arr(w);
     for (i = 0; i < count; i++) {
-        char *l = sp[i].id >= 0 ? unit_label(net, sp[i].id) : NULL;
+        char *l = sp[i].id >= 0 ? work_unit_label(net, sp[i].id) : NULL;
         if (l) nmzp_mw_str(w, l);
         else nmzp_mw_strn(w, (const char *)tv->s + sp[i].at, (size_t)sp[i].len);
         free(l);
@@ -3294,6 +3273,179 @@ static int op_tokenize(request *rq, nmzp_mw *w, api_error *e) {
 out:
     free(sp);
     nmz_net_free(net);
+    return r;
+}
+
+/* ------------------------------------------- the network explorer (round 6c, capability explore)
+ * models.stages: the model as stages (read from its structure); models.stage_weights: one slice of a stage's weights
+ * and biases, read from the model's file at its place (a model of any size: never read whole for it; a model is
+ * stored as .nmz, whose values are raw and in place); models.stage_values (work.c): one pass, the asked units'
+ * values. */
+static const char *links_name(nmz_links l) {
+    switch (l) {
+    case NMZ_LINKS_DENSE: return "dense";
+    case NMZ_LINKS_ONE_TO_ONE: return "one_to_one";
+    case NMZ_LINKS_KERNEL: return "kernel";
+    case NMZ_LINKS_TABLE: return "table";
+    default: return "none";
+    }
+}
+
+/* the model's file, its version and its revision (as models.predict's) */
+static int explore_model(request *rq, char proj[NAME_N], const char **name, char *path, size_t np, int64_t *version,
+                         char *rev, size_t nr, api_error *e) {
+    unsigned long long stamp = 0;
+    char p2[CFG_PATH];
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", name, e)) return -1;
+    if (store_model_file(proj, *name, p2, sizeof p2, version, NULL, e)) return -1;
+    return store_model_file_revision(proj, *name, path, np, &stamp, rev, nr, e);
+}
+
+/* the file read a slice at a time (its structure, each slice's bytes at their offsets); NULL with e set */
+static nmz_model_file *explore_open(const char *path, api_error *e) {
+    nmz_model_file *f = NULL;
+    nmz_status s = nmz_model_file_open(path, &f);
+    if (s == NMZ_OK) return f;
+    if (s == NMZ_ERR_NOMEM) api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
+    else api_fail(e, NMZP_E_INVALID_ARGUMENT, "not a model file NeuroMZ can read: %s", nmz_last_error());
+    return NULL;
+}
+
+static int op_stages(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[NAME_N], rev[80] = "";
+    const char *name;
+    int64_t version = 0;
+    nmz_model_file *f;
+    const nmz_net *net;
+    int i, n;
+    if (explore_model(rq, proj, &name, path, sizeof path, &version, rev, sizeof rev, e) || !(f = explore_open(path, e)))
+        return -1;
+    net = nmz_model_file_net(f);
+    n = nmz_net_stage_count(net);
+    if (n < 1) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "the model '%s' has no stages to show: %s", name, nmz_last_error());
+        nmz_model_file_close(f);
+        return -1;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "model", name);
+    nmzp_mw_kint(w, "version", version);
+    nmzp_mw_kstr(w, "revision", rev);
+    nmzp_mw_key(w, "stages");
+    nmzp_mw_arr(w);
+    for (i = 0; i < n; i++) {
+        nmz_stage st;
+        if (nmz_net_stage(net, i, &st) != NMZ_OK) continue; /* (none: i is below the count) */
+        nmzp_mw_map(w);
+        nmzp_mw_kstr(w, "name", st.name);
+        nmzp_mw_kint(w, "layer", st.layer);
+        nmzp_mw_kint(w, "source", st.source);
+        api_size(w, "units", st.units);
+        api_size(w, "inputs", st.inputs);
+        nmzp_mw_kstr(w, "links", links_name(st.links));
+        api_size(w, "kernel", st.kernel);
+        nmzp_mw_kbool(w, "bias", st.has_bias);
+        nmzp_mw_kbool(w, "values", st.has_values);
+        if (st.act_name) nmzp_mw_kstr(w, "activation", st.act_name);
+        else nmzp_mw_knil(w, "activation");
+        nmzp_mw_end_map(w);
+    }
+    nmzp_mw_end_arr(w);
+    nmzp_mw_end_map(w);
+    nmz_model_file_close(f);
+    return 0;
+}
+
+/* an int argument (absent: dflt), 0; -1 bad_request */
+static int explore_int(const nmzp_val *args, const char *key, int64_t dflt, int64_t *out, api_error *e) {
+    const nmzp_val *v = nmzp_get(args, key);
+    long long x;
+    *out = dflt;
+    if (nmzp_is_nil(v)) return 0;
+    if (!nmzp_int(v, &x)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"%s\" is an int", key);
+    *out = x;
+    return 0;
+}
+
+static int op_stage_weights(request *rq, nmzp_mw *w, api_error *e) {
+    char path[CFG_PATH], proj[NAME_N], rev[80] = "";
+    const char *name;
+    int64_t version = 0, stage = 0, from = 0, count = 0, in_from = 0, in_count = 0, nw;
+    int want_bias = 1, r = -1, one;
+    nmz_model_file *f;
+    const nmz_net *net;
+    nmz_stage st;
+    float *wt = NULL, *bias = NULL;
+    size_t avail;
+    nmz_status s;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "bias")) && !nmzp_get_bool(rq->args, "bias", &want_bias))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"bias\" is a bool");
+    if (nmzp_is_nil(nmzp_get(rq->args, "stage")) || nmzp_is_nil(nmzp_get(rq->args, "count")))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"stage\" and \"count\" (ints) are required, and \"from\"");
+    if (explore_int(rq->args, "stage", 0, &stage, e) || explore_int(rq->args, "from", 0, &from, e) ||
+        explore_int(rq->args, "count", 0, &count, e))
+        return -1;
+    if (explore_model(rq, proj, &name, path, sizeof path, &version, rev, sizeof rev, e) || !(f = explore_open(path, e)))
+        return -1;
+    net = nmz_model_file_net(f);
+    if (stage < 0 || stage > INT32_MAX || nmz_net_stage(net, (int)stage, &st) != NMZ_OK) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "there is no stage %" PRId64 ": the model '%s' has stages 0 to %d", stage, name,
+                 nmz_net_stage_count(net) - 1);
+        goto out;
+    }
+    one = st.links == NMZ_LINKS_ONE_TO_ONE;
+    /* the source range: every source unit by default; a one to one stage's is its units' */
+    if (explore_int(rq->args, "in_from", one ? from : 0, &in_from, e) ||
+        explore_int(rq->args, "in_count", one ? count : st.inputs - in_from, &in_count, e))
+        goto out;
+    if (st.links == NMZ_LINKS_NONE) nw = 0;
+    else if (one) nw = count;
+    else if (count < 0 || in_count < 0 || (count && in_count > INT64_MAX / count / (st.kernel ? st.kernel : 1))) nw = -1;
+    else nw = count * in_count * st.kernel;
+    avail = nmz_memory_available(); /* the slice here, then in the message */
+    if (nw < 0 || (avail && count > 0 && ((uint64_t)nw + (uint64_t)count) * sizeof(float) * 2 > avail)) {
+        if (nw >= 0 || (count >= 0 && in_count >= 0))
+            api_fail(e, NMZP_E_OUT_OF_MEMORY, "the slice of %" PRId64 " units by %" PRId64 " source units does not fit in this "
+                                              "server's memory (%.1f MiB available): ask for a smaller slice",
+                     count, in_count, (double)avail / 1048576.0);
+        else
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "%" PRId64 " units by %" PRId64 " source units is no slice: counts are 0 or more",
+                     count, in_count);
+        goto out;
+    }
+    wt = malloc((size_t)(nw > 0 ? nw : 1) * sizeof *wt);
+    bias = malloc((size_t)(count > 0 ? count : 1) * sizeof *bias);
+    if (!wt || !bias) {
+        api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for a slice of %" PRId64 " weights", nw);
+        goto out;
+    }
+    s = nmz_model_file_stage_weights(f, (int)stage, from, count, in_from, in_count, wt, want_bias ? bias : NULL);
+    if (s != NMZ_OK) {
+        if (s == NMZ_ERR_ARG) api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
+        else if (s == NMZ_ERR_NOMEM) api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s", nmz_last_error());
+        else api_lib_fail(e, s, "reading the weights");
+        goto out;
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "stage", stage);
+    api_size(w, "from", from);
+    api_size(w, "count", count);
+    api_size(w, "in_from", in_from);
+    api_size(w, "in_count", in_count);
+    api_size(w, "kernel", st.kernel);
+    nmzp_mw_key(w, "weights");
+    nmzp_mw_f32(w, wt, (size_t)nw);
+    if (want_bias) {
+        nmzp_mw_key(w, "bias");
+        nmzp_mw_f32(w, bias, (size_t)count);
+    }
+    nmzp_mw_kstr(w, "revision", rev);
+    nmzp_mw_end_map(w);
+    r = 0;
+out:
+    free(wt);
+    free(bias);
+    nmz_model_file_close(f);
     return r;
 }
 
@@ -3601,6 +3753,9 @@ static const struct op {
              {"models.grow", PERM_TRAIN, OP_CHANGES, op_grow_model, NULL},
              {"models.set", PERM_TRAIN, OP_CHANGES, op_set, NULL},
              {"models.tokenize", PERM_READ, 0, op_tokenize, NULL},
+             {"models.stages", PERM_READ, 0, op_stages, NULL},
+             {"models.stage_weights", PERM_READ, 0, op_stage_weights, NULL},
+             {"models.stage_values", PERM_READ, 0, op_stage_values, NULL},
              {"models.vocab", PERM_READ, 0, op_vocab, NULL},
              {"models.vocab_remove", PERM_TRAIN, OP_CHANGES, op_vocab_remove, NULL},
              {"datasets.upload", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_upload_dataset, NULL},

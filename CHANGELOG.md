@@ -168,8 +168,26 @@ speaks has its own number (protocol 1,
   `revision` (an opaque str of its creation, its version and the store's
   write count, all kept in its metadata), which every write of the model
   changes, so a client building a text step by step sees the model change.
+- (round 6c) The network explorer (capability `explore`, read permission):
+  `models.stages` lists the model as stages (the library's, read from the
+  model's structure), `models.stage_weights` sends one slice of a stage's
+  weights and biases, read from the model's file at its place (only the
+  slice's bytes are read: a model of many gigabytes is never read whole for
+  it), and `models.stage_values` runs one pass over a text, its ids or an
+  input on the request's device and sends only the asked units' Input, Z and
+  A at one position. Each answer carries the model's `revision`, as
+  `models.predict`'s. What an answer holds is checked against the memory
+  first, and the pass has the library's check.
 
 ### Changed
+
+- (round 6c) A 0x00 byte is kept where texts are read, as it is where they are
+  written: a training job's `sample` prime (in the job, its record on disk, and
+  after a restart), `models.generate`'s `prime` and its `new_only` check of
+  whether the model or its dataset already knows an item (compared with the
+  text's length: a text was cut at its first 0x00 byte), a chat turn's `prime`
+  (a bin with a 0x00 byte was refused; it is the conversation, read whole) and
+  `models.predict`'s `text`.
 
 - (round 6b) Generated text keeps its bytes past a 0x00 byte (a byte-level
   BPE model can write one): `models.generate`'s texts and items, and a
@@ -419,6 +437,16 @@ speaks has its own number (protocol 1,
 
 ### Tests
 
+- (round 6c) `server_it --only round6c`: the explorer's three operations as a
+  reader (the stages, a weights slice and a text's values equal to the
+  library's on the downloaded model), a training job's sample prime with a
+  0x00 byte whole in the job and after a restart, and a chat turn's prime with
+  one. The test's tokens file carries the reader of a 250-character name only
+  for the runs that use it (the whole run and `--only no_fixed_limits`), so
+  `--only conformance` starts a round-4a server, which refuses a name that
+  long. The unit labels and bytes that `models.tokenize`, `models.vocab`,
+  `models.predict` and `models.stage_values` send come from one copy of their
+  helpers (the library's `nmz_net_unit_bytes`).
 - Sizes past 2^31 and 2^32: the configuration's 64-bit keys, the sizes an
   answer notes and the refusal (unit test); a mini-batch of 2^32 + 5 rows
   read whole and answered to a client with `wide_sizes`, refused with

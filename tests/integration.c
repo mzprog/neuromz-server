@@ -8875,6 +8875,214 @@ static void t_nul_texts(void) {
     nmzp_val_free(v);
 }
 
+/* (round 6c) the network explorer on this server: models.stages as the library lists the downloaded model's
+ * stages, models.stage_weights equal to its slices, models.stage_values equal to the library's values on it (the
+ * same ids), a reader may ask; a training job's sample prime holding a 0x00 byte, whole across a restart; a chat
+ * turn's prime with a 0x00 byte read whole (it was refused) */
+static void t_round6c(void) {
+    nmz_net *net = downloaded_net("r6b-bpe");
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    int hid = -1, last = -1, i, ok;
+    char id[24] = "";
+    printf("round 6c: the network explorer; a 0x00 byte in a job sample and a chat prime\n");
+    CHECK(has_capability("explore"), "the capability explore");
+    CHECK(net != NULL, "r6b-bpe read");
+    if (!net) return;
+    hid = nmz_net_stage_find(net, "block 1 \xC2\xB7 ffn hidden");
+    last = nmz_net_stage_count(net) - 1;
+    begin(&r, "models.stages");
+    nmzp_mw_kstr(&r.w, "name", "r6b-bpe");
+    CHECK(call(g_reader, &r, &v, &e) == 0, "models.stages as a reader: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *st = nmzp_get(v, "stages");
+        ok = st && (int)st->n == nmz_net_stage_count(net);
+        for (i = 0; ok && i < (int)st->n; i++) {
+            nmz_stage s;
+            long long u = -1, src = -2;
+            ok = nmz_net_stage(net, i, &s) == NMZ_OK && nmzp_get_str(st->items[i], "name") &&
+                 !strcmp(nmzp_get_str(st->items[i], "name"), s.name) && nmzp_get_int(st->items[i], "units", &u) &&
+                 u == s.units && nmzp_get_int(st->items[i], "source", &src) && src == s.source;
+        }
+        CHECK(ok && hid > 0, "models.stages: the library's %d stages of the model, by name, units and source",
+              nmz_net_stage_count(net));
+    }
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    if (hid > 0) { /* the weights of ffn hidden: the downloaded model's, whole and a slice */
+        nmz_stage s;
+        float *w1, *w2, *b1, *b2;
+        size_t nw;
+        nmz_net_stage(net, hid, &s);
+        nw = (size_t)(s.units * s.inputs);
+        w1 = malloc(nw * sizeof *w1), w2 = malloc(nw * sizeof *w2), b1 = malloc((size_t)s.units * sizeof *b1),
+        b2 = malloc((size_t)s.units * sizeof *b2);
+        CHECK(w1 && w2 && b1 && b2 && nmz_net_stage_weights(net, hid, 0, s.units, 0, s.inputs, w1, b1) == NMZ_OK, "the library's slice");
+        begin(&r, "models.stage_weights");
+        nmzp_mw_kstr(&r.w, "name", "r6b-bpe");
+        nmzp_mw_kint(&r.w, "stage", hid);
+        nmzp_mw_kint(&r.w, "from", 0);
+        nmzp_mw_kint(&r.w, "count", s.units);
+        CHECK(call(g_reader, &r, &v, &e) == 0, "models.stage_weights: %s", nmzp_error_message(&e));
+        {
+            size_t lw = 0, lb = 0;
+            const unsigned char *pw = nmzp_bin(nmzp_get(v, "weights"), &lw), *pb = nmzp_bin(nmzp_get(v, "bias"), &lb);
+            if (pw && lw == 4 * nw) nmzp_f32_read(pw, nw, w2);
+            if (pb && lb == 4 * (size_t)s.units) nmzp_f32_read(pb, (size_t)s.units, b2);
+            CHECK(pw && lw == 4 * nw && pb && lb == 4 * (size_t)s.units && w1 && w2 && b1 && b2 &&
+                      !memcmp(w1, w2, nw * sizeof *w1) && !memcmp(b1, b2, (size_t)s.units * sizeof *b1) &&
+                      nmzp_get_str(v, "revision"),
+                  "models.stage_weights: the model's weights and biases of ffn hidden, byte for byte (%zu bytes)", lw);
+        }
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        free(w1), free(w2), free(b1), free(b2);
+    }
+    if (hid > 0) { /* the values of a text: the library's on the same ids */
+        nmz_stage sh, sl;
+        float z1[64], a1[300], z2[64], a2[300];
+        size_t nb = 0;
+        const unsigned char *bi;
+        int32_t ids[64];
+        int iv[64];
+        int64_t n = 0, nz, na;
+        long long pos = -2;
+        nmz_net_stage(net, hid, &sh);
+        nmz_net_stage(net, last, &sl);
+        nz = sh.units < 64 ? sh.units : 64;
+        na = sl.units < 300 ? sl.units : 300;
+        begin(&r, "models.stage_values");
+        nmzp_mw_kstr(&r.w, "name", "r6b-bpe");
+        nmzp_mw_kstr(&r.w, "text", "the cat sat on");
+        nmzp_mw_key(&r.w, "asks");
+        nmzp_mw_arr(&r.w);
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "stage", hid);
+        nmzp_mw_kint(&r.w, "from", 0);
+        nmzp_mw_kint(&r.w, "count", nz);
+        nmzp_mw_end_map(&r.w);
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "stage", last);
+        nmzp_mw_kint(&r.w, "from", 0);
+        nmzp_mw_kint(&r.w, "count", na);
+        nmzp_mw_end_map(&r.w);
+        nmzp_mw_end_arr(&r.w);
+        CHECK(call(g_reader, &r, &v, &e) == 0, "models.stage_values: %s", nmzp_error_message(&e));
+        bi = nmzp_bin(nmzp_get(v, "ids"), &nb);
+        if (bi && nb % 4 == 0 && nb / 4 <= 64) {
+            n = (int64_t)(nb / 4);
+            nmzp_i32_read(bi, (size_t)n, ids);
+            for (i = 0; i < n; i++) iv[i] = ids[i];
+        }
+        {
+            const nmzp_val *vs = nmzp_get(v, "values");
+            size_t l1 = 0, l2 = 0;
+            const unsigned char *pz = nmzp_bin(nmzp_get(nmzp_at(vs, 0), "z"), &l1), *pa = nmzp_bin(nmzp_get(nmzp_at(vs, 1), "a"), &l2);
+            nmz_stage_ask ask[2];
+            double worst = 0;
+            int64_t k;
+            memset(ask, 0, sizeof ask);
+            ask[0].stage = hid, ask[0].count = nz, ask[0].z = z1;
+            ask[1].stage = last, ask[1].count = na, ask[1].a = a1;
+            ok = n > 0 && nmzp_get_int(v, "pos", &pos) && pos == n - 1 && pz && l1 == 4 * (size_t)nz && pa &&
+                 l2 == 4 * (size_t)na && nmzp_get(v, "labels") && nmzp_get(v, "labels")->n == (size_t)n &&
+                 nmz_net_stage_values(net, iv, n, NULL, -1, ask, 2) == NMZ_OK;
+            if (ok) {
+                nmzp_f32_read(pz, (size_t)nz, z2);
+                nmzp_f32_read(pa, (size_t)na, a2);
+                for (k = 0; k < nz; k++) worst = fmax(worst, fabs((double)z1[k] - z2[k]));
+                for (k = 0; k < na; k++) worst = fmax(worst, fabs((double)a1[k] - a2[k]));
+            }
+            CHECK(ok && worst < 1e-4, "models.stage_values: the library's values at the text's last unit (pos %lld of %lld "
+                                      "ids; the largest difference %g)", pos, (long long)n, worst);
+        }
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+    }
+    nmz_net_free(net);
+    { /* a job's sample prime with a 0x00 byte: whole in the job, and after a restart */
+        int pass;
+        begin(&r, "jobs.train");
+        nmzp_mw_kstr(&r.w, "model", "r6b-nul");
+        nmzp_mw_kstr(&r.w, "dataset", "r6b-text");
+        nmzp_mw_key(&r.w, "sample");
+        nmzp_mw_strn(&r.w, "t\0he", 4);
+        nmzp_mw_kint(&r.w, "sample_length", 4);
+        nmzp_mw_key(&r.w, "options");
+        nmzp_mw_map(&r.w);
+        nmzp_mw_kint(&r.w, "epochs", 1);
+        nmzp_mw_kfloat(&r.w, "lr", 1e-6);
+        nmzp_mw_end_map(&r.w);
+        submit_req(&r, id, sizeof id, "an epoch of r6b-nul with a sample prime of 4 bytes, one of them 0x00");
+        for (pass = 0; pass < 2; pass++) {
+            const nmzp_val *sm, *pr, *tx, *t0;
+            v = pass ? get("jobs.status", "id", id) : job_end(id);
+            sm = nmzp_get(v, "sample");
+            pr = nmzp_get(sm, "prime");
+            tx = nmzp_get(sm, "texts");
+            t0 = tx && tx->n ? nmzp_get(tx->items[0], "text") : NULL;
+            CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && pr && pr->len == 4 && !memcmp(pr->s, "t\0he", 4) &&
+                      t0 && t0->len == 4 && !memcmp(t0->s, "\0\0\0\0", 4),
+                  "%s: the job's sample prime whole (%lu bytes, 4) and its text (%lu bytes, four 0x00)",
+                  pass ? "after a restart" : "the job", pr ? (unsigned long)pr->len : 0UL, t0 ? (unsigned long)t0->len : 0UL);
+            nmzp_val_free(v);
+            v = NULL;
+            if (!pass) {
+                proc_stop(&g_proc);
+                CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+            }
+        }
+    }
+    { /* a chat turn's prime with a 0x00 byte: the conversation read whole (it was refused) */
+        nmzp_client c;
+        nmzp_val *head = NULL, *end = NULL;
+        nmzp_buf got;
+        char sid[64] = "";
+        int rc;
+        begin(&r, "models.set");
+        nmzp_mw_kstr(&r.w, "name", "r6b-nul");
+        nmzp_mw_kstr(&r.w, "chat_user", "the cat ");
+        nmzp_mw_kstr(&r.w, "chat_agent", "the dog ");
+        CHECK(!strcmp(result(g_admin, &r), "ok"), "r6b-nul's chat format");
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        nmzp_client_program(&c, "server_it", NULL);
+        c.timeout_ms = 120000;
+        begin(&r, "chat.open");
+        nmzp_mw_kstr(&r.w, "name", "r6b-nul");
+        CHECK(chat_call(&c, &r, &v, &e) == 0 && nmzp_get_str(v, "session"), "chat.open r6b-nul: %s", nmzp_error_message(&e));
+        if (v && nmzp_get_str(v, "session")) snprintf(sid, sizeof sid, "%s", nmzp_get_str(v, "session"));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        begin(&r, "chat.turn");
+        nmzp_mw_kstr(&r.w, "session", sid);
+        nmzp_mw_key(&r.w, "prime");
+        nmzp_mw_bin(&r.w, "the\0cat", 7);
+        nmzp_mw_kint(&r.w, "length", 3);
+        nmzp_mw_end_map(&r.w);
+        nmzp_buf_init(&got);
+        rc = nmzp_call_download_end(&c, &r.b, &head, nmzp_write_to_buf, &got, &end, &e);
+        nmzp_buf_free(&r.b);
+        CHECK(rc == 0 && got.len == 3 && !memcmp(got.data, "\0\0\0", 3), "chat.turn with a 0x00 byte in its prime: "
+              "answered (%s, %lu bytes)", rc == 0 ? "ok" : nmzp_error_message(&e), (unsigned long)got.len);
+        nmzp_buf_free(&got);
+        nmzp_val_free(head);
+        nmzp_val_free(end);
+        nmzp_error_clear(&e);
+        begin(&r, "chat.close");
+        nmzp_mw_kstr(&r.w, "session", sid);
+        chat_call(&c, &r, &v, &e);
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        nmzp_client_free(&c);
+    }
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     const char *only = NULL;
@@ -8901,8 +9109,13 @@ int main(int argc, char **argv) {
         memset(longname, 'r', 250);
         longname[250] = '\0';
         nmzp_sha256_hex(g_admin, strlen(g_admin), h1);
-        snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n%s read %s\n", h1,
-                 g_reader, longname, g_long_reader);
+        /* (round 6c) the reader of a 250-character name only for the runs that use it (t_no_fixed_limits): a server
+         * before 2.3 (round 4a's) refuses to start with a name that long, and `--only conformance` runs against one */
+        if (!only || !strcmp(only, "no_fixed_limits"))
+            snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n%s read %s\n",
+                     h1, g_reader, longname, g_long_reader);
+        else
+            snprintf(text, sizeof text, "# the integration test's tokens\nadmin admin sha256:%s\nreader read %s\n", h1, g_reader);
         plat_write_file(tokens, text, strlen(text));
         /* a fresh start: no models, datasets or jobs from an earlier run (every start reads the jobs folder: a
          * day of runs left 765 jobs there, and a job running when the last run's server stopped) */
@@ -8973,8 +9186,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(only, "round6a")) setup_xor(), t_round6a();
         else if (!strcmp(only, "sample_utf8")) setup_xor(), t_round6a(), t_sample_utf8();
         else if (!strcmp(only, "round6b")) setup_xor(), t_round6b(), t_nul_texts();
+        else if (!strcmp(only, "round6c")) setup_xor(), t_round6b(), t_nul_texts(), t_round6c();
         else fprintf(stderr, "--only: conformance (the --conformance suite alone), crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes, "
-                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live, round6a or round6b "
+                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live, round6a, round6b or round6c "
                      "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
@@ -9077,6 +9291,7 @@ int main(int argc, char **argv) {
     t_sample_utf8();
     t_round6b();
     t_nul_texts();
+    t_round6c();
     t_text_rows();
     t_cancel_readonly();
     t_limits();
