@@ -343,7 +343,8 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
         for (k = 0; k < j->n_samples; k++) {
             nmzp_mw_map(w);
             nmzp_mw_kint(w, "epoch", j->samples[k].epoch);
-            nmzp_mw_kstr(w, "text", j->samples[k].text);
+            nmzp_mw_key(w, "text"); /* (round 6b) its bytes, a 0x00 one too */
+            nmzp_mw_strn(w, j->samples[k].text, j->samples[k].len);
             nmzp_mw_end_map(w);
         }
         nmzp_mw_end_arr(w);
@@ -559,7 +560,7 @@ static void drop_oldest(job *j, size_t k) {
 
 /* a sample made at epoch: kept (text is the job's), the oldest going past [jobs] kept_samples (0: every one; 2.3.0,
  * it was 10, fixed); out of memory, the oldest makes room for it (lock held) */
-void add_sample(job *j, int epoch, char *text) {
+void add_sample(job *j, int epoch, char *text, size_t len) {
     size_t keep = (size_t)g_srv.cfg.kept_samples;
     if (keep && j->n_samples >= keep) drop_oldest(j, j->n_samples - keep + 1);
     if (j->n_samples == j->cap_samples) {
@@ -577,6 +578,7 @@ void add_sample(job *j, int epoch, char *text) {
         }
     }
     j->samples[j->n_samples].epoch = epoch;
+    j->samples[j->n_samples].len = len;
     j->samples[j->n_samples++].text = text;
 }
 
@@ -1338,9 +1340,14 @@ static void load_job(const char *file, void *ud) {
         size_t k;
         for (k = 0; sa && sa->type == NMZP_JSON_ARRAY && k < sa->n; k++) {
             const nmzp_json *it = nmzp_json_at(sa, k);
-            const char *t = nmzp_json_get_str(it, "text");
+            const nmzp_json *tj = nmzp_json_get(it, "text");
+            const char *t = nmzp_json_str(tj);
             char *own;
-            if (t && nmzp_json_get_num(it, "epoch", &d) && (own = job_strdup(t)) != NULL) add_sample(j, (int)d, own);
+            if (t && nmzp_json_get_num(it, "epoch", &d) && (own = malloc(tj->len + 1)) != NULL) { /* (its bytes, a \u0000 too) */
+                memcpy(own, t, tj->len);
+                own[tj->len] = '\0';
+                add_sample(j, (int)d, own, tj->len);
+            }
         }
     }
     if ((r = nmzp_json_get(o, "result")) && r->type == NMZP_JSON_OBJECT) {

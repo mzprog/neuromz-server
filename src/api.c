@@ -567,6 +567,8 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "project-info");   /* a project's "usage_detail", "description", "last_used"; projects.set */
     nmzp_mw_str(w, "val-per-file");   /* "val_losses", "val_accuracies": each validation dataset's */
     nmzp_mw_str(w, "count-options");  /* models.predict "top", models.test "confusion_max", jobs.train "health_rows" */
+    /* (2.3.0's round 6b) */
+    nmzp_mw_str(w, "predict-ids"); /* models.predict "ids", "special"; the answer's "ids", each unit's "bytes", "label" */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -1373,12 +1375,13 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
     int r = -1;
     int64_t keep = -1;
     unsigned long long stamp = 0;
+    char rev[80] = "";
     mcache_ref ref;
     if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &name, e) ||
         work_keep_alive(rq->args, proj, rq->u.name, &keep, e))
         return -1;
     if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str");
-    if (store_model_file_stamp(proj, name, path, sizeof path, &stamp, e) || work_gpu_driver(rq->args, e) ||
+    if (store_model_file_revision(proj, name, path, sizeof path, &stamp, rev, sizeof rev, e) || work_gpu_driver(rq->args, e) ||
         work_device(device, used, sizeof used, e))
         return -1;
     work_device_keep(keep); /* the GPU stays this long after the request */
@@ -1387,6 +1390,9 @@ static int infer(request *rq, infer_fn fn, nmzp_mw *w, api_error *e) {
         if (!fn(net, rq->args, w, e)) {
             nmzp_mw_kstr(w, "device", used);
             cache_fields(w, &ref);
+            /* (round 6b, predict-ids) the stored model's revision: a client building a text step by step sees the
+             * model change between two steps */
+            if (fn == work_predict) nmzp_mw_kstr(w, "revision", rev);
             nmzp_mw_end_map(w);
             r = 0;
         }

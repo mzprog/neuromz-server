@@ -279,7 +279,8 @@ static void write_record(job *j, int sync) { /* lock held */
         for (k = 0; k < j->n_samples; k++) {
             nmzp_jw_obj(&w);
             nmzp_jw_kint(&w, "epoch", j->samples[k].epoch);
-            nmzp_jw_kstr(&w, "text", j->samples[k].text);
+            nmzp_jw_key(&w, "text"); /* (round 6b) its bytes: a 0x00 one is written \u0000 */
+            nmzp_jw_strn(&w, j->samples[k].text, j->samples[k].len);
             nmzp_jw_end_obj(&w);
         }
         nmzp_jw_end_arr(&w);

@@ -73,6 +73,7 @@ typedef struct job {
     struct job_sample {
         int epoch;
         char *text;
+        size_t len; /* (round 6b) its bytes: a byte-level model's text may hold a 0x00 byte */
     } *samples;
     size_t n_samples, cap_samples;
     int64_t run_batch;  /* the run's mini-batch (rows) and the mini-batches an update (the result says them) */
@@ -230,7 +231,7 @@ void job_text(char **text, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)))
 #endif
     ;
-void add_sample(job *j, int epoch, char *text); /* text: malloc'd, the job's now */
+void add_sample(job *j, int epoch, char *text, size_t len); /* text: malloc'd (len bytes, NUL after), the job's now */
 void finish(job *j, int state);
 void fail_job(job *j, const api_error *e);
 int visible(const job *j, const user *u);

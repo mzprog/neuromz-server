@@ -5376,6 +5376,52 @@ static double gpu_used_mb(void);
  * second, which reuses the first's positions, and drops at chat.close), holding.sessions counts it and
  * server.release is conflict while it is open; its end frees it (sessions 0). A session on the CPU beside it
  * answers the same turns (device cpu) and does not hold the GPU. */
+/* (round 6b) step-by-step generation on the GPU: models.predict with ids (past the context of 128) on cuda gives
+ * the CPU's list, and says it ran there */
+static void t_gpu_predict_ids(void) {
+    static const char *const devs[2] = {"cuda", "cpu"};
+    int32_t ids[200];
+    long long gid[8], cid[8];
+    double gp[8], cp[8];
+    size_t got[2] = {0, 0}, k;
+    int d;
+    req r;
+    for (k = 0; k < 200; k++) ids[k] = (int32_t)((k * 5 + 1) % 18);
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", "it-gpu-steps");
+    text_layers(&r, k_prose_gpt);
+    nmzp_mw_kstr(&r.w, "dataset", "it-chat-prose");
+    nmzp_mw_kint(&r.w, "seed", 6);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(!strcmp(result(g_admin, &r), "ok"), "a character Transformer for step-by-step generation");
+    for (d = 0; d < 2; d++) {
+        nmzp_val *v = NULL;
+        nmzp_error e = {0};
+        const nmzp_val *nx;
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", "it-gpu-steps");
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, 200);
+        nmzp_mw_kint(&r.w, "top", 8);
+        nmzp_mw_kstr(&r.w, "device", devs[d]);
+        CHECK(call(g_admin, &r, &v, &e) == 0 && !strcmp(str_or(v, "device", ""), devs[d]),
+              "predict ids on %s: %s (device %s)", devs[d], nmzp_error_message(&e), str_or(v, "device", "?"));
+        nx = nmzp_get(v, "next");
+        for (k = 0; nx && k < nx->n && k < 8; k++) {
+            nmzp_get_int(nx->items[k], "id", d ? &cid[k] : &gid[k]);
+            nmzp_get_num(nx->items[k], "p", d ? &cp[k] : &gp[k]);
+        }
+        got[d] = nx ? nx->n : 0;
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+    }
+    CHECK(got[0] == 8 && got[1] == 8, "eight units on each device (%lu, %lu)", (unsigned long)got[0], (unsigned long)got[1]);
+    for (k = 0; got[0] == 8 && got[1] == 8 && k < 8; k++)
+        CHECK(fabs(gp[k] - cp[k]) < 1e-4 && (gid[k] == cid[k] || fabs(gp[k] - cp[k]) < 1e-6 ||
+                                             (k + 1 < 8 && fabs(gp[k] - gp[k + 1]) < 1e-5) || (k && fabs(gp[k] - gp[k - 1]) < 1e-5)),
+              "unit %lu: the GPU's %lld (%g), the CPU's %lld (%g)", (unsigned long)k, gid[k], gp[k], cid[k], cp[k]);
+}
+
 static void t_gpu_chat(void) {
     static const char *const devs[2] = {"cuda", "cpu"};
     char *text = malloc(20000);
@@ -8347,6 +8393,488 @@ static void t_sample_utf8(void) {
           seen.samples);
 }
 
+/* (round 6b, capability predict-ids) step-by-step generation: models.predict over a text, then over the answer's
+ * ids with a chosen unit appended, for a BPE Transformer, a character Transformer and a character LSTM; each list
+ * the library's own on the model's file (as the program's local models give it); an id out of range, an empty
+ * sequence or text (after the model's end of a text; refused for a model with none), top past the vocabulary, a sequence past the context, special tokens, and the keys round-4a clients
+ * read */
+static nmzp_val *predict_step(const char *name, const char *text, const int32_t *ids, size_t n, long long top,
+                              int special, nmzp_error *e) {
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, "models.predict");
+    nmzp_mw_kstr(&r.w, "name", name);
+    if (text) nmzp_mw_kstr(&r.w, "text", text);
+    if (ids) {
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_i32(&r.w, ids, n);
+    }
+    if (top > 0) nmzp_mw_kint(&r.w, "top", top);
+    if (special) nmzp_mw_kbool(&r.w, "special", 1);
+    if (call(g_admin, &r, &v, e) != 0) {
+        nmzp_val_free(v);
+        return NULL;
+    }
+    return v;
+}
+
+/* the model's file, downloaded and read (NULL: it could not be) */
+static nmz_net *downloaded_net(const char *name) {
+    nmzp_buf file;
+    nmzp_val *head = NULL;
+    char p[1100];
+    FILE *f;
+    nmz_net *net = NULL;
+    nmzp_buf_init(&file);
+    if (download_to(name, 1, &file, &head) == 0) {
+        path_in(p, sizeof p, "it-r6b.nmz");
+        if ((f = fopen(p, "wb")) != NULL) {
+            fwrite(file.data, 1, file.len, f);
+            fclose(f);
+        }
+        if (nmz_net_load(&net, p) != NMZ_OK) net = NULL;
+        remove(p);
+    }
+    nmzp_val_free(head);
+    nmzp_buf_free(&file);
+    return net;
+}
+
+/* the answer's ids (malloc'd, *n of them; NULL when it has none) */
+static int32_t *answer_ids(const nmzp_val *v, size_t *n) {
+    size_t nb = 0;
+    const unsigned char *b = nmzp_bin(nmzp_get(v, "ids"), &nb);
+    int32_t *ids;
+    *n = 0;
+    if (!b || nb % 4 || !(ids = malloc(nb + 4))) return NULL;
+    nmzp_i32_read(b, nb / 4, ids);
+    *n = nb / 4;
+    return ids;
+}
+
+/* 1 when the answer's next units are the library's after ids (the same ids in the same order, the same
+ * probabilities, each unit's bytes and label as the library gives them, "char" or "token" as before); else 0 and why */
+static int same_as_library(const nmzp_val *v, nmz_net *net, const int32_t *ids, size_t n, long long top, char *why,
+                           size_t wn) {
+    const nmzp_val *nx = nmzp_get(v, "next");
+    nmz_next_unit *u = NULL;
+    int64_t m = 0, k;
+    int *iv = malloc((n ? n : 1) * sizeof *iv), ok = 1;
+    size_t i;
+    snprintf(why, wn, "ok");
+    if (!iv) return 0;
+    for (i = 0; i < n; i++) iv[i] = ids[i];
+    if (nmz_net_next_units(net, iv, (int64_t)n, top, &u, &m) != NMZ_OK) {
+        snprintf(why, wn, "the library: %s", nmz_last_error());
+        free(iv);
+        return 0;
+    }
+    free(iv);
+    if (!nx || (int64_t)nx->n != m) {
+        snprintf(why, wn, "%lu next units, the library %lld", nx ? (unsigned long)nx->n : 0UL, (long long)m);
+        ok = 0;
+    }
+    for (k = 0; ok && k < m; k++) {
+        const nmzp_val *it = nx->items[k];
+        long long id = -1;
+        double p = -1;
+        size_t bl = 0, ll = nmz_net_unit_label_size(net, u[k].id, 0);
+        const unsigned char *b = nmzp_bin(nmzp_get(it, "bytes"), &bl);
+        unsigned char lb[64];
+        char *lab = malloc(ll ? ll : 1);
+        const char *shown = nmzp_get_str(it, nmz_net_vocab(net) ? "char" : "token");
+        if (lab) nmz_net_unit_label(net, u[k].id, 0, lab, ll ? ll : 1);
+        nmzp_get_int(it, "id", &id);
+        nmzp_get_num(it, "p", &p);
+        if (id != u[k].id || fabs(p - u[k].p) > 1e-6) {
+            snprintf(why, wn, "unit %lld: id %lld p %g, the library's %d %g", (long long)k, id, p, u[k].id, u[k].p);
+            ok = 0;
+        } else if (!b || bl != nmz_net_unit_bytes(net, u[k].id, lb, sizeof lb) || (bl <= sizeof lb && memcmp(b, lb, bl))) {
+            snprintf(why, wn, "unit %lld (id %lld): its bytes are not the unit's", (long long)k, id);
+            ok = 0;
+        } else if (!lab || !nmzp_get_str(it, "label") || strcmp(nmzp_get_str(it, "label"), lab)) {
+            snprintf(why, wn, "unit %lld: label '%s', the library's '%s'", (long long)k, str_or(it, "label", "(none)"),
+                     lab ? lab : "?");
+            ok = 0;
+        } else if (!shown || (nmz_net_vocab(net) ? (strlen(shown) != bl || memcmp(shown, b, bl)) : strcmp(shown, lab) != 0)) {
+            snprintf(why, wn, "unit %lld: no \"%s\" as round-4a clients read it", (long long)k,
+                     nmz_net_vocab(net) ? "char" : "token");
+            ok = 0;
+        }
+        free(lab);
+    }
+    free(u);
+    return ok;
+}
+
+/* models.vocab_remove of one token of a model (not a dry run), its answer (NULL: refused, e) */
+static nmzp_val *vocab_remove_of(const char *name, const char *token, nmzp_error *e) {
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, "models.vocab_remove");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "tokens");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, token);
+    nmzp_mw_end_arr(&r.w);
+    if (call(g_admin, &r, &v, e) != 0) {
+        nmzp_val_free(v);
+        return NULL;
+    }
+    return v;
+}
+
+static void t_round6b(void) {
+    static const char *const models[3][12] = {
+        {"text", "16", "16:embed", "16:heads=2", "280:out", "--vocab", "r6b-text", "--bpe", "280", "--seed", "4", NULL},
+        {"text", "8", "16:embed", "16:heads=2", "96:out", "--seed", "2", NULL},
+        {"text", "16", "8:embed", "16:lstm", "96:out", "--seed", "3", NULL}};
+    static const char *const names[3] = {"r6b-bpe", "r6b-chr", "r6b-lstm"};
+    const char *sample = "the cat sat on the mat and the dog ate the bone";
+    static char text[200 * 96];
+    char why[256];
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    size_t n = 0, k;
+    int i, mi;
+    printf("round 6b: step-by-step generation (predict-ids)\n");
+    CHECK(has_capability("predict-ids"), "the capability predict-ids");
+    for (i = 0; i < 200; i++) n += (size_t)snprintf(text + n, sizeof text - n, "%s while the bird sang.\n", sample);
+    CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6b-text", "text", text, n, NULL), "ok"), "upload r6b-text");
+    for (mi = 0; mi < 3; mi++) {
+        nmz_net *net;
+        int32_t *seq = NULL;
+        size_t ns = 0;
+        int step, V;
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", names[mi]);
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        for (i = 0; models[mi][i]; i++) nmzp_mw_str(&r.w, models[mi][i]);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "models.create %s: %s", names[mi], nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        net = downloaded_net(names[mi]);
+        CHECK(net != NULL, "%s: its file, read by the library", names[mi]);
+        if (!net) continue;
+        V = nmz_net_unit_count(net);
+        /* the prime as text: its ids are the library's encoding of it */
+        v = predict_step(names[mi], "the cat", NULL, 0, 5, 0, &e);
+        CHECK(v != NULL, "%s: predict a text: %s", names[mi], nmzp_error_message(&e));
+        seq = v ? answer_ids(v, &ns) : NULL;
+        {
+            int *enc = NULL;
+            int64_t ne = 0;
+            int same = seq && nmz_net_encode(net, "the cat", 7, &enc, &ne, NULL) == NMZ_OK && (size_t)ne == ns;
+            for (k = 0; same && k < ns; k++) same = enc[k] == seq[k];
+            free(enc);
+            CHECK(same && v && !strcmp(str_or(v, "text", ""), "the cat"), "%s: the answer's ids are the text's (%lu)",
+                  names[mi], (unsigned long)ns);
+        }
+        CHECK(v && seq && same_as_library(v, net, seq, ns, 5, why, sizeof why), "%s, \"the cat\": %s", names[mi], why);
+        /* step by step: each time the ids sent back with a unit of the list appended */
+        for (step = 0; v && seq && step < 4; step++) {
+            const nmzp_val *nx = nmzp_get(v, "next");
+            long long id = -1;
+            int32_t *grown = realloc(seq, (ns + 1) * sizeof *seq), *back;
+            size_t nb = 0;
+            if (!grown) break;
+            seq = grown;
+            nmzp_get_int(nx && nx->n ? nx->items[(size_t)step % nx->n] : NULL, "id", &id);
+            seq[ns++] = (int32_t)id;
+            nmzp_val_free(v);
+            v = predict_step(names[mi], NULL, seq, ns, 5, 0, &e);
+            CHECK(v != NULL, "%s, step %d: predict ids: %s", names[mi], step + 1, nmzp_error_message(&e));
+            back = v ? answer_ids(v, &nb) : NULL;
+            CHECK(back && nb == ns && !memcmp(back, seq, ns * sizeof *seq) && !nmzp_get(v, "text"),
+                  "%s, step %d: the answer's ids are those sent (%lu of %lu)", names[mi], step + 1, (unsigned long)nb,
+                  (unsigned long)ns);
+            free(back);
+            CHECK(v && same_as_library(v, net, seq, ns, 5, why, sizeof why), "%s, step %d: %s", names[mi], step + 1, why);
+        }
+        nmzp_val_free(v);
+        v = NULL;
+        /* top past the vocabulary: every unit once */
+        v = seq ? predict_step(names[mi], NULL, seq, ns, 100000, 0, &e) : NULL;
+        CHECK(v && nmzp_get(v, "next") && (int)nmzp_get(v, "next")->n == V &&
+                  same_as_library(v, net, seq, ns, 100000, why, sizeof why),
+              "%s: top 100000 gives all %d units (%s %s)", names[mi], V, nmzp_error_message(&e), why);
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        /* refusals: an id out of range (V and -1), an empty sequence, ids of 6 bytes, text and ids both */
+        for (i = 0; seq && i < 2; i++) {
+            int32_t keep = seq[0];
+            seq[0] = i ? -1 : V;
+            v = predict_step(names[mi], NULL, seq, ns, 5, 0, &e);
+            CHECK(!v && e.code == NMZP_E_INVALID_ARGUMENT && strstr(nmzp_error_message(&e), "is not in the model's") &&
+                      !strchr(nmzp_error_message(&e), '_'),
+                  "%s: an id of %d: refused (%s)", names[mi], seq[0], nmzp_error_message(&e));
+            seq[0] = keep;
+            nmzp_val_free(v);
+            v = NULL;
+            nmzp_error_clear(&e);
+        }
+        for (i = 0; i < 2; i++) { /* an empty sequence or text: it begins after the model's end of a text */
+            int32_t end = (int32_t)nmz_net_end_unit(net), *back;
+            size_t nb = 0;
+            v = i ? predict_step(names[mi], "", NULL, 0, 5, 0, &e)
+                  : predict_step(names[mi], NULL, seq ? seq : (int32_t *)&V, 0, 5, 0, &e);
+            back = v ? answer_ids(v, &nb) : NULL;
+            CHECK(end >= 0 && back && nb == 1 && back[0] == end && same_as_library(v, net, &end, 1, 5, why, sizeof why) &&
+                      (!i || !strcmp(str_or(v, "text", "?"), "")),
+                  "%s: an empty %s begins after the end of a text (%d): %s %s", names[mi], i ? "text" : "sequence", end,
+                  nmzp_error_message(&e), why);
+            free(back);
+            nmzp_val_free(v);
+            v = NULL;
+            nmzp_error_clear(&e);
+        }
+        begin(&r, "models.predict");
+        nmzp_mw_kstr(&r.w, "name", names[mi]);
+        nmzp_mw_key(&r.w, "ids");
+        nmzp_mw_bin(&r.w, "abcdef", 6);
+        CHECK(call(g_admin, &r, &v, &e) == 1 && e.code == NMZP_E_INVALID_ARGUMENT, "%s: ids of 6 bytes: refused (%s)",
+              names[mi], nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        v = seq ? predict_step(names[mi], "the", seq, ns, 5, 0, &e) : NULL;
+        CHECK(!v && e.code == NMZP_E_BAD_REQUEST, "%s: text and ids both: refused (%s)", names[mi], nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        free(seq);
+        seq = NULL;
+        /* a sequence past the context (16, 8; the LSTM has none): the library's list, the last window's */
+        {
+            int *enc = NULL;
+            int64_t ne = 0;
+            int64_t ctx = nmz_net_context_length(net);
+            if (nmz_net_encode(net, text, 2000, &enc, &ne, NULL) == NMZ_OK && ne > 0 &&
+                (seq = malloc((size_t)ne * sizeof *seq)) != NULL) {
+                for (k = 0; k < (size_t)ne; k++) seq[k] = enc[k];
+                v = predict_step(names[mi], NULL, seq, (size_t)ne, 5, 0, &e);
+                CHECK(v && same_as_library(v, net, seq, (size_t)ne, 5, why, sizeof why),
+                      "%s: %lld ids past the context of %lld: %s %s", names[mi], (long long)ne, (long long)ctx,
+                      nmzp_error_message(&e), why);
+                if (v && ctx > 0 && ne > ctx) {
+                    nmzp_val *w2 = predict_step(names[mi], NULL, seq + ne - ctx, (size_t)ctx, 5, 0, &e);
+                    const nmzp_val *a = nmzp_get(v, "next"), *b = nmzp_get(w2, "next");
+                    int same = a && b && a->n == b->n;
+                    for (k = 0; same && k < a->n; k++) {
+                        long long x = -1, y = -2;
+                        double px = -1, py = -2;
+                        nmzp_get_int(a->items[k], "id", &x);
+                        nmzp_get_int(b->items[k], "id", &y);
+                        nmzp_get_num(a->items[k], "p", &px);
+                        nmzp_get_num(b->items[k], "p", &py);
+                        same = x == y && px == py;
+                    }
+                    CHECK(same, "%s: %lld ids and their last %lld give the same list", names[mi], (long long)ne,
+                          (long long)ctx);
+                    nmzp_val_free(w2);
+                }
+                nmzp_val_free(v);
+                v = NULL;
+                nmzp_error_clear(&e);
+                free(seq);
+                seq = NULL;
+            }
+            free(enc);
+        }
+        if (mi == 0) { /* BPE: a special token's text, read as the token with "special", as text without */
+            int b2;
+            int eot = nmz_bpe_find(nmz_net_tokenizer(net), "<|endoftext|>");
+            for (b2 = 0; b2 < 2; b2++) {
+                int found = 0;
+                v = predict_step(names[mi], "a<|endoftext|>b", NULL, 0, 3, !b2, &e);
+                seq = v ? answer_ids(v, &ns) : NULL;
+                for (k = 0; seq && k < ns; k++) found |= seq[k] == eot;
+                CHECK(v && eot >= 0 && found == !b2, "<|endoftext|> %s with special %s", found ? "is its token" : "is text",
+                      b2 ? "false" : "true");
+                free(seq);
+                seq = NULL;
+                nmzp_val_free(v);
+                v = NULL;
+            }
+        }
+        nmz_net_free(net);
+    }
+    { /* the stored model's revision: the same across predicts, another after a vocab_remove or an upload */
+        char rev[3][96] = {"", "", ""};
+        int32_t one = 1;
+        for (i = 0; i < 2; i++) {
+            v = predict_step("r6b-bpe", NULL, &one, 1, 2, 0, &e);
+            snprintf(rev[i], sizeof rev[i], "%s", str_or(v, "revision", ""));
+            nmzp_val_free(v);
+            v = NULL;
+            nmzp_error_clear(&e);
+        }
+        CHECK(rev[0][0] && !strcmp(rev[0], rev[1]), "r6b-bpe: the same revision in two predicts ('%s', '%s')", rev[0], rev[1]);
+        v = vocab_remove_of("r6b-bpe", " the", &e);
+        CHECK(v != NULL, "vocab_remove on r6b-bpe: %s", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+        v = predict_step("r6b-bpe", NULL, &one, 1, 2, 0, &e);
+        snprintf(rev[2], sizeof rev[2], "%s", str_or(v, "revision", ""));
+        nmzp_val_free(v);
+        v = NULL;
+        CHECK(rev[2][0] && strcmp(rev[2], rev[0]), "after a vocab_remove: another revision ('%s', before '%s')", rev[2],
+              rev[0]);
+        { /* an upload of the character model, changed */
+            nmz_net *cn = downloaded_net("r6b-chr");
+            char p[1100];
+            size_t fn = 0;
+            char *file = NULL;
+            v = predict_step("r6b-chr", NULL, &one, 1, 2, 0, &e);
+            snprintf(rev[0], sizeof rev[0], "%s", str_or(v, "revision", ""));
+            nmzp_val_free(v);
+            v = NULL;
+            path_in(p, sizeof p, "it-r6b-up.nmz");
+            if (cn) {
+                int li = nmz_net_layer_count(cn) - 1;
+                nmz_layer *l;
+                while (li > 0 && !nmz_layer_param_count(nmz_net_layer(cn, li))) li--; /* the last layer with weights */
+                l = nmz_net_layer(cn, li);
+                for (k = 0; l && k < (size_t)nmz_layer_param_count(l); k++)
+                    if (nmz_layer_param_value(l, (int)k)) nmz_layer_param_value(l, (int)k)->data[0] += 0.5f;
+                if (nmz_net_save(cn, p) == NMZ_OK) file = plat_read_file(p, 1 << 28, &fn);
+                nmz_net_free(cn);
+                remove(p);
+            }
+            CHECK(file && !strcmp(upload(g_admin, "models.upload", "r6b-chr", NULL, file, fn, NULL), "ok"),
+                  "r6b-chr uploaded, changed");
+            free(file);
+            v = predict_step("r6b-chr", NULL, &one, 1, 2, 0, &e);
+            snprintf(rev[1], sizeof rev[1], "%s", str_or(v, "revision", ""));
+            nmzp_val_free(v);
+            v = NULL;
+            CHECK(rev[0][0] && rev[1][0] && strcmp(rev[0], rev[1]), "after an upload: another revision ('%s', before '%s')",
+                  rev[1], rev[0]);
+        }
+    }
+    { /* a model with no end of a text (no line break in its vocabulary): an empty text or sequence is refused */
+        static const char *const nonl[] = {"text", "8", "8:embed", "8:lstm", "4:out", "--vocab", "r6b-nonl", "--seed", "1", NULL};
+        nmz_net *net;
+        int32_t none = 0;
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6b-nonl", "text", "abc cab bca abc cab bca", 23, NULL), "ok"),
+              "upload r6b-nonl");
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "r6b-nonl");
+        nmzp_mw_key(&r.w, "args");
+        nmzp_mw_arr(&r.w);
+        for (i = 0; nonl[i]; i++) nmzp_mw_str(&r.w, nonl[i]);
+        nmzp_mw_end_arr(&r.w);
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "models.create r6b-nonl: %s", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+        net = downloaded_net("r6b-nonl");
+        CHECK(net && nmz_net_end_unit(net) == -1, "r6b-nonl has no end of a text");
+        nmz_net_free(net);
+        for (i = 0; i < 2; i++) {
+            v = i ? predict_step("r6b-nonl", "", NULL, 0, 3, 0, &e) : predict_step("r6b-nonl", NULL, &none, 0, 3, 0, &e);
+            CHECK(!v && e.code == NMZP_E_INVALID_ARGUMENT && strstr(nmzp_error_message(&e), "no end of a text") &&
+                      !strchr(nmzp_error_message(&e), '_'),
+                  "an empty %s for a model with no end of a text: refused (%s)", i ? "text" : "sequence",
+                  nmzp_error_message(&e));
+            nmzp_val_free(v);
+            v = NULL;
+            nmzp_error_clear(&e);
+        }
+        v = predict_step("r6b-nonl", "cab", NULL, 0, 3, 0, &e); /* a text of its own: as any */
+        CHECK(v && nmzp_get(v, "next") && nmzp_get(v, "next")->n == 3, "r6b-nonl predicts after a text (%s)",
+              nmzp_error_message(&e));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+    }
+    /* a model that reads no text */
+    {
+        int32_t one = 0;
+        v = predict_step("it-xor", NULL, &one, 1, 3, 0, &e);
+        CHECK(!v && e.code == NMZP_E_INVALID_ARGUMENT, "ids for it-xor: refused (%s)", nmzp_error_message(&e));
+        nmzp_val_free(v);
+        nmzp_error_clear(&e);
+    }
+}
+
+/* (round 6b) a text holding a 0x00 byte, whole: a BPE model made to write token 0 (the byte 0x00), uploaded;
+ * models.generate's texts and a training job's samples keep their bytes past it (strlen stopped there) */
+static void t_nul_texts(void) {
+    nmz_net *net = downloaded_net("r6b-bpe");
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    char p[1100], id[24] = "";
+    int found = 0, i, k;
+    const nmzp_val *tx;
+    printf("round 6b: generated texts with a 0x00 byte, whole\n");
+    CHECK(net != NULL, "r6b-bpe read");
+    if (!net) return;
+    for (i = nmz_net_layer_count(net) - 1; i >= 0 && !found; i--) { /* the output's bias: token 0 all but certain */
+        nmz_layer *l = nmz_net_layer(net, i);
+        for (k = 0; k < nmz_layer_param_count(l) && !found; k++) {
+            nmz_tensor *b = nmz_layer_param_value(l, k);
+            if (!strcmp(nmz_layer_param_name(l, k), "b") && b && (int64_t)b->size == nmz_net_unit_count(net)) {
+                b->data[0] = 200.0f;
+                found = 1;
+            }
+        }
+    }
+    CHECK(found, "r6b-bpe has an output bias");
+    path_in(p, sizeof p, "it-r6b-nul.nmz");
+    CHECK(nmz_net_save(net, p) == NMZ_OK, "saved: %s", nmz_last_error());
+    nmz_net_free(net);
+    {
+        size_t n = 0;
+        char *file = plat_read_file(p, 1 << 28, &n);
+        CHECK(file && !strcmp(upload(g_admin, "models.upload", "r6b-nul", NULL, file, n, NULL), "ok"), "r6b-nul uploaded");
+        free(file);
+        remove(p);
+    }
+    begin(&r, "models.generate");
+    nmzp_mw_kstr(&r.w, "name", "r6b-nul");
+    nmzp_mw_kstr(&r.w, "prime", "the");
+    nmzp_mw_kint(&r.w, "length", 5);
+    nmzp_mw_kint(&r.w, "count", 2);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.generate r6b-nul: %s", nmzp_error_message(&e));
+    tx = nmzp_get(v, "texts");
+    for (k = 0; tx && k < (int)tx->n; k++)
+        CHECK(tx->items[k]->len == 8 && !memcmp(tx->items[k]->s, "the\0\0\0\0\0", 8),
+              "text %d: the prime and five 0x00 bytes, whole (%lu bytes)", k, (unsigned long)tx->items[k]->len);
+    CHECK(tx && tx->n == 2, "two texts");
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    begin(&r, "jobs.train"); /* a sample after each epoch */
+    nmzp_mw_kstr(&r.w, "model", "r6b-nul");
+    nmzp_mw_kstr(&r.w, "dataset", "r6b-text");
+    nmzp_mw_kstr(&r.w, "sample", "the");
+    nmzp_mw_kint(&r.w, "sample_length", 4);
+    nmzp_mw_key(&r.w, "options");
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "epochs", 1);
+    nmzp_mw_kfloat(&r.w, "lr", 1e-6);
+    nmzp_mw_end_map(&r.w);
+    submit_req(&r, id, sizeof id, "an epoch of r6b-nul with a sample");
+    v = job_end(id);
+    tx = nmzp_get(nmzp_get(v, "sample"), "texts");
+    {
+        const nmzp_val *t0 = tx && tx->n ? nmzp_get(tx->items[0], "text") : NULL;
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && t0 && t0->len == 4 && !memcmp(t0->s, "\0\0\0\0", 4),
+              "the job's sample: four 0x00 bytes, whole (%lu bytes, %s)", t0 ? (unsigned long)t0->len : 0UL,
+              str_or(v, "state", "?"));
+    }
+    nmzp_val_free(v);
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     const char *only = NULL;
@@ -8427,7 +8955,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("server on port %d\n", g_port);
-    if (only) { /* (2.3.0) one test that needs nothing before it */
+    if (only && strcmp(only, "conformance")) { /* (2.3.0) one test that needs nothing before it */
         if (!strcmp(only, "crash_resume")) t_crash_resume();
         else if (!strcmp(only, "rename_newest")) t_rename_newest();
         else if (!strcmp(only, "epoch_sync")) t_epoch_sync();
@@ -8444,8 +8972,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(only, "after_live")) t_after_live();
         else if (!strcmp(only, "round6a")) setup_xor(), t_round6a();
         else if (!strcmp(only, "sample_utf8")) setup_xor(), t_round6a(), t_sample_utf8();
-        else fprintf(stderr, "--only: crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes, "
-                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live or round6a "
+        else if (!strcmp(only, "round6b")) setup_xor(), t_round6b(), t_nul_texts();
+        else fprintf(stderr, "--only: conformance (the --conformance suite alone), crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes, "
+                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live, round6a or round6b "
                      "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
@@ -8459,6 +8988,7 @@ int main(int argc, char **argv) {
             t_gpu_job_peaks();
             t_gpu_stages();
             t_gpu_chat();
+            t_gpu_predict_ids();
             t_gpu_released();
         }
         proc_stop(&g_proc);
@@ -8490,6 +9020,12 @@ int main(int argc, char **argv) {
             if (t) fputs(t, stdout);
             free(t);
         }
+    }
+    if (only) { /* (round 6b) --only conformance: the suite alone, against this --server (an older one too) */
+        CHECK(g_conf[0], "--only conformance needs --conformance PATH");
+        proc_stop(&g_proc);
+        printf("%d checks, %d failed\n", g_checks, g_fails);
+        return g_fails ? 1 : 0;
     }
     setup_xor();
     t_protocol_version();
@@ -8539,6 +9075,8 @@ int main(int argc, char **argv) {
     t_token_model();
     t_round6a();
     t_sample_utf8();
+    t_round6b();
+    t_nul_texts();
     t_text_rows();
     t_cancel_readonly();
     t_limits();

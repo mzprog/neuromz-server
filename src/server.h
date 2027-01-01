@@ -423,6 +423,9 @@ int store_model_version(const char *project, const char *name, int64_t *version)
 /* the model's file and its stamp: a number that changes at every write of the file, in this process */
 int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
                            api_error *e);
+/* (round 6b) the same with the model's revision (an opaque str that every write of it changes) into rev[rn] */
+int store_model_file_revision(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
+                              char *rev, size_t rn, api_error *e);
 int store_model_stamp(const char *project, const char *name, unsigned long long *stamp); /* 0 = it exists */
 /* retention: ttl, downloaded, delete_after_training */
 void store_sweep(long long now);

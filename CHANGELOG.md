@@ -152,9 +152,35 @@ speaks has its own number (protocol 1,
 - (round 6a) Fixed counts are options (capability `count-options`): predict's
   `top` (10), test's `confusion_max` (100), and a training job's
   `health_rows`, with `[jobs] health_rows` (256) as its default.
+- (round 6b) Step-by-step generation (capability `predict-ids`):
+  `models.predict` takes a text model's sequence as `ids` (a bin of int32)
+  instead of `text`, so a client sends the prime once and then the ids it got
+  back with the chosen unit appended. A text model's answer carries the
+  sequence used (`ids`) and each next unit's `id`, raw `bytes` and visible
+  `label`; `special` reads a special token's text as that token. The list is
+  the library's (`nmz_net_next_units`), the same as a program's own model
+  gives; `top` has no bound but the vocabulary. An empty text or sequence
+  begins after the model's end of a text (`nmz_net_end_unit`), as generation
+  begins from an empty prime, so a client need not download the model to
+  find it; a model with none refuses it in a sentence. An id outside the
+  vocabulary and ids that are not whole int32 values are refused in a
+  sentence. Every `models.predict` answer carries the stored model's
+  `revision` (an opaque str of its creation, its version and the store's
+  write count, all kept in its metadata), which every write of the model
+  changes, so a client building a text step by step sees the model change.
 
 ### Changed
 
+- (round 6b) Generated text keeps its bytes past a 0x00 byte (a byte-level
+  BPE model can write one): `models.generate`'s texts and items, and a
+  training job's samples (its events, `jobs.status` and its record on disk)
+  are written with their lengths, not cut where `strlen` stopped.
+  `models.generate_stream` and chat turns sent every byte already.
+- (round 6b) A text model's `models.predict` reads the last context window of
+  a text longer than the model's context (it fed the whole text, which a
+  Transformer could not read past its window), and its probabilities are the
+  softmax of the last position's logits at temperature 1, the same as the
+  program's own models give (the server's own top-N code is gone).
 - (round 5e) `[limits] max_page` may be less than 1000, and the server starts
   with it: a list's `limit` above it gets a page of `max_page` items with
   `next` (it was refused, "limit is 1 to N"), and `server.info` says it as

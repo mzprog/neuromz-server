@@ -1092,92 +1092,129 @@ static void outputs_mp(nmzp_mw *w, nmz_net *net, const float *y, int64_t rows, i
     }
 }
 
-/* a unit and its probability, the likeliest first (the same: the smaller id first) */
-typedef struct unit_p {
-    float p;
-    int64_t id;
-} unit_p;
-
-static int unit_p_cmp(const void *a, const void *b) {
-    const unit_p *x = (const unit_p *)a, *y = (const unit_p *)b;
-    if (x->p != y->p) return x->p > y->p ? -1 : 1;
-    return x->id < y->id ? -1 : x->id > y->id;
+/* the next units of a text model after a sequence (the library's nmz_net_next_units, as the program's own models
+ * give them): "text" (encoded once) or (round 6b, capability predict-ids) "ids", the sequence's unit ids; "top" of
+ * them (10 by default; no bound but the vocabulary); "special": a special token's text in "text" is that token. An
+ * empty text or sequence begins after the model's end of a text (nmz_net_end_unit), as generate and the program do */
+static int predict_next(nmz_net *net, const nmzp_val *req, const char *text, const nmzp_val *idv, nmzp_mw *w, api_error *e) {
+    int *ids = NULL, bad = 0, special = 0;
+    int64_t n = 0, i, top = 10, m = 0;
+    nmz_next_unit *nu = NULL;
+    nmz_status s;
+    if (!nmz_net_is_sequence(net))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"%s\" is for text models; this one takes \"inputs\"", text ? "text" : "ids");
+    /* (round 6a: count-options) "top": how many of the most likely next units (it was 10, fixed) */
+    get_int(req, "top", 1, INT64_MAX, &top, e, &bad);
+    if (bad) return -1;
+    if (!nmz_net_unit_count(net))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "this model is not a text model (no vocabulary or tokenizer)");
+    nmzp_get_bool(req, "special", &special);
+    if (text && special) { /* special tokens' text as those tokens, as a prime is read */
+        nmz_unit_span *sp = NULL;
+        if ((s = nmz_net_tokenize(net, text, strlen(text), NMZ_TOKENIZE_SPECIAL, &sp, &n)) != NMZ_OK)
+            return api_lib_fail(e, s, "reading the text");
+        if (!(ids = malloc((size_t)(n ? n : 1) * sizeof *ids))) {
+            free(sp);
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " ids", n);
+        }
+        for (i = 0; i < n; i++) ids[i] = sp[i].id;
+        free(sp);
+    } else if (text) {
+        if (encode_text(net, text, 0, INT64_MAX, &ids, &n, e)) return -1; /* (2.3.0: any length; it was 100 000) */
+    } else {
+        size_t nb = 0;
+        const unsigned char *b = nmzp_bin(idv, &nb);
+        if (!b) return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is the sequence's unit ids, a bin of int32");
+        if (nb % 4)
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"ids\" has %zu bytes, which are not whole int32 ids", nb);
+        n = (int64_t)(nb / 4);
+        if (!(ids = malloc((n ? (size_t)n : 1) * sizeof *ids)))
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " ids", n);
+        for (i = 0; i < n; i++) {
+            int32_t v;
+            nmzp_i32_read(b + 4 * i, 1, &v);
+            ids[i] = (int)v;
+        }
+    }
+    if (n < 1) { /* (round 6b) no unit: the text begins after the model's end of a text, as generate begins */
+        int end = nmz_net_end_unit(net);
+        if (end < 0) {
+            free(ids);
+            if (text)
+                return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the text gives no %s, and this model has no end of a "
+                                                            "text to begin from: give a text to begin with",
+                                nmz_net_unit_name(net, 0));
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "the sequence is empty, and this model has no end of a text to "
+                                                        "begin from: give at least one %s", nmz_net_unit_name(net, 0));
+        }
+        free(ids);
+        if (!(ids = malloc(sizeof *ids))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        ids[0] = end;
+        n = 1;
+    }
+    s = nmz_net_next_units(net, ids, n, top, &nu, &m);
+    if (s != NMZ_OK) {
+        free(ids);
+        if (s == NMZ_ERR_ARG || s == NMZ_ERR_STATE) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
+        return api_lib_fail(e, s, "predict");
+    }
+    if (text) nmzp_mw_kstr(w, "text", text);
+    { /* (predict-ids) the sequence the units follow */
+        int32_t *iv = malloc((size_t)n * sizeof *iv);
+        if (!iv) {
+            free(ids);
+            free(nu);
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " ids", n);
+        }
+        for (i = 0; i < n; i++) iv[i] = (int32_t)ids[i];
+        nmzp_mw_key(w, "ids");
+        nmzp_mw_i32(w, iv, (size_t)n);
+        free(iv);
+    }
+    free(ids);
+    nmzp_mw_key(w, "next");
+    nmzp_mw_arr(w);
+    for (i = 0; i < m; i++) {
+        size_t bl = nmz_net_unit_bytes(net, nu[i].id, NULL, 0), ll = nmz_net_unit_label_size(net, nu[i].id, 0);
+        unsigned char *b = malloc(bl + 1);
+        char *l = malloc(ll ? ll : 1);
+        if (!b || !l) {
+            free(b);
+            free(l);
+            free(nu);
+            nmzp_mw_end_arr(w);
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for a unit's label");
+        }
+        nmz_net_unit_bytes(net, nu[i].id, b, bl);
+        b[bl] = '\0';
+        l[0] = '\0';
+        nmz_net_unit_label(net, nu[i].id, 0, l, ll ? ll : 1);
+        nmzp_mw_map(w);
+        /* as before: a character model's character, a token model's token as the views show it */
+        nmzp_mw_kstr(w, nmz_net_vocab(net) ? "char" : "token", nmz_net_vocab(net) ? (const char *)b : l);
+        api_size(w, "id", nu[i].id);
+        nmzp_mw_key(w, "bytes"); /* (predict-ids) the unit's raw bytes, and its label */
+        nmzp_mw_bin(w, b, bl);
+        nmzp_mw_kstr(w, "label", l);
+        nmzp_mw_kfloat(w, "p", nu[i].p);
+        nmzp_mw_end_map(w);
+        free(b);
+        free(l);
+    }
+    nmzp_mw_end_arr(w);
+    free(nu);
+    return 0;
 }
 
 int work_predict(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *e) {
-    const nmzp_val *in = nmzp_get(req, "inputs");
+    const nmzp_val *in = nmzp_get(req, "inputs"), *idv = nmzp_get(req, "ids");
     const char *text = nmzp_get_str(req, "text"), *dataset = nmzp_get_str(req, "dataset");
     int64_t nin = nmz_net_input_size(net), nout = nmz_net_output_size(net);
     int bad = 0;
     nmz_status s;
-    if (text) { /* the next unit of a text (character or token) */
-        int *ids = NULL;
-        int64_t n = 0, i, V, top = 10, k, m, *order;
-        nmz_tensor x = NMZ_TENSOR_EMPTY;
-        const nmz_tensor *y;
-        int64_t shape[2];
-        if (!nmz_net_is_sequence(net))
-            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "\"text\" is for text models; this one takes \"inputs\"");
-        /* (round 6a: count-options) "top": how many of the most likely next units (it was 10, fixed) */
-        get_int(req, "top", 1, INT64_MAX, &top, e, &bad);
-        if (bad) return -1;
-        if (encode_text(net, text, 1, INT64_MAX, &ids, &n, e)) return -1; /* (2.3.0: any length; it was 100 000) */
-        shape[0] = 1;
-        shape[1] = n;
-        if (nmz_tensor_init(&x, 2, shape) != NMZ_OK) {
-            free(ids);
-            return api_fail(e, NMZP_E_INTERNAL, "out of memory");
-        }
-        for (i = 0; i < n; i++) x.data[i] = (float)ids[i];
-        free(ids);
-        s = nmz_net_forward(net, &x, &y);
-        nmz_tensor_free(&x);
-        if (s != NMZ_OK) return api_lib_fail(e, s, "predict");
-        V = nout;
-        { /* the "top" most likely next units at the last position (10 by default), the likeliest first */
-            const float *p = y->data + (size_t)(n - 1) * (size_t)V;
-            m = V < top ? V : top;
-            unit_p *up = malloc((size_t)V * sizeof *up);
-            if (!up || !(order = malloc((size_t)m * sizeof *order))) {
-                free(up);
-                return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
-            }
-            for (k = 0; k < V; k++) up[k].p = p[k], up[k].id = k;
-            qsort(up, (size_t)V, sizeof *up, unit_p_cmp);
-            for (k = 0; k < m; k++) order[k] = up[k].id;
-            free(up);
-            nmzp_mw_kstr(w, "text", text);
-            nmzp_mw_key(w, "next");
-            nmzp_mw_arr(w);
-            for (k = 0; k < m; k++) {
-                char u[64] = {0};
-                nmzp_mw_map(w);
-                if (nmz_net_vocab(net)) { /* a character model: the character */
-                    nmz_utf8_encode(nmz_net_vocab(net)->codepoints[order[k]], u);
-                    nmzp_mw_kstr(w, "char", u);
-                } else { /* a model that reads tokens: the token as the views show it, and its id */
-                    char *t = NULL; /* (2.3.0) whole: a buffer it does not fill (it was cut at 63 bytes) */
-                    size_t cn = 64;
-                    for (;;) {
-                        char *nt = realloc(t, cn);
-                        if (!nt) break;
-                        t = nt;
-                        nmz_net_unit_label(net, (int)order[k], 0, t, cn); /* (a unit's id: an int, < the vocabulary) */
-                        if (strlen(t) + 1 < cn || cn > SIZE_MAX / 4) break;
-                        cn *= 2;
-                    }
-                    nmzp_mw_kstr(w, "token", t ? t : nmz_net_unit_label(net, (int)order[k], 0, u, sizeof u));
-                    free(t);
-                    api_size(w, "id", order[k]);
-                }
-                nmzp_mw_kfloat(w, "p", p[order[k]]);
-                nmzp_mw_end_map(w);
-            }
-            nmzp_mw_end_arr(w);
-            free(order);
-        }
-        return 0;
-    }
+    if (nmzp_is_nil(idv)) idv = NULL;
+    if (text && idv) return api_fail(e, NMZP_E_BAD_REQUEST, "send \"text\" or \"ids\", not both");
+    if (text || idv) return predict_next(net, req, text, idv, w, e); /* the next unit of a text (character or token) */
     if (nmz_net_is_sequence(net) && in)
         return api_fail(e, NMZP_E_INVALID_ARGUMENT, "a text model takes \"text\" (the characters so far)");
     if (dataset) { /* one sample of a dataset */
@@ -1563,13 +1600,21 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
                         "new_only: this model does not record its training items; give \"dataset\"");
     if (!v || !v->items) { /* running text (a BPE model too): one passage per seed */
         char **outs;
+        size_t *lens;
         if (!count) count = 1;
         g.seed = seed;
-        if (!(outs = calloc((size_t)count, sizeof *outs))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
-        {
-            nmz_status s = nmz_net_generate_batch(net, &g, (int)count, outs, NULL);
+        outs = calloc((size_t)count, sizeof *outs);
+        lens = calloc((size_t)count, sizeof *lens);
+        if (!outs || !lens) {
+            free(outs);
+            free(lens);
+            return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        }
+        { /* (round 6b) each text's bytes: a byte-level model may write a 0x00 byte, where strlen would stop */
+            nmz_status s = nmz_net_generate_batch_n(net, &g, (int)count, outs, NULL, lens);
             if (s != NMZ_OK) {
                 free(outs);
+                free(lens);
                 return api_lib_fail(e, s, "generate");
             }
         }
@@ -1580,19 +1625,27 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
             nmzp_buf t;
             nmzp_buf_init(&t);
             nmzp_buf_str(&t, g.prime ? g.prime : "");
-            nmzp_buf_str(&t, outs[i]);
-            nmzp_mw_str(w, t.data ? t.data : "");
+            nmzp_buf_add(&t, outs[i], lens[i]);
+            nmzp_mw_strn(w, t.data ? (const char *)t.data : "", t.data ? t.len : 0);
             nmzp_buf_free(&t);
             free(outs[i]);
         }
         nmzp_mw_end_arr(w);
         free(outs);
+        free(lens);
     } else { /* items: distinct ones, judged in seed order (the program's generate) */
         char **seen;
+        size_t *seen_len; /* (round 6b) each item's bytes */
         int64_t made = 0, attempts = 0, k;
         if (!count) count = 10;
         g.stop_at_end = 1;
-        if (!(seen = calloc((size_t)count, sizeof *seen))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        seen = calloc((size_t)count, sizeof *seen);
+        seen_len = calloc((size_t)count, sizeof *seen_len);
+        if (!seen || !seen_len) {
+            free(seen);
+            free(seen_len);
+            return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+        }
         nmzp_mw_kstr(w, "kind", "items");
         nmzp_mw_key(w, "items");
         nmzp_mw_arr(w);
@@ -1601,14 +1654,21 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
             int64_t left = most - attempts;
             int rows = count - made < 1024 ? (int)(count - made) : 1024, r; /* (at most 1024 a pass) */
             char **outs;
+            size_t *lens;
             nmz_status s;
             if (rows > left) rows = (int)left;
             g.seed = seed + (uint64_t)attempts;
             if (gen_aborted(NULL) || !(outs = calloc((size_t)rows, sizeof *outs))) break;
-            if ((s = nmz_net_generate_batch(net, &g, rows, outs, NULL)) != NMZ_OK) {
+            if (!(lens = calloc((size_t)rows, sizeof *lens))) {
                 free(outs);
+                break;
+            }
+            if ((s = nmz_net_generate_batch_n(net, &g, rows, outs, NULL, lens)) != NMZ_OK) { /* (round 6b: bytes) */
+                free(outs);
+                free(lens);
                 for (k = 0; k < made; k++) free(seen[k]);
                 free(seen);
+                free(seen_len);
                 return api_lib_fail(e, s, "generate");
             }
             for (r = 0; r < rows; r++) {
@@ -1620,18 +1680,20 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
                     continue;
                 }
                 attempts++;
-                len = strlen(out);
+                len = lens[r];
                 if (len && out[len - 1] == '\n') out[--len] = '\0';
-                for (k = 0; k < made && !dup; k++) dup = !strcmp(seen[k], out);
+                for (k = 0; k < made && !dup; k++) dup = seen_len[k] == len && !memcmp(seen[k], out, len);
                 if (len) {
                     nmzp_buf full;
                     nmzp_buf_init(&full);
                     nmzp_buf_str(&full, g.prime ? g.prime : "");
-                    nmzp_buf_str(&full, out);
+                    nmzp_buf_add(&full, out, len);
+                    nmzp_buf_add(&full, "", 1); /* (a C string for the checks below; the text is its bytes) */
                     known = data_file[0] ? line_in_file(data_file, full.data) : nmz_net_knows_item(net, full.data) > 0;
                     if (!dup && !(new_only && known)) {
                         nmzp_mw_map(w);
-                        nmzp_mw_kstr(w, "text", full.data);
+                        nmzp_mw_key(w, "text");
+                        nmzp_mw_strn(w, (const char *)full.data, full.len - 1);
                         nmzp_mw_kbool(w, "known", known);
                         nmzp_mw_end_map(w);
                     }
@@ -1641,14 +1703,17 @@ static int work_generate_with(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api
                     free(out);
                     continue;
                 }
+                seen_len[made] = len;
                 seen[made++] = out;
             }
             free(outs);
+            free(lens);
         }
         nmzp_mw_end_arr(w);
         api_size(w, "attempts", attempts);
         for (i = 0; i < made; i++) free(seen[i]);
         free(seen);
+        free(seen_len);
     }
     return 0;
 }

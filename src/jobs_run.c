@@ -93,13 +93,14 @@ static int checkpoint_due(const job *j) {
 static void make_sample(job *j, nmz_net *net, int epoch) {
     nmz_gen_opts g;
     char *text = NULL;
+    size_t len = 0;
     nmz_status s;
     if (!j->sample_prime) return;
     g = nmz_net_gen_opts(net); /* the model's temperature and end */
     g.prime = j->sample_prime;
     g.length = j->sample_length;
     g.seed = 1; /* the same draw each time: the texts differ by what the model learned */
-    if ((s = nmz_net_generate(net, &g, &text, NULL)) != NMZ_OK || !text) {
+    if ((s = nmz_net_generate_n(net, &g, &text, NULL, &len)) != NMZ_OK || !text) { /* (round 6b) its bytes */
         log_line(LOG_WARN, "job", "id=%s message=%s", j->id, log_quote(nmz_last_error()));
         free(text);
         return;
@@ -112,12 +113,13 @@ static void make_sample(job *j, nmz_net *net, int epoch) {
         nmzp_mw_init(&w, &b);
         nmzp_mw_map(&w);
         nmzp_mw_kint(&w, "epoch", epoch);
-        nmzp_mw_kstr(&w, "text", text);
+        nmzp_mw_key(&w, "text");
+        nmzp_mw_strn(&w, text, len);
         nmzp_mw_end_map(&w);
         if (!nmzp_mw_done(&w)) push_event(j, "sample", b.data, b.len);
         nmzp_buf_free(&b);
     }
-    add_sample(j, epoch, text);
+    add_sample(j, epoch, text, len);
     write_progress(j); /* (2.3.0: not synced; it was, after every epoch) */
     plat_unlock(&g_mu);
 }

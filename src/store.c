@@ -2269,6 +2269,16 @@ int store_model_version(const char *project, const char *name, int64_t *version)
 
 int store_model_file_stamp(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
                            api_error *e) {
+    return store_model_file_revision(project, name, path, n, stamp, NULL, 0, e);
+}
+
+/* (round 6b) the stored model's revision, read with its file under the one lock: its creation, its version and the
+ * store's count of writes when it was written (each kept in its metadata, so a restart keeps them), as one opaque
+ * str. Every write of the model changes it: a new version, a change in place (models.step, models.set, a reinit), an
+ * upload, a vocab_remove, a model of the name deleted and made again; a model whose metadata has no write count (an
+ * older store's) keeps a steady one until it is next written */
+int store_model_file_revision(const char *project, const char *name, char *path, size_t n, unsigned long long *stamp,
+                              char *rev, size_t rn, api_error *e) {
     mrec *m;
     int r = 0;
     plat_lock(&g_mu);
@@ -2280,6 +2290,7 @@ int store_model_file_stamp(const char *project, const char *name, char *path, si
         if (!m->stamp) m->stamp = ++g_stamp;
         *stamp = m->stamp;
         m->last_used = nmzp_now();
+        if (rev && rn) snprintf(rev, rn, "%lld.%lld.%lld", m->created, (long long)m->version, m->wseq);
     }
     plat_unlock(&g_mu);
     return r;
