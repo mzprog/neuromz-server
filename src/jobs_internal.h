@@ -25,8 +25,10 @@ struct prefetch; /* jobs_run.c: the next training job's datasets, parsed while t
 
 /* a job's files, by index into job.disk: its record, its events, a predict job's rows, and (2.3.0) its record as a
  * running job's progress made it, written without a sync (write_progress) */
-#define JOB_FILE_EXT {".json", ".events", ".out.csv", ".progress"}
-enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_PROGRESS, JOB_FILES };
+#define JOB_FILE_EXT {".json", ".events", ".out.csv", ".progress", ".in"}
+/* (round 6d) JOB_INPUT: a collect job's file, the one uploaded, kept until the job succeeds (a failed or cancelled
+ * job retried goes on after the chunks it added) */
+enum { JOB_RECORD, JOB_EVENTS, JOB_ROWS, JOB_PROGRESS, JOB_INPUT, JOB_FILES };
 
 #define JOB_SAMPLE_LENGTH 200  /* a sample's characters (tokens) when the request does not say (2.3.0: of any number;
                                 * it was at most 4000) */
@@ -104,7 +106,16 @@ typedef struct job {
     unsigned char *body; /* the request (an encoded map), decoded again by the worker */
     size_t body_n;
     char *config; /* the run's configuration, as the library says it; JT() */
-    char type[12];            /* train, predict, importance */
+    char type[12];            /* train, predict, importance, collect (round 6d) */
+    /* (round 6d) a collect job: the collection it adds its file's chunks to, and where it is: the file's byte at
+     * which the next chunk is looked for (its line there), the collection's next id when it got there (items of its
+     * source added after it, by a run cut short, are removed and added again), what it did so far */
+    char collection[NAME_N];
+    struct collect_state {
+        int64_t at, line, next_id, chunks, added, skipped, tokens, size;
+        int64_t (*ranges)[2]; /* the ids added, [first, last] */
+        int n_ranges, cap_ranges;
+    } co;
     char (*sets)[NAME_N];         /* the training datasets, in order (one, or a multi-file run) */
     int n_sets;
     char (*vsets)[NAME_N];        /* the validation datasets, joined in order (none, one, or several) */

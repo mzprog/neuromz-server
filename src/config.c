@@ -305,6 +305,43 @@ static const key k_keys[] = {
     {"chat", "idle_minutes", T_INT, "15", 0, NO_MAX, NULL, F(chat_idle_minutes),
      "A chat session unused this many minutes ends (its connection closing ends it too); 0 = only\n"
      "chat.close or the connection's end."},
+    {"collections", "dir", T_STR, "", 0, 0, NULL, F(collections_dir),
+     "Where the collections (texts and their vectors, for search and RAG) live, each project's in\n"
+     "a folder of its own: NAME.nmzc, its index NAME.nmzc.hnsw and NAME.meta.json. Counted in the\n"
+     "quotas. Empty = datasets_dir/.collections."},
+    {"collections", "hnsw_min_items", T_I64, "20000", 0, NO_MAX64, NULL, F(coll_hnsw_min_items),
+     "A collection of at least this many items keeps an HNSW index and searches through it (a\n"
+     "search asking for exact reads every vector); a smaller one is searched exactly. The index is\n"
+     "built when a collection reaches it, and kept up to date as items are added and removed."},
+    {"collections", "hnsw_m", T_I64, "16", 2, NO_MAX64, NULL, F(coll_hnsw_m),
+     "Links per node of the HNSW index (level 0 keeps twice as many). More: better results, more\n"
+     "memory (about 8 M bytes per item) and slower adds. A change rebuilds an index made otherwise."},
+    {"collections", "hnsw_ef_construction", T_I64, "200", 1, NO_MAX64, NULL, F(coll_hnsw_efc),
+     "Candidates looked at while an item is linked into the index: more, a better index, slower adds."},
+    {"collections", "hnsw_ef_search", T_I64, "100", 1, NO_MAX64, NULL, F(coll_hnsw_efs),
+     "Candidates a search through the index looks at (at least k): more, results nearer the exact\n"
+     "search's, slower searches."},
+    {"collections", "hnsw_rebuild_removed", T_INT, "20", 1, 100, NULL, F(coll_rebuild_removed),
+     "Percent of the index's nodes removed (marked, still used as paths) that rebuilds it."},
+    {"collections", "compact_removed", T_INT, "30", 0, 100, NULL, F(coll_compact_removed),
+     "Percent of a collection's items removed that rewrites its file without them (0 = never)."},
+    {"collections", "chunk_tokens", T_I64, "256", 1, NO_MAX64, NULL, F(coll_chunk_tokens),
+     "A file added to a collection is cut into chunks of about this many of the model's tokens\n"
+     "(at most its window), ending at a sentence or a line where one is near the end. A request\n"
+     "may ask for another length."},
+    {"collections", "chunk_overlap", T_I64, "32", 0, NO_MAX64, NULL, F(coll_chunk_overlap),
+     "Tokens each chunk shares with the one before it (less than chunk_tokens). A request may ask\n"
+     "for another overlap."},
+    {"collections", "search_k", T_I64, "10", 1, NO_MAX64, NULL, F(coll_search_k),
+     "The nearest items a search returns when the request does not say how many."},
+    {"collections", "batch_tokens", T_I64, "1024", 1, NO_MAX64, NULL, F(coll_batch_tokens),
+     "Tokens a collect job embeds together (its chunks in one batched pass, then added as one\n"
+     "write): more is faster, on a GPU most, and takes more memory for the pass (GPT-2 124M: about\n"
+     "0.5 GiB for 1024, 2 GiB for 4096); less shows progress and sees a cancel sooner. A batch that\n"
+     "does not fit in memory is split; a chunk longer than this is a batch of its own."},
+    {"collections", "idle_minutes", T_INT, "10", 0, NO_MAX, NULL, F(coll_idle_minutes),
+     "An open collection (its item table and its index in memory) unused this many minutes is\n"
+     "closed; the next request opens it again. 0 = kept open until it is deleted or the server stops."},
     {"trace", "enabled", T_BOOL, "true", 0, 0, NULL, F(trace_enabled), "Allow models.trace (one sample forward and backward, every value)."},
     {"trace", "max_events", T_I64, "2000", 1, NO_MAX64, NULL, F(trace_max_events), "Events per trace at most."},
     {"logging", "level", T_ENUM, "info", 0, 0, "debug|info|warn|error", F(log_level),

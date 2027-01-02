@@ -205,7 +205,7 @@ int server_run(int service_mode) {
         fprintf(stderr, "error: %s\n", err);
         return 2;
     }
-    if (store_init(err, sizeof err) || jobs_start(err, sizeof err)) {
+    if (store_init(err, sizeof err) || colls_init(err, sizeof err) || jobs_start(err, sizeof err)) {
         log_line(LOG_ERROR, "start", "message=%s", log_quote(err));
         fprintf(stderr, "error: %s\n", err);
         return 1;
@@ -230,6 +230,7 @@ int server_run(int service_mode) {
     }
     log_line(LOG_INFO, "stop", "message=%s", log_quote("stopping: running jobs are interrupted and resume after the restart"));
     jobs_stop();
+    colls_shutdown(); /* (round 6d) the open collections closed, their counts written */
     store_shutdown();
     dcache_shutdown();
     mcache_shutdown();

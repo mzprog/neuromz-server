@@ -75,6 +75,12 @@ typedef struct server_config {
     /* [trace] */
     int trace_enabled;
     int64_t trace_max_events;
+    /* (round 6d) [collections]: where they live ("" = datasets_dir/.collections), the HNSW index's and the file's
+     * tuning, the chunks a file is cut into, a search's k, minutes an open collection stays open unused */
+    char collections_dir[CFG_PATH];
+    int64_t coll_hnsw_min_items, coll_hnsw_m, coll_hnsw_efc, coll_hnsw_efs, coll_chunk_tokens, coll_chunk_overlap;
+    int64_t coll_search_k, coll_batch_tokens;
+    int coll_rebuild_removed, coll_compact_removed, coll_idle_minutes;
     /* [chat] sessions one user may hold (0: none), minutes unused before one ends (0: never) */
     int chat_sessions_per_user, chat_idle_minutes;
     /* [logging] */

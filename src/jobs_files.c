@@ -216,6 +216,10 @@ void fill_from_body(job *j) {
     api_error_clear(&e);
     nf = req ? nmzp_get_str(req, "normalize_from") : NULL;
     snprintf(j->norm_from, sizeof j->norm_from, "%s", nf && name_valid(nf) ? nf : "");
+    if (!strcmp(j->type, "collect")) { /* (round 6d) its collection: the request's "name" */
+        const char *cn = req ? nmzp_get_str(req, "name") : NULL;
+        snprintf(j->collection, sizeof j->collection, "%s", cn && name_valid(cn) ? cn : "");
+    }
     job_extras(j, req);
     nmzp_val_free(req);
 }
@@ -371,6 +375,29 @@ static void write_record(job *j, int sync) { /* lock held */
     nmzp_jw_kstr(&w, "error", j->err_code);
     nmzp_jw_kstr(&w, "message", JT(j->err_msg));
     nmzp_jw_knum(&w, "gpu_memory_peak_mb", j->gpu_peak_mb);
+    if (!strcmp(j->type, "collect")) { /* (round 6d) where a collect job is: it goes on from there */
+        int k;
+        nmzp_jw_key(&w, "collect");
+        nmzp_jw_obj(&w);
+        nmzp_jw_kint(&w, "at", j->co.at);
+        nmzp_jw_kint(&w, "line", j->co.line);
+        nmzp_jw_kint(&w, "next_id", j->co.next_id);
+        nmzp_jw_kint(&w, "chunks", j->co.chunks);
+        nmzp_jw_kint(&w, "added", j->co.added);
+        nmzp_jw_kint(&w, "skipped", j->co.skipped);
+        nmzp_jw_kint(&w, "tokens", j->co.tokens);
+        nmzp_jw_kint(&w, "size", j->co.size);
+        nmzp_jw_key(&w, "ids");
+        nmzp_jw_arr(&w);
+        for (k = 0; k < j->co.n_ranges; k++) {
+            nmzp_jw_arr(&w);
+            nmzp_jw_int(&w, j->co.ranges[k][0]);
+            nmzp_jw_int(&w, j->co.ranges[k][1]);
+            nmzp_jw_end_arr(&w);
+        }
+        nmzp_jw_end_arr(&w);
+        nmzp_jw_end_obj(&w);
+    }
     if (j->body) hexs(&w, "request_mp", j->body, j->body_n);
     if (j->result_mp) hexs(&w, "result_mp", j->result_mp, j->result_n);
     nmzp_jw_end_obj(&w);

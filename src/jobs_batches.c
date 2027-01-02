@@ -425,6 +425,20 @@ static int batch_payload(nmzp_buf *b, const job *j) { /* lock held */
     nmzp_buf_init(&d);
     nmzp_mw_init(&w, &d);
     nmzp_mw_map(&w);
+    if (j->type[0] && strcmp(j->type, "train")) { /* (round 6d) predict, importance, collect: the job's done and total
+                                                   * in its unit, as its object says them (they were a train's: 0) */
+        api_size(&w, "done", j->prog_done);
+        api_size(&w, "total", j->prog_total);
+        nmzp_mw_kstr(&w, "unit", !strcmp(j->type, "predict") ? "rows" : !strcmp(j->type, "collect") ? "bytes" : "passes");
+        if (!strcmp(j->type, "collect")) { /* the chunks cut and the items added so far */
+            api_size(&w, "chunks", j->co.chunks);
+            api_size(&w, "added", j->co.added);
+        }
+        nmzp_mw_end_map(&w);
+        r = nmzp_mw_done(&w) || event_payload(b, "batch", 0, d.data, d.len);
+        nmzp_buf_free(&d);
+        return r;
+    }
     nmzp_mw_kint(&w, "epoch", j->epoch + 1);
     api_size(&w, "batch", j->batch);
     api_size(&w, "batches", j->batches);

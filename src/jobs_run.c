@@ -381,6 +381,355 @@ out:
     return rc;
 }
 
+/* (round 6d) collect: the job's file (ID.in) cut into chunks of the model's tokens, each embedded and added to the
+ * collection, a batch at a time (the collection is written alone only while a batch is added: searches go on
+ * meanwhile). Its place is kept in the job's record after every batch; a run after a restart (or a retry) removes
+ * what a run cut short added after that place and goes on from it. A cancel keeps what was added (the result says
+ * it); the server's stop interrupts it, to go on after the restart. */
+#define COLLECT_READ (1 << 20) /* the file is read this many bytes at a time (more when a chunk needs more) */
+
+typedef struct collect_batch {
+    nmz_coll_new *items;
+    char **texts;
+    size_t *lens;
+    int64_t *tokens;
+    float *vecs;
+    int n;
+} collect_batch;
+
+static void batch_clear(collect_batch *b) {
+    int k;
+    for (k = 0; k < b->n; k++) {
+        free(b->texts[k]);
+        b->texts[k] = NULL;
+    }
+    b->n = 0;
+}
+
+static int add_range(job *j, int64_t first, int64_t last) { /* lock held */
+    struct collect_state *co = &j->co;
+    if (co->n_ranges && co->ranges[co->n_ranges - 1][1] + 1 == first) {
+        co->ranges[co->n_ranges - 1][1] = last;
+        return 0;
+    }
+    if (co->n_ranges == co->cap_ranges) {
+        int nc = co->cap_ranges ? co->cap_ranges * 2 : 8;
+        int64_t(*nr)[2] = realloc(co->ranges, (size_t)nc * sizeof *nr);
+        if (!nr) return -1;
+        co->ranges = nr;
+        co->cap_ranges = nc;
+    }
+    co->ranges[co->n_ranges][0] = first;
+    co->ranges[co->n_ranges][1] = last;
+    co->n_ranges++;
+    return 0;
+}
+
+/* the batch embedded together (the library's batched passes) and added; the job's place (at, line: where the chunk
+ * after it is looked for) recorded with it. A chunk with no unit the model knows is skipped. */
+static int collect_flush(job *j, nmz_net *net, collect_batch *b, const nmz_coll_model *m, int64_t at, int64_t line,
+                         api_error *e) {
+    coll_ref *ref;
+    nmz_coll *c;
+    int64_t first = -1, tokens = 0, skipped = 0;
+    nmz_status s;
+    int k, kept = 0;
+    if (b->n) {
+        s = nmz_net_embed_texts(net, (const char *const *)b->texts, b->lens, b->n, NMZ_EMBED_MEAN, b->vecs, b->tokens);
+        if (s != NMZ_OK) return api_lib_fail(e, s, "embedding the chunks");
+        for (k = 0; k < b->n; k++) { /* the kept ones first, in order */
+            if (!b->tokens[k]) {
+                free(b->texts[k]);
+                b->texts[k] = NULL;
+                skipped++;
+                continue;
+            }
+            tokens += b->tokens[k];
+            if (kept != k) {
+                b->items[kept] = b->items[k];
+                b->texts[kept] = b->texts[k];
+                b->texts[k] = NULL;
+                memcpy(b->vecs + (size_t)kept * (size_t)m->dim, b->vecs + (size_t)k * (size_t)m->dim,
+                       (size_t)m->dim * sizeof *b->vecs);
+            }
+            b->items[kept].vec = b->vecs + (size_t)kept * (size_t)m->dim;
+            kept++;
+        }
+        b->n = kept;
+    }
+    if (!b->n) {
+        plat_lock(&g_mu);
+        j->co.at = at;
+        j->co.line = line;
+        j->co.tokens += tokens;
+        j->co.skipped += skipped;
+        write_progress(j);
+        plat_unlock(&g_mu);
+        return 0;
+    }
+    { /* the quota, of the collection's owner (its use is counted as theirs), a batch at a time */
+        colls_meta cm;
+        int r = 0;
+        if (!colls_meta_read(j->project, j->collection, &cm)) {
+            r = store_room(j->project, cm.owner, colls_add_bytes(b->items, b->n, m->dim), "the chunks of this batch", e);
+            colls_meta_free(&cm);
+        }
+        if (r) return -1;
+    }
+    if (!(c = colls_take(j->project, j->collection, 1, &ref, e))) return -1;
+    s = nmz_coll_add(c, m, b->items, b->n, &first);
+    colls_give(ref, s == NMZ_OK);
+    if (s != NMZ_OK) {
+        if (s == NMZ_ERR_STATE)
+            return api_fail(e, NMZP_E_INVALID_ARGUMENT, "collection '%s': %s", j->collection, nmz_last_error());
+        return api_lib_fail(e, s, "adding to the collection");
+    }
+    plat_lock(&g_mu);
+    add_range(j, first, first + b->n - 1);
+    j->co.added += b->n;
+    j->co.skipped += skipped;
+    j->co.next_id = first + b->n;
+    j->co.at = at;
+    j->co.line = line;
+    j->co.tokens += tokens;
+    write_progress(j);
+    plat_unlock(&g_mu);
+    batch_clear(b);
+    return 0;
+}
+
+/* a run cut short after its last recorded place added items of its file after it: they go, to be added again */
+static int collect_undo(job *j, const char *source, api_error *e) {
+    coll_ref *ref;
+    nmz_coll *c;
+    int64_t id, removed = 0, *ids = NULL, n = 0, cap = 0;
+    nmz_coll_info in;
+    int r = 0;
+    if (!(c = colls_take(j->project, j->collection, 1, &ref, e))) return -1;
+    if (j->co.next_id < 0) { /* its first run: where the collection is now */
+        if (nmz_coll_info_get(c, &in) == NMZ_OK) j->co.next_id = in.next_id;
+        colls_give(ref, 0);
+        return 0;
+    }
+    for (id = j->co.next_id - 1; nmz_coll_next(c, id, &id) == NMZ_OK;) {
+        nmz_coll_item it;
+        if (nmz_coll_get(c, id, &it, NULL) != NMZ_OK) continue;
+        free(it.text);
+        if (strcmp(it.source, source)) continue;
+        if (n == cap) {
+            int64_t nc = cap ? cap * 2 : 64, *ni = realloc(ids, (size_t)nc * sizeof *ni);
+            if (!ni) {
+                r = api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+                break;
+            }
+            ids = ni;
+            cap = nc;
+        }
+        ids[n++] = id;
+    }
+    if (!r && n && nmz_coll_remove(c, ids, n, &removed) != NMZ_OK) r = api_lib_fail(e, NMZ_ERR_IO, "the collection");
+    colls_give(ref, n > 0);
+    free(ids);
+    if (removed)
+        log_line(LOG_INFO, "job", "id=%s message=%s items=%" PRId64, j->id,
+                 log_quote("removed the items a run cut short added after its last recorded place: added again"), removed);
+    return r;
+}
+
+static int run_collect(job *j, nmz_net *net, const nmzp_val *req, int on_gpu, double *gpu_t0, nmzp_mw *w, api_error *e) {
+    const char *source = nmzp_get_str(req, "file");
+    long long ck = g_srv.cfg.coll_chunk_tokens, ov = g_srv.cfg.coll_chunk_overlap;
+    int64_t D = nmz_net_embed_dim(net), size = 0, base, line, version = j->model_version;
+    char path[CFG_PATH], fp[17];
+    FILE *f = NULL;
+    char *buf = NULL;
+    size_t cap = COLLECT_READ, len = 0, rel = 0;
+    int eof = 0, rc = -1, stop = 0;
+    collect_batch b;
+    nmz_coll_model m;
+    int64_t per; /* chunks a batch: [collections] batch_tokens of them, embedded together and added as one record */
+    memset(&b, 0, sizeof b);
+    if (!source) source = "";
+    nmzp_get_int(req, "chunk", &ck);
+    nmzp_get_int(req, "overlap", &ov);
+    if (ck < 1 || ov < 0 || ov >= ck)
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "a chunk is 1 or more tokens and its overlap less than that (chunk "
+                        "%lld, overlap %lld)", ck, ov);
+    if (D <= 0 || nmz_net_embed_fingerprint(net, fp, sizeof fp) != NMZ_OK)
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s makes no embedding: it is not a text model with a layer before "
+                        "its output", j->model);
+    store_model_version(j->project, j->model, &version);
+    m.name = j->model;
+    m.version = version;
+    m.fingerprint = fp;
+    m.dim = D;
+    { /* the model is the collection's */
+        coll_ref *ref;
+        nmz_coll *c = colls_take(j->project, j->collection, 0, &ref, e);
+        nmz_status s;
+        if (!c) return -1;
+        s = nmz_coll_check_model(c, &m);
+        colls_give(ref, 0);
+        if (s != NMZ_OK) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "collection '%s': %s", j->collection, nmz_last_error());
+    }
+    if (collect_undo(j, source, e)) return -1;
+    plat_lock(&g_mu);
+    write_job(j); /* (its collection's next id when it starts: synced) */
+    base = j->co.at;
+    line = j->co.line > 0 ? j->co.line : 1;
+    size = j->co.size;
+    plat_unlock(&g_mu);
+    per = g_srv.cfg.coll_batch_tokens / ck;
+    if (per < 1) per = 1;
+    if ((uint64_t)per > SIZE_MAX / sizeof(float) / (uint64_t)D) per = 1;
+    if (!(b.items = calloc((size_t)per, sizeof *b.items)) || !(b.texts = calloc((size_t)per, sizeof *b.texts)) ||
+        !(b.lens = calloc((size_t)per, sizeof *b.lens)) || !(b.tokens = calloc((size_t)per, sizeof *b.tokens)) ||
+        !(b.vecs = malloc((size_t)per * (size_t)D * sizeof *b.vecs)) || !(buf = malloc(cap))) {
+        api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        goto out;
+    }
+    if (job_file(j->id, ".in", path, sizeof path) || !(f = plat_fopen(path, "rb")) || plat_fseek64(f, base)) {
+        api_fail(e, NMZP_E_INTERNAL, "cannot read the job's file (it may have been deleted)");
+        goto out;
+    }
+    begin_compute(j, on_gpu, gpu_t0);
+    set_progress(j, base, size);
+    for (;;) {
+        nmz_chunk c;
+        nmz_status s;
+        size_t k;
+        int64_t start_line = line;
+        if (j->cancel || j->interrupt) {
+            stop = 1;
+            break;
+        }
+        if (!eof && len - rel < cap / 2) { /* more of the file, the part before rel let go */
+            size_t got;
+            memmove(buf, buf + rel, len - rel);
+            base += (int64_t)rel;
+            len -= rel;
+            rel = 0;
+            got = fread(buf + len, 1, cap - len, f);
+            len += got;
+            if (got == 0) {
+                if (ferror(f)) {
+                    api_fail(e, NMZP_E_INTERNAL, "cannot read the job's file");
+                    goto out;
+                }
+                eof = 1;
+            }
+            continue;
+        }
+        s = nmz_net_chunk_next(net, buf, len, rel, ck, ov, eof, &c);
+        if (s != NMZ_OK) {
+            api_lib_fail(e, s, "cutting the file into chunks");
+            goto out;
+        }
+        if (c.more) { /* a chunk longer than what is read: a larger buffer */
+            char *nb;
+            if (eof) {
+                api_fail(e, NMZP_E_INTERNAL, "cutting the file into chunks: more asked past its end");
+                goto out;
+            }
+            if (rel == 0) {
+                if (cap > SIZE_MAX / 2 || !(nb = realloc(buf, cap * 2))) {
+                    api_fail(e, NMZP_E_OUT_OF_MEMORY, "a chunk needs more than %zu bytes of the file in memory", cap);
+                    goto out;
+                }
+                buf = nb;
+                cap *= 2;
+            }
+            eof = 0;
+            if (len - rel >= cap / 2) { /* (the read above skips while half the buffer is left: read now) */
+                size_t got;
+                memmove(buf, buf + rel, len - rel);
+                base += (int64_t)rel;
+                len -= rel;
+                rel = 0;
+                got = fread(buf + len, 1, cap - len, f);
+                len += got;
+                if (!got) eof = 1;
+            }
+            continue;
+        }
+        for (k = rel; k < c.start; k++) start_line += buf[k] == '\n';
+        if (c.end > c.start) { /* a chunk, kept for the batch (embedded with it) */
+            const size_t n = c.end - c.start;
+            nmz_coll_new *it = &b.items[b.n];
+            if (!(b.texts[b.n] = malloc(n + 1))) {
+                api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+                goto out;
+            }
+            memcpy(b.texts[b.n], buf + c.start, n);
+            b.texts[b.n][n] = '\0';
+            b.lens[b.n] = n;
+            it->text = b.texts[b.n];
+            it->len = n;
+            it->source = source;
+            it->start = base + (int64_t)c.start;
+            it->end = base + (int64_t)c.end;
+            it->line = start_line;
+            it->vec = NULL;
+            b.n++;
+            plat_lock(&g_mu);
+            j->co.chunks++;
+            plat_unlock(&g_mu);
+        }
+        for (k = rel; k < c.next; k++) line += buf[k] == '\n';
+        rel = c.next;
+        if (b.n == per || (eof && rel >= len)) {
+            if (collect_flush(j, net, &b, &m, base + (int64_t)rel, line, e)) goto out;
+            set_progress(j, base + (int64_t)rel, size);
+        }
+        if (eof && rel >= len) break;
+        if (c.end == c.start && eof) break; /* only spaces were left */
+    }
+    if (collect_flush(j, net, &b, &m, base + (int64_t)rel, line, e)) goto out; /* what a stop left in the batch */
+    if (stop && j->interrupt && !j->cancel) { /* the server stops: it goes on after the restart */
+        api_fail(e, NMZP_E_CANCELLED, "interrupted");
+        goto out;
+    }
+    set_progress(j, stop ? base + (int64_t)rel : size, size);
+    plat_lock(&g_mu);
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "collection", j->collection);
+    nmzp_mw_kstr(w, "file", source);
+    nmzp_mw_kint(w, "size", size);
+    api_size(w, "chunks", j->co.chunks);
+    api_size(w, "added", j->co.added);
+    api_size(w, "skipped", j->co.skipped);
+    nmzp_mw_key(w, "ids");
+    nmzp_mw_arr(w);
+    {
+        int r;
+        for (r = 0; r < j->co.n_ranges; r++) {
+            nmzp_mw_arr(w);
+            api_size_item(w, "ids", j->co.ranges[r][0]);
+            api_size_item(w, "ids", j->co.ranges[r][1]);
+            nmzp_mw_end_arr(w);
+        }
+    }
+    nmzp_mw_end_arr(w);
+    api_size(w, "tokens", j->co.tokens);
+    nmzp_mw_kint(w, "model_version", version);
+    nmzp_mw_kint(w, "chunk", ck);
+    nmzp_mw_kint(w, "overlap", ov);
+    nmzp_mw_kbool(w, "cancelled", j->cancel != 0);
+    nmzp_mw_end_map(w);
+    plat_unlock(&g_mu);
+    rc = 0;
+out:
+    if (f) fclose(f);
+    batch_clear(&b);
+    free(b.items);
+    free(b.texts);
+    free(b.lens);
+    free(b.tokens);
+    free(b.vecs);
+    free(buf);
+    return rc;
+}
+
 /* importance: the library's permutation importance over groups that may
  * overlap, the result in the job; progress in passes */
 static int importance_pass(int done, int total, void *ud) {
@@ -706,10 +1055,16 @@ static void stopped_by_server(job *j) {
     j->pending_resume = 1;
     j->elapsed = j->t0 > 0 ? nmzp_clock() - j->t0 : 0;
     snprintf(j->err_code, sizeof j->err_code, "shutting_down");
-    job_text(&j->err_msg,
-             "the server stopped while job %s ran: nothing was written; it runs again after the restart when that is "
-             "safe, or when it is retried",
-             j->id);
+    if (!strcmp(j->type, "collect")) /* (round 6d) what it added stays: it goes on from there */
+        job_text(&j->err_msg,
+                 "the server stopped while job %s ran: the %lld chunks added to %s so far stay; it goes on from there "
+                 "after the restart, or when it is retried",
+                 j->id, (long long)j->co.added, j->collection);
+    else
+        job_text(&j->err_msg,
+                 "the server stopped while job %s ran: nothing was written; it runs again after the restart when that "
+                 "is safe, or when it is retried",
+                 j->id);
     push_state(j, "state");
 }
 
@@ -1073,10 +1428,12 @@ void run_job(job *j) {
         nmzp_buf_init(&rb);
         nmzp_mw_init(&rw, &rb);
         plat_lock(&g_mu);
-        job_text(&j->config, "%s of %s on %s", j->type, j->model, j->dataset);
+        if (!strcmp(j->type, "collect")) job_text(&j->config, "collect into %s with %s", j->collection, j->model);
+        else job_text(&j->config, "%s of %s on %s", j->type, j->model, j->dataset);
         plat_unlock(&g_mu);
-        r = !strcmp(j->type, "predict") ? run_predict(j, net, req, limit, header, on_gpu, &gpu_t0, &rw, &e)
-                                        : run_importance(j, net, req, limit, header, on_gpu, &gpu_t0, &rw, &e);
+        r = !strcmp(j->type, "predict")   ? run_predict(j, net, req, limit, header, on_gpu, &gpu_t0, &rw, &e)
+            : !strcmp(j->type, "collect") ? run_collect(j, net, req, on_gpu, &gpu_t0, &rw, &e)
+                                          : run_importance(j, net, req, limit, header, on_gpu, &gpu_t0, &rw, &e);
         if (r || nmzp_mw_done(&rw)) {
             if (!r) api_fail(&e, NMZP_E_INTERNAL, "out of memory");
             nmzp_buf_free(&rb);
@@ -1090,6 +1447,11 @@ void run_job(job *j) {
         j->result_n = rb.len;
         j->has_result = 1;
         finish(j, j->cancel ? J_CANCELLED : J_SUCCEEDED);
+        if (!strcmp(j->type, "collect") && j->state == J_SUCCEEDED) { /* (round 6d) its file: done with */
+            char ip[CFG_PATH];
+            if (!job_file(j->id, ".in", ip, sizeof ip)) plat_remove(ip);
+            j->disk[JOB_INPUT] = 0;
+        }
         plat_unlock(&g_mu);
         goto done;
     }

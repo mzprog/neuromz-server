@@ -303,6 +303,7 @@ void store_datasets_json(const char *project, const char *sha, const char *curso
  * "name", "size"} (kinds: model, client_model, dataset, job, upload, import) */
 typedef struct store_use {
     long long models, client_models, datasets, jobs, uploads, imports;
+    long long collections; /* (round 6d) */
 } store_use;
 void store_use_of(const char *project, const char *owner, store_use *u, nmzp_mw *w);
 long long store_use_total(const store_use *u);
@@ -513,6 +514,53 @@ const char *dcache_last_source(void); /* this thread's last table: memory, disk 
                                          * or prepared (the dataset made ahead: work_data_prepare) */
 void dcache_note_source(const char *source);
 void dcache_shutdown(void);
+
+/* --------------------------------------------------------- collections */
+
+/* (round 6d, colls.c) collections: texts and their vectors in a project (PROTOCOL §12.11). The library's file
+ * (nmz_coll_*) and NAME.meta.json under [collections] dir; an open collection is shared by readers, written by one
+ * at a time (colls_take ... colls_give), closed when idle */
+typedef struct coll_ref coll_ref;
+typedef struct colls_meta {
+    char owner[NAME_N], model[NAME_N];
+    char *fingerprint; /* the model's when it was made (malloc'd; NULL none) */
+    int64_t created, changed, items, removed, next_id, dim, sources, version_oldest, version_newest, indexed;
+} colls_meta;
+int colls_init(char *err, size_t errn);
+void colls_shutdown(void);
+void colls_sweep(double now);
+nmz_coll_params colls_params(void);
+/* invalid_name for a name that is not a collection's (§1's characters, not a plain number, its files' length): 0 ok */
+int colls_name_check(const char *s, api_error *e);
+int colls_path(const char *project, const char *name, char *out, size_t n); /* NAME.nmzc */
+int colls_meta_read(const char *project, const char *name, colls_meta *m); /* 0 = it exists */
+void colls_meta_free(colls_meta *m);
+int colls_create(const char *project, const char *name, const user *u, const char *model, int64_t version,
+                 const char *fingerprint, int64_t dim, api_error *e);
+void colls_object(const char *project, const char *name, const colls_meta *m, nmzp_mw *w);
+int colls_json(const char *project, const char *name, nmzp_mw *w, api_error *e);
+void colls_list_json(const char *project, const char *model, const char *cursor, int64_t limit, nmzp_mw *w);
+/* the open collection for reading (shared) or writing (alone): NULL with e set; colls_give ends it (changed: a
+ * write changed it: its metadata written) */
+nmz_coll *colls_take(const char *project, const char *name, int write, coll_ref **ref, api_error *e);
+void colls_give(coll_ref *ref, int changed);
+int colls_index_building(const char *project, const char *name); /* its index's builder runs */
+long long colls_add_bytes(const nmz_coll_new *items, int64_t n, int64_t dim); /* for the quota */
+typedef void (*colls_item_fn)(nmzp_mw *w, const char *kind, const char *project, const char *name, long long size);
+/* the bytes of a project's (NULL: every project's) collections of owner (NULL: anyone's), each to item (NULL: none) */
+void colls_use(const char *project, const char *owner, long long *bytes, nmzp_mw *w, colls_item_fn item);
+int colls_count(const char *project);
+/* collections.delete: names or NAME* patterns; dry: only listed */
+int colls_delete(const char *project, const user *u, const char *const *pats, int n_pats, int dry, nmzp_mw *w,
+                 api_error *e);
+int colls_project_purge(const char *project);
+/* (jobs.c) the collect job writing a collection (waiting or running): its id, 1; 0 none. users: every one ("jobs":
+ * [id] into w, when w) and how many */
+int jobs_collection_writer(const char *project, const char *name, char *id, size_t n);
+int jobs_collection_users(const char *project, const char *name, nmzp_mw *w);
+/* collections.upload: a collect job for the file at `file` (moved into the job's folder), the job's object into w */
+int jobs_submit_collect(const char *project, const nmzp_val *req, const user *u, const char *model, const char *file,
+                        nmzp_mw *w, api_error *e);
 
 /* --------------------------------------------------------------- work */
 

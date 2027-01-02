@@ -1341,7 +1341,7 @@ int work_stage_values(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *
     nmz_stage_ask *ak = NULL;
     float *buf = NULL;
     int *ids = NULL, r = -1;
-    int64_t n = 0, pos = -1, total = 0, i, k, na;
+    int64_t n = 0, pos = -1, total = 0, i, k, na, *at = NULL; /* at: (round 6d) each ask's position read */
     nmz_tensor x = NMZ_TENSOR_EMPTY;
     nmz_status s;
     size_t avail;
@@ -1369,7 +1369,10 @@ int work_stage_values(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *
     if (asks->type != NMZP_ARRAY) return api_fail(e, NMZP_E_BAD_REQUEST, "\"asks\" is an array of {\"stage\", \"from\", \"count\"}");
     na = (int64_t)asks->n;
     if (na > INT32_MAX) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%" PRId64 " asks are more than one pass takes", na);
-    if (!(ak = calloc((size_t)na, sizeof *ak))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " asks", na);
+    if (!(ak = calloc((size_t)na, sizeof *ak)) || !(at = calloc((size_t)na, sizeof *at))) {
+        free(ak);
+        return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " asks", na);
+    }
     for (k = 0; k < na; k++) {
         const nmzp_val *a = asks->items[k];
         long long st = 0, f = 0, c = 0;
@@ -1412,7 +1415,7 @@ int work_stage_values(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *
             goto out;
         }
         if (pos < 0) pos = n - 1;
-        s = nmz_net_stage_values(net, ids, n, NULL, pos, ak, (int)na);
+        s = nmz_net_stage_values_at(net, ids, n, NULL, pos, ak, (int)na, at);
     } else {
         int64_t rows = 0, shape[NMZ_MAX_RANK + 1];
         int rank = 1, d;
@@ -1427,7 +1430,8 @@ int work_stage_values(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *
         }
         memcpy(x.data, vals, (size_t)x.size * sizeof(float));
         free(vals);
-        s = nmz_net_stage_values(net, NULL, 0, &x, pos, ak, (int)na);
+        s = nmz_net_stage_values_at(net, NULL, 0, &x, pos, ak, (int)na, at);
+        if (s == NMZ_OK && na > 0) pos = at[0]; /* (round 6d) the position read (-1 resolved), not -1 */
     }
     if (s != NMZ_OK) {
         if (s == NMZ_ERR_ARG || s == NMZ_ERR_STATE) api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
@@ -1452,6 +1456,7 @@ int work_stage_values(nmz_net *net, const nmzp_val *req, nmzp_mw *w, api_error *
     for (k = 0; k < na; k++) {
         nmzp_mw_map(w);
         nmzp_mw_kint(w, "stage", ak[k].stage);
+        api_size(w, "pos", at[k]); /* (round 6d) the position this ask was read at */
         api_size(w, "from", ak[k].from);
         api_size(w, "count", ak[k].count);
         nmzp_mw_key(w, "input");
@@ -1468,6 +1473,7 @@ out:
     nmz_tensor_free(&x);
     free(ids);
     free(buf);
+    free(at);
     free(ak);
     return r;
 }

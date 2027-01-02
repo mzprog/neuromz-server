@@ -1088,6 +1088,37 @@ static void test_sizes(void) {
     }
 }
 
+/* (round 6d) collections: their names and their [collections] settings */
+static void test_collections(void) {
+    server_config c = {0};
+    char err[600];
+    api_error e = {0};
+    {
+        FILE *ef = fopen("t_colls.conf", "w");
+        if (ef) fclose(ef);
+        CHECK(config_load(&c, "t_colls.conf", NULL, 0, err, sizeof err) == 0); /* the defaults */
+        remove("t_colls.conf");
+    }
+    CHECK(c.coll_hnsw_min_items == 20000 && c.coll_hnsw_m == 16 && c.coll_hnsw_efc == 200 && c.coll_hnsw_efs == 100 &&
+          c.coll_rebuild_removed == 20 && c.coll_compact_removed == 30 && c.coll_chunk_tokens == 256 &&
+          c.coll_chunk_overlap == 32 && c.coll_search_k == 10 && c.coll_batch_tokens == 1024 && c.coll_idle_minutes == 10 && !c.collections_dir[0]);
+    CHECK(config_parse_text(&c, "[collections]\nhnsw_min_items = 0\nchunk_tokens = 1000000\nidle_minutes = 0\n", "t.conf",
+                            err, sizeof err) == 0 &&
+          c.coll_hnsw_min_items == 0 && c.coll_chunk_tokens == 1000000 && c.coll_idle_minutes == 0);
+    CHECK(config_parse_text(&c, "[collections]\nhnsw_rebuild_removed = 0\n", "t.conf", err, sizeof err) != 0 &&
+          strstr(err, "hnsw_rebuild_removed"));
+    CHECK(config_parse_text(&c, "[collections]\nhnsw_m = 1\n", "t.conf", err, sizeof err) != 0);
+    config_free(&c);
+    CHECK(colls_name_check("docs", &e) == 0);
+    CHECK(colls_name_check("manuals-2027.v1", &e) == 0);
+    CHECK(colls_name_check("12", &e) != 0 && e.code == NMZP_E_INVALID_NAME && strstr(api_error_text(&e), "plain number"));
+    api_error_clear(&e);
+    CHECK(colls_name_check("a/b", &e) != 0 && e.code == NMZP_E_INVALID_NAME);
+    api_error_clear(&e);
+    CHECK(colls_name_check("", &e) != 0);
+    api_error_clear(&e);
+}
+
 int main(void) {
     test_chat_sessions();
     test_limits();
@@ -1098,6 +1129,7 @@ int main(void) {
     test_long_paths();
     test_private_files();
     test_settings_queue();
+    test_collections();
     printf("%d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

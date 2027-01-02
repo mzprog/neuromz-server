@@ -705,7 +705,8 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
     f->body = body;
     nmzp_buf_init(&f->body_buf);
     f->size = (uint64_t)size;
-    if (stream && (!strcmp(op, "datasets.upload") || !strcmp(op, "models.import_upload"))) { /* resume, offset, sha256 */
+    if (stream && (!strcmp(op, "datasets.upload") || !strcmp(op, "models.import_upload") ||
+                   !strcmp(op, "collections.upload"))) { /* resume, offset, sha256 (round 6d: a collection's file too) */
         int res = 0, imp = op[0] == 'm';
         nmzp_get_bool(v, "resume", &res);
         if (res || imp) { /* a model's file is always resumable, kept on disk */
@@ -715,7 +716,7 @@ static int on_request(conn *c, const nmzp_frame_head *h, const nmzp_buf *pl) {
             nmzp_get_int(v, "offset", &off);
             if (nm && nmzp_name_valid(nm)) { /* (2.3.0) a name of any length its files take: invalid_name past it */
                 api_error ne = {0};
-                if (store_name_check(imp ? "model" : "dataset", nm, &ne)) {
+                if (op[0] == 'c' ? colls_name_check(nm, &ne) : store_name_check(imp ? "model" : "dataset", nm, &ne)) {
                     nmzp_val_free(v);
                     free(f);
                     send_code(c, h->id, ne.code, api_error_text(&ne), NULL, 0);
@@ -1143,6 +1144,7 @@ int conn_run(char *err, size_t errn) {
         if (nmzp_clock() - last_sweep > g_srv.cfg.sweep_s) { /* ([storage] sweep_s) */
             store_sweep(nmzp_now());
             partial_sweep(nmzp_now());
+            colls_sweep(nmzp_clock()); /* (round 6d) collections unused for [collections] idle_minutes closed */
             jobs_sweep(nmzp_now());
             last_sweep = nmzp_clock();
         }

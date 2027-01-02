@@ -1334,6 +1334,7 @@ static void project_object(const a_project *p, const request *rq, const p_info *
         nmzp_mw_kint(w, "jobs", pi->use.jobs);
         nmzp_mw_kint(w, "uploads", pi->use.uploads);
         nmzp_mw_kint(w, "imports", pi->use.imports);
+        nmzp_mw_kint(w, "collections", pi->use.collections); /* (round 6d) */
         nmzp_mw_end_map(w);
         if (pi->last_used > 0) nmzp_mw_kint(w, "last_used", pi->last_used);
         else nmzp_mw_knil(w, "last_used");
@@ -1440,7 +1441,7 @@ int op_projects_delete(request *rq, nmzp_mw *w, api_error *e) {
     if (!strcmp(name, DEFAULT_PROJECT)) return api_fail(e, NMZP_E_FORBIDDEN, "the project default stays");
     if (jobs_active_in(name)) return api_fail(e, NMZP_E_CONFLICT, "jobs of project '%s' are queued or running: cancel them first", name);
     if (store_project_usage(name) > 0 || store_project_count(name) > 0) {
-        if (!force) return api_fail(e, NMZP_E_CONFLICT, "project '%s' holds models or datasets (\"force\": true deletes them too)", name);
+        if (!force) return api_fail(e, NMZP_E_CONFLICT, "project '%s' holds models, datasets or collections (\"force\": true deletes them too)", name);
         if (store_project_purge(name, e)) return -1;
     }
     jobs_forget_project(name);

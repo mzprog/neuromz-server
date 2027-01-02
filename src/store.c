@@ -221,7 +221,7 @@ static int may_change(const user *u, const char *project, const char *owner) {
 static int partial_dir(char *out, size_t n);
 
 long long store_use_total(const store_use *u) {
-    return u->models + u->client_models + u->datasets + u->jobs + u->uploads + u->imports;
+    return u->models + u->client_models + u->datasets + u->jobs + u->uploads + u->imports + u->collections;
 }
 
 static void item(nmzp_mw *w, const char *kind, const char *project, const char *name, long long size) {
@@ -300,6 +300,7 @@ static void partial_use(const char *project, const char *owner, store_use *u, nm
 static void other_use(const char *project, const char *owner, store_use *u, nmzp_mw *w) {
     u->jobs += jobs_usage(project, owner, w);
     partial_use(project, owner, u, w);
+    colls_use(project, owner, &u->collections, w, w ? item : NULL); /* (round 6d) */
 }
 
 void store_use_of(const char *project, const char *owner, store_use *u, nmzp_mw *w) {
@@ -358,7 +359,7 @@ int store_project_count(const char *project) {
     for (m = g_models; m; m = m->next) n += !strcmp(m->project, project);
     for (d = g_sets; d; d = d->next) n += !strcmp(d->project, project);
     plat_unlock(&g_mu);
-    return n;
+    return n + colls_count(project); /* (round 6d) its collections too */
 }
 
 /* the quotas a write must fit, and the use outside the store's lists: read before the lock (settings take the
@@ -2149,6 +2150,7 @@ int store_project_purge(const char *project, api_error *e) {
         free_set(d);
     }
     plat_unlock(&g_mu);
+    colls_project_purge(project); /* (round 6d) */
     return 0;
 }
 

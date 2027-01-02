@@ -446,6 +446,68 @@ sessions_per_user = 4
 # 0 or more
 idle_minutes = 15
 
+[collections]
+
+# Where the collections (texts and their vectors, for search and RAG) live, each project's in
+# a folder of its own: NAME.nmzc, its index NAME.nmzc.hnsw and NAME.meta.json. Counted in the
+# quotas. Empty = datasets_dir/.collections.
+dir = ""
+
+# A collection of at least this many items keeps an HNSW index and searches through it (a
+# search asking for exact reads every vector); a smaller one is searched exactly. The index is
+# built when a collection reaches it, and kept up to date as items are added and removed.
+# 0 or more
+hnsw_min_items = 20000
+
+# Links per node of the HNSW index (level 0 keeps twice as many). More: better results, more
+# memory (about 8 M bytes per item) and slower adds. A change rebuilds an index made otherwise.
+# 2 or more
+hnsw_m = 16
+
+# Candidates looked at while an item is linked into the index: more, a better index, slower adds.
+# 1 or more
+hnsw_ef_construction = 200
+
+# Candidates a search through the index looks at (at least k): more, results nearer the exact
+# search's, slower searches.
+# 1 or more
+hnsw_ef_search = 100
+
+# Percent of the index's nodes removed (marked, still used as paths) that rebuilds it.
+# 1..100
+hnsw_rebuild_removed = 20
+
+# Percent of a collection's items removed that rewrites its file without them (0 = never).
+# 0..100
+compact_removed = 30
+
+# A file added to a collection is cut into chunks of about this many of the model's tokens
+# (at most its window), ending at a sentence or a line where one is near the end. A request
+# may ask for another length.
+# 1 or more
+chunk_tokens = 256
+
+# Tokens each chunk shares with the one before it (less than chunk_tokens). A request may ask
+# for another overlap.
+# 0 or more
+chunk_overlap = 32
+
+# The nearest items a search returns when the request does not say how many.
+# 1 or more
+search_k = 10
+
+# Tokens a collect job embeds together (its chunks in one batched pass, then added as one
+# write): more is faster, on a GPU most, and takes more memory for the pass (GPT-2 124M: about
+# 0.5 GiB for 1024, 2 GiB for 4096); less shows progress and sees a cancel sooner. A batch that
+# does not fit in memory is split; a chunk longer than this is a batch of its own.
+# 1 or more
+batch_tokens = 1024
+
+# An open collection (its item table and its index in memory) unused this many minutes is
+# closed; the next request opens it again. 0 = kept open until it is deleted or the server stops.
+# 0 or more
+idle_minutes = 10
+
 [trace]
 
 # Allow models.trace (one sample forward and backward, every value).

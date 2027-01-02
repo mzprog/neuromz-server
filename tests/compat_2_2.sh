@@ -14,7 +14,9 @@
 # folder: every model, version, dataset and job is listed as before (the same program lists both), the saved
 # versions give the same predictions, tests and generated text, the files written by the old server are unchanged,
 # the stopped stage goes on from its 2.2 checkpoint, both plans run to their end, and the old program still works
-# with the new server.
+# with the new server. (The new server takes the optimizer state out of the older versions of a model, as 2.3.0's
+# round 5e meant: [storage] version_optimizer_state = newest. A version its log says it stripped may be smaller in
+# the listing, by exactly what the log says, and its file may differ; the predictions check shows its weights kept.)
 #
 # Everything is inside DIR: HOME, the XDG folders and NEUROMZ_CLIENT_CONFIG point there, and the servers listen on
 # a port of their own (never 6769). Nothing is read from or written to the user's own folders.
@@ -77,6 +79,19 @@ trap '[ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null' EXIT
 CLI=$OLD_CLI
 nmz() { "$CLI" "$@"; }
 json() { "$NEW_CLI" --json "$@"; } # the same program lists both servers
+
+# the versions the new server's log says it stripped of their optimizer state: {model: (bytes before, bytes after)}
+STRIPPED='
+def stripped(log):
+    out = {}
+    for line in open(log, errors="replace"):
+        if "optimizer state taken out" not in line:
+            continue
+        f = dict(w.split("=", 1) for w in line.split() if "=" in w and not w.startswith("message="))
+        if "model" in f and "bytes" in f and "bytes_before" in f:
+            out[f["model"]] = (int(f["bytes_before"]), int(f["bytes"]))
+    return out
+'
 
 # the program's --json: {"steps": [{"step", "ok", KEY: ...}]}; KEY's value
 UNWRAP='
@@ -198,10 +213,12 @@ echo "== the 2.3.0 server on the same folder"
 start "$NEW_SRV"
 CLI=$NEW_CLI
 listings "$T/new"
-python3 - "$T" "$P2" "$Q2" "$Q3" "$UNWRAP" <<'PY' && ok "every model, version, dataset and job listed as before" || bad "the listings differ"
+python3 - "$T" "$P2" "$Q2" "$Q3" "$UNWRAP" "$STRIPPED" "$D/server.log" <<'PY' && ok "every model, version, dataset and job listed as before" || bad "the listings differ"
 import json, sys, glob, os
 t, p2, q2, q3 = sys.argv[1:5]
 exec(sys.argv[5])
+exec(sys.argv[6])
+strip = stripped(sys.argv[7])
 moving = {q2, q3}  # the stopped stage goes on, the one after it waits for it
 moving_models = {"m-q", "m-q@checkpoint"}  # they train while the old server is listed
 # a key of the old listing that the new one must give as it was: every key but these (keys the new server adds
@@ -243,6 +260,13 @@ for kind, key in (("models", "name"), ("datasets", "name")):
     for n in sorted(set(a) - set(b)):
         print(f"     | {kind}: {n} is gone"); bad = 1
     for n in sorted(set(a) & set(b) - moving_models):
+        if kind == "models" and n in strip and a[n].get("size") != b[n].get("size"):
+            # stripped of its optimizer state: its size as the log says, the rest as it was
+            before, after = strip[n]
+            if (a[n].get("size"), b[n].get("size")) != (before, after):
+                print(f"     | models {n} size: {a[n].get('size')!r} -> {b[n].get('size')!r}, the log's {before} -> {after}"); bad = 1
+            a[n] = dict(a[n]); b[n] = dict(b[n])
+            del a[n]["size"], b[n]["size"]
         for d in differ(a[n], b[n]):
             print(f"     | {kind} {n} {d}"); bad = 1
 a = {x["id"]: x for x in items(load(f"{t}/old.jobs.json"))}
@@ -283,18 +307,25 @@ RE=$(field "$Q2" resumed epoch)
 [ "$(field "$LONG" state)" = cancelled ] && ok "the cancelled job is still cancelled" || bad "the cancelled job: $(field "$LONG" state)"
 # the files the old server wrote and nothing has trained since: unchanged, byte for byte
 (cd "$D" && find models datasets -type f ! -name '*.meta.json' ! -name '*.tmp' -print0 | sort -z | xargs -0 sha256sum) >"$T/new.files"
-python3 - "$T/old.files" "$T/new.files" <<'PY' && ok "the files written by the 2.2.0 server are there, unchanged (but those the plans trained)" || bad "files changed or lost"
-import sys
+python3 - "$T/old.files" "$T/new.files" "$STRIPPED" "$D/server.log" "$D" <<'PY' && ok "the files written by the 2.2.0 server are there, unchanged (but those the plans trained, and the older versions stripped of their optimizer state, as the log says)" || bad "files changed or lost"
+import os, sys
+exec(sys.argv[3])
+strip = stripped(sys.argv[4])
 def read(p):
     return {l.split(None, 1)[1].strip(): l.split()[0] for l in open(p)}
 a, b = read(sys.argv[1]), read(sys.argv[2])
 trained = ("/m-p.nmz", "/m-q.nmz", "/m-q@checkpoint.nmz", "/m-p@checkpoint.nmz")  # the plans trained them
-bad = 0
+bad = n_strip = 0
 for f in sorted(a):
+    name = os.path.basename(f)[:-4] if f.endswith(".nmz") else None
     if f not in b:
         print(f"     | {f} is gone"); bad = 1
     elif a[f] != b[f] and not f.endswith(trained):
-        print(f"     | {f} changed"); bad = 1
+        if name in strip and os.path.getsize(os.path.join(sys.argv[5], f)) == strip[name][1]:
+            n_strip += 1  # its optimizer state taken out: the size the log says
+        else:
+            print(f"     | {f} changed"); bad = 1
+print(f"     | {n_strip} older version(s) stripped of their optimizer state, as the log says: {', '.join(sorted(strip)) or 'none'}")
 sys.exit(bad)
 PY
 if grep -q "level=error" "$D/server.log"; then bad "errors in the log"; grep "level=error" "$D/server.log" | head -5 | sed 's/^/     | /'; else ok "no errors in the log"; fi

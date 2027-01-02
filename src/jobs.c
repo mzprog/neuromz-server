@@ -275,10 +275,15 @@ void job_object(const job *j, nmzp_mw *w) { /* lock held */
     time_or_nil(w, "created", j->created);
     time_or_nil(w, "started", j->started);
     time_or_nil(w, "finished", j->finished);
-    if (j->type[0] && strcmp(j->type, "train")) { /* predict: rows, importance: passes over the data */
+    if (j->type[0] && strcmp(j->type, "train")) { /* predict: rows, importance: passes over the data, collect: bytes */
         api_size(w, "done", j->prog_done);
         api_size(w, "total", j->prog_total);
-        nmzp_mw_kstr(w, "unit", !strcmp(j->type, "predict") ? "rows" : "passes");
+        nmzp_mw_kstr(w, "unit", !strcmp(j->type, "predict") ? "rows" : !strcmp(j->type, "collect") ? "bytes" : "passes");
+        if (!strcmp(j->type, "collect")) { /* (round 6d) its collection, the chunks added so far */
+            nmzp_mw_kstr(w, "collection", j->collection);
+            api_size(w, "chunks", j->co.chunks);
+            api_size(w, "added", j->co.added);
+        }
     } else {
         api_size(w, "done", j->batches_done);
         api_size(w, "total", steps_total(j) > j->batches_done ? steps_total(j) : j->state == J_SUCCEEDED ? j->batches_done : steps_total(j));
@@ -609,6 +614,7 @@ void free_job(job *j) {
     free(j->err_msg);
     free(j->waiting);
     free(j->tags);
+    free(j->co.ranges);
     free(j);
 }
 
@@ -1360,6 +1366,35 @@ static void load_job(const char *file, void *ud) {
             }
         }
     }
+    if ((r = nmzp_json_get(o, "collect")) && r->type == NMZP_JSON_OBJECT) { /* (round 6d) a collect job's place */
+        const nmzp_json *rg = nmzp_json_get(r, "ids");
+        size_t k;
+#define C(field, key)                                                                                                  \
+    if (nmzp_json_get_num(r, key, &d)) j->co.field = (int64_t)d
+        C(at, "at");
+        C(line, "line");
+        C(next_id, "next_id");
+        C(chunks, "chunks");
+        C(added, "added");
+        C(skipped, "skipped");
+        C(tokens, "tokens");
+        C(size, "size");
+#undef C
+        if (rg && rg->type == NMZP_JSON_ARRAY && rg->n && rg->n < INT_MAX &&
+            (j->co.ranges = malloc(rg->n * sizeof *j->co.ranges)) != NULL) {
+            j->co.cap_ranges = (int)rg->n;
+            for (k = 0; k < rg->n; k++) {
+                const nmzp_json *pr = nmzp_json_at(rg, k);
+                double a0, a1;
+                if (pr && pr->type == NMZP_JSON_ARRAY && pr->n == 2 && nmzp_json_num(nmzp_json_at(pr, 0), &a0) &&
+                    nmzp_json_num(nmzp_json_at(pr, 1), &a1)) {
+                    j->co.ranges[j->co.n_ranges][0] = (int64_t)a0;
+                    j->co.ranges[j->co.n_ranges][1] = (int64_t)a1;
+                    j->co.n_ranges++;
+                }
+            }
+        }
+    }
     if ((r = nmzp_json_get(o, "result")) && r->type == NMZP_JSON_OBJECT) {
         int b;
         j->has_result = 1;
@@ -1475,7 +1510,7 @@ static int hold(job *j, api_error *e) {
         else if (ahead_of(j)) api_error_clear(e); /* an earlier job holds it: it comes to j in turn */
         else return -1;
     }
-    if (!j->uses_sets) {
+    if (!j->uses_sets && strcmp(j->type, "collect")) { /* (round 6d: a collect job reads its own file) */
         int k;
         char scope[24];
         if (j->n_parts && store_parts_register(j->project, j->id, j->parts, j->n_parts)) /* (round 5e) */
@@ -1499,6 +1534,7 @@ static int hold(job *j, api_error *e) {
 
 /* after a restart: is running j again the same run? (its model and data unchanged) */
 static const char *resume_unsafe_scoped(const job *j);
+static const char *collect_gone(const job *j);
 
 static const char *resume_unsafe(const job *j) { /* (round 5e) its parts by their names */
     char scope[24];
@@ -1515,6 +1551,7 @@ static const char *resume_unsafe_scoped(const job *j) {
     if (!g_srv.cfg.resume_interrupted) return "[jobs] resume_interrupted is off";
     if (j->cancel) return "it was being cancelled";
     if (store_model_version(j->project, j->model, &version)) return "its model is gone";
+    if (!strcmp(j->type, "collect")) return collect_gone(j); /* (round 6d) it goes on after the chunks it added */
     if (j->model_version && version != j->model_version) { /* changed by this job itself: its result, saved before a
                                                               * crash (2.3.0); the run finds it in the file */
         char who[24] = "";
@@ -2368,6 +2405,141 @@ int jobs_submit_type(const char *project, const char *type, const nmzp_val *req,
     return 0;
 }
 
+/* (round 6d) a collect job: the file uploaded for collections.upload, cut into chunks, each embedded by the
+ * collection's model and added to it, in the job queue as the other jobs (its device, its progress in bytes, a
+ * cancel keeps the chunks added, a restart goes on after them) */
+int jobs_submit_collect(const char *project, const nmzp_val *req, const user *u, const char *model, const char *file,
+                        nmzp_mw *w, api_error *e) {
+    const char *device = nmzp_get_str(req, "device"), *coll = nmzp_get_str(req, "name");
+    char path[CFG_PATH], storage[8], in[CFG_PATH], tmp[CFG_PATH];
+    int64_t version;
+    nmzp_buf body;
+    nmzp_mw bw;
+    job *j;
+    long long size = plat_file_size(file);
+    if (!coll) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (the collection's) is required");
+    if (!device) device = g_srv.cfg.backend;
+    if (strcmp(device, "auto") && strcmp(device, "cpu") && strcmp(device, "cuda"))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "device must be auto, cpu or cuda");
+    if (!strcmp(device, "cuda") && !g_srv.cuda_usable)
+        return api_fail(e, NMZP_E_UNAVAILABLE, "the cuda device is not available on this server: %s",
+                        g_srv.cuda_reason ? g_srv.cuda_reason : "");
+    if (store_model_file(project, model, path, sizeof path, &version, storage, e)) return -1;
+    if (!(j = calloc(1, sizeof *j))) return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    snprintf(j->type, sizeof j->type, "collect");
+    nmzp_buf_init(&body);
+    nmzp_mw_init(&bw, &body);
+    nmzp_mw_val(&bw, req);
+    if (nmzp_mw_done(&bw)) {
+        nmzp_buf_free(&body);
+        free(j);
+        return api_fail(e, NMZP_E_INTERNAL, "out of memory");
+    }
+    j->body = (unsigned char *)body.data;
+    j->body_n = body.len;
+    snprintf(j->project, sizeof j->project, "%s", project);
+    snprintf(j->owner, sizeof j->owner, "%s", u->name);
+    j->owner_perms = u->perms;
+    j->owner_legacy = u->legacy;
+    snprintf(j->model, sizeof j->model, "%s", model);
+    snprintf(j->collection, sizeof j->collection, "%s", coll);
+    snprintf(j->device_req, sizeof j->device_req, "%s", device);
+    snprintf(j->save, sizeof j->save, "server");
+    j->model_version = version;
+    j->created = nmzp_now();
+    j->attempt = 1;
+    j->vloss = j->vacc = j->acc = NAN;
+    j->co.size = size > 0 ? size : 0;
+    j->co.line = 1;
+    j->co.next_id = -1; /* (set when it starts) */
+    j->prog_total = j->co.size;
+    { /* into the jobs' folder first (another disk: copied), outside the lock; then named for the job */
+        unsigned char rnd[8];
+        char hex[17], nm[40];
+        nmzp_random(rnd, sizeof rnd);
+        nmzp_hex(rnd, sizeof rnd, hex);
+        snprintf(nm, sizeof nm, "collect-%s.in.tmp", hex);
+        if (plat_join(tmp, sizeof tmp, g_srv.cfg.jobs_dir, nm) ||
+            (plat_rename_replace(file, tmp) && (nmz_file_copy(file, tmp, 0) != NMZ_OK || plat_remove(file)))) {
+            plat_remove(tmp);
+            free_job(j);
+            return api_fail(e, NMZP_E_INTERNAL, "cannot keep the uploaded file for its job");
+        }
+    }
+    plat_lock(&g_mu);
+    {
+        int state;
+        if (place(j, &state, e)) {
+            plat_unlock(&g_mu);
+            plat_remove(tmp);
+            free_job(j);
+            return -1;
+        }
+        j->state = state;
+    }
+    j->seq = ++g_seq;
+    j->order = (double)j->seq;
+    snprintf(j->id, sizeof j->id, "j%" PRId64, j->seq);
+    {
+        char pp[CFG_PATH];
+        if (!job_file(j->id, ".progress", pp, sizeof pp)) plat_remove(pp);
+    }
+    if (job_file(j->id, ".in", in, sizeof in) || plat_rename_replace(tmp, in)) {
+        plat_remove(tmp);
+        plat_unlock(&g_mu);
+        free_job(j);
+        return api_fail(e, NMZP_E_INTERNAL, "cannot keep the uploaded file for its job");
+    }
+    j->disk[JOB_INPUT] = j->co.size;
+    if (hold(j, e)) {
+        snprintf(e->job, sizeof e->job, "%s", j->id);
+        plat_remove(in);
+        plat_unlock(&g_mu);
+        free_job(j);
+        return -1;
+    }
+    j->next = g_jobs;
+    g_jobs = j;
+    push_state(j, "state");
+    job_object(j, w);
+    plat_cond_broadcast(&g_work);
+    plat_unlock(&g_mu);
+    return 0;
+}
+
+int jobs_collection_writer(const char *project, const char *name, char *id, size_t n) {
+    job *j;
+    int found = 0;
+    plat_lock(&g_mu);
+    for (j = g_jobs; j; j = j->next) /* (newest first: the oldest one waiting or running is the last seen) */
+        if ((WAITING(j) || WORKING(j)) && !strcmp(j->type, "collect") && !strcmp(j->project, project) &&
+            !strcmp(j->collection, name) && (!found || WORKING(j))) {
+            snprintf(id, n, "%s", j->id);
+            found = 1;
+        }
+    plat_unlock(&g_mu);
+    return found;
+}
+
+int jobs_collection_users(const char *project, const char *name, nmzp_mw *w) {
+    job *j;
+    int n = 0;
+    plat_lock(&g_mu);
+    if (w) {
+        nmzp_mw_key(w, "jobs");
+        nmzp_mw_arr(w);
+    }
+    for (j = g_jobs; j; j = j->next)
+        if ((WAITING(j) || WORKING(j)) && !strcmp(j->type, "collect") && !strcmp(j->project, project) &&
+            !strcmp(j->collection, name)) {
+            if (w) nmzp_mw_str(w, j->id);
+            n++;
+        }
+    if (w) nmzp_mw_end_arr(w);
+    plat_unlock(&g_mu);
+    return n;
+}
+
 int jobs_json(const char *id, int history, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
     int ok;
@@ -2734,6 +2906,16 @@ static int retry_fits(const job *j, api_error *e) {
     return r;
 }
 
+/* (round 6d) what a collect job lacks to run again (its uploaded file, its collection), NULL for nothing */
+static const char *collect_gone(const job *j) {
+    colls_meta m;
+    char p[CFG_PATH];
+    if (colls_meta_read(j->project, j->collection, &m)) return "its collection is gone";
+    colls_meta_free(&m);
+    if (job_file(j->id, ".in", p, sizeof p) || !plat_exists(p)) return "its file is gone (a job keeps it until it succeeds)";
+    return NULL;
+}
+
 int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     job *j;
     int r = 0, placed = J_QUEUED;
@@ -2745,6 +2927,8 @@ int jobs_retry(const char *id, const user *u, nmzp_mw *w, api_error *e) {
     else if (WAITING(j) || WORKING(j) || j->state == J_SUCCEEDED)
         r = api_fail(e, NMZP_E_CONFLICT, "the job %s %s %s: only a failed, cancelled or interrupted job is retried", id,
                      j->state == J_SUCCEEDED ? "has" : "is", k_state[j->state]);
+    else if (!strcmp(j->type, "collect") && collect_gone(j)) /* (round 6d) its file and its collection, still there */
+        r = api_fail(e, NMZP_E_CONFLICT, "the job %s cannot run again: %s", id, collect_gone(j));
     else if (!(r = retry_fits(j, e)) && !(r = place(j, &placed, e)) && !(r = hold(j, e))) {
         /* queued, or held when its batch is past the limits */
         int64_t version;

@@ -168,6 +168,47 @@ speaks has its own number (protocol 1,
   `revision` (an opaque str of its creation, its version and the store's
   write count, all kept in its metadata), which every write of the model
   changes, so a client building a text step by step sees the model change.
+- (round 6d) Retrieval (capability `collections`): `models.embed` (a text's
+  embedding from a text model, mean or last pooled, length 1, on the request's
+  device) and collections of texts and their vectors in a project, kept as
+  datasets are: `collections.create`, `.list`, `.describe`, `.sources`,
+  `.items`, `.add` (texts embedded at once), `.upload` with `.upload_offset`
+  (a resumable upload whose `collect` job cuts the file into chunks of the
+  model's tokens, embeds a batch of `[collections] batch_tokens` together
+  (the library's batched passes) and adds it as one write, with progress in
+  bytes; a cancel keeps what it added, the server's stop interrupts it and it
+  goes on after the restart from its last recorded place, no chunk twice; the
+  file stays with the job until it succeeds, so a retry goes on too; its
+  object says `done`/`total` bytes, `chunks` and `added` so far, and its live
+  `batch` events the same — the live `batch` events of predict and importance
+  jobs now carry their `done`, `total` and `unit` too, not a train's keys at 0;
+  each batch is checked against the quota of the collection's owner and
+  project first, as `collections.add` is, with the texts' and sources' bytes
+  and the index nodes counted),
+  `.remove` (ids, or a source), `.search` (cosine similarity, exact below
+  `[collections] hnsw_min_items`, through the library's HNSW index from it on,
+  `exact` to ask; the index is built, rebuilt after removals and loaded from
+  its file by a thread of its own that holds the collection's lock only to
+  begin and to swap it in, so searches go on, exact meanwhile (the old index
+  during a rebuild), adds go on and are put in before the swap; one
+  collection's index at a time, linked by the library's threads, `[server]
+  cpu_threads`; a collection's `index_building` says it) and `.delete` (patterns, `dry_run`; owner, project owner or
+  admin; `conflict` while a collect job writes one). Each collection is its
+  model's: adding or searching with the model once it makes other vectors
+  (another size or tokenizer) is refused in a sentence. Files live in
+  `[collections] dir` (default `datasets_dir/.collections`), one folder per
+  project: NAME.nmzc, its index NAME.nmzc.hnsw and NAME.meta.json (the counts,
+  so a listing opens none); an open collection is kept (a reader-writer lock:
+  searches run together, a write alone) and closed after `idle_minutes`
+  unused. They count in the quotas, `storage.usage` (`collections`, the part
+  of `datasets` they take, so `used` stays the sum a round-4a client adds up)
+  and a project's `usage_detail`; a project with one is not empty, and its
+  forced delete deletes them. New settings `[collections]`: dir,
+  hnsw_min_items, hnsw_m, hnsw_ef_construction, hnsw_ef_search,
+  hnsw_rebuild_removed, compact_removed, chunk_tokens, chunk_overlap,
+  search_k, batch_tokens, idle_minutes; `server.info` says them. `models.set` takes a text
+  model's RAG layout (`context_layout`, `context_item`, `context_k`), stored
+  in its file.
 - (round 6c) The network explorer (capability `explore`, read permission):
   `models.stages` lists the model as stages (the library's, read from the
   model's structure), `models.stage_weights` sends one slice of a stage's
@@ -181,6 +222,9 @@ speaks has its own number (protocol 1,
 
 ### Changed
 
+- (round 6d) `models.stage_values` answers the position it read for every
+  model: a numeric model's `pos` −1 came back as −1. Each item of `values`
+  says its `pos` too (the library's `nmz_net_stage_values_at`).
 - (round 6c) A 0x00 byte is kept where texts are read, as it is where they are
   written: a training job's `sample` prime (in the job, its record on disk, and
   after a restart), `models.generate`'s `prime` and its `new_only` check of
@@ -331,6 +375,14 @@ speaks has its own number (protocol 1,
 
 ### Fixed
 
+- (round 6d) A round-4a client lost capabilities it knows: it keeps the
+  first 1023 bytes of the list (joined by commas), and the capabilities added
+  since (round 5e on) were written in the middle of it, so the ones after
+  them (generate-settings, chat, users, projects and more) fell off its end
+  and, for one, `generate` of a round-4a CLI was refused ("no capability
+  generate-settings"). Round 4a's capabilities come first again, in their
+  order (1009 bytes), the newer ones after them; `server_it --only round6d`
+  checks it.
 - (round 6a) A BPE model's `--sample` broke `jobs.list` as a whole: a text
   that stops inside a character (the model's tokens are bytes) went out as a
   str that is not UTF-8, and a client refused the whole answer, the job's
@@ -437,6 +489,25 @@ speaks has its own number (protocol 1,
 
 ### Tests
 
+- (round 6d) `server_it --only round6d`: `models.embed` as a reader equal to
+  the library's vector on the downloaded model (both pools); collections
+  created, added to (a 0x00 byte kept, a bad byte as U+FFFD in the answer),
+  searched (the library's scores, best first), a file collected (the
+  library's chunks exactly, progress in bytes), its items and sources; a
+  resumable upload cut in the middle and resumed (`upload_offset` says what
+  the server holds; the job reads the whole file); a
+  restart with collections present and an index from 50 items on (searches
+  exact while its builder runs, then through it, `index_building` false; the
+  same nearest as exact); a collect job stopped by the server's stop going on
+  after the restart with each chunk once; a model grown since refused;
+  remove, storage usage (the project's `usage_detail.collections` the sum of
+  the listed collections' sizes before and right after an add, `usage` the sum
+  of its parts, a quota the collections fill refusing an add), a collect job's
+  progress between its start and end in its status and its subscription's
+  `batch` events, delete with a dry run; a numeric model's
+  `stage_values` pos; generate's `new_only` with a 0x00 byte in an item of the
+  dataset. With `--conformance` the suite runs after it on the same server
+  (round 4a's suite passes with the collections and collect jobs there).
 - (round 6c) `server_it --only round6c`: the explorer's three operations as a
   reader (the stages, a weights slice and a text's values equal to the
   library's on the downloaded model), a training job's sample prime with a

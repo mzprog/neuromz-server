@@ -9083,6 +9083,922 @@ static void t_round6c(void) {
     }
 }
 
+/* the --conformance suite against this server (with what the tests left on it), when given */
+static void run_conformance(void) {
+    if (!g_conf[0]) return;
+    {
+        proc cp;
+        char host[64], out[1100];
+        const char *cargv[10];
+        int code = -1;
+        snprintf(host, sizeof host, "127.0.0.1:%d", g_port);
+        path_in(out, sizeof out, "conformance.log");
+        plat_remove(out);
+        cargv[0] = g_conf;
+        cargv[1] = "--host";
+        cargv[2] = host;
+        cargv[3] = "--token";
+        cargv[4] = g_admin;
+        cargv[5] = "--read-token";
+        cargv[6] = g_reader;
+        cargv[7] = NULL;
+        CHECK(proc_start(&cp, cargv, out) == 0, "start the conformance suite");
+        CHECK(proc_wait(&cp, 600000, &code) == 0 && code == 0, "the conformance suite passed (exit %d)", code);
+        {
+            size_t n;
+            char *t = plat_read_file(out, 1 << 20, &n);
+            if (t) fputs(t, stdout);
+            free(t);
+        }
+    }
+}
+
+/* ------------------------------------------------- 2.3.0's round 6d: retrieval */
+
+/* a job to its end within seconds: its final object (caller frees), NULL after them */
+static nmzp_val *job_end_within(const char *id, int seconds) {
+    int k;
+    for (k = 0; k < seconds * 10; k++) {
+        nmzp_val *v = get("jobs.status", "id", id);
+        const char *st = nmzp_get_str(v, "state");
+        if (st && !not_ended(st)) return v;
+        nmzp_val_free(v);
+        nmzp_sleep_ms(100);
+    }
+    return NULL;
+}
+
+/* a collection's op on name: 0 answered (*v), 1 an ERROR (e) */
+static int coll_op(const char *token, const char *op, const char *name, req *r, nmzp_val **v, nmzp_error *e) {
+    (void)op;
+    if (name) nmzp_mw_kstr(&r->w, "name", name);
+    return call(token, r, v, e);
+}
+
+/* a collect job's live batch events: one with 0 < done < total in bytes, chunks and items so far (round 6d) */
+typedef struct collect_seen {
+    int batches, between;
+    long long chunks, added;
+} collect_seen;
+
+static int collect_events(void *user, const char *event, long long seq, const nmzp_val *data) {
+    collect_seen *s = user;
+    long long done = -1, total = -1, chunks = 0, added = -1;
+    const char *unit = nmzp_get_str(data, "unit");
+    (void)seq;
+    if (strcmp(event, "batch")) return 0;
+    s->batches++;
+    nmzp_get_int(data, "done", &done);
+    nmzp_get_int(data, "total", &total);
+    nmzp_get_int(data, "chunks", &chunks);
+    nmzp_get_int(data, "added", &added);
+    if (done > 0 && done < total && unit && !strcmp(unit, "bytes") && chunks > 0) {
+        s->between++;
+        s->chunks = chunks;
+        s->added = added;
+    }
+    return 0;
+}
+
+/* a file into a collection: the answer's job id, "" after an error (e) */
+static int coll_upload(const char *name, const char *file, const char *data, size_t n, long long chunk, long long overlap,
+                       char *id, size_t idn, nmzp_error *e) {
+    req r;
+    nmzp_client c;
+    nmzp_val *v = NULL;
+    int rc;
+    id[0] = '\0';
+    begin(&r, "collections.upload");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_kstr(&r.w, "file", file);
+    nmzp_mw_kint(&r.w, "size", (long long)n);
+    if (chunk > 0) nmzp_mw_kint(&r.w, "chunk", chunk);
+    if (overlap >= 0) nmzp_mw_kint(&r.w, "overlap", overlap);
+    nmzp_mw_end_map(&r.w);
+    nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+    c.timeout_ms = 120000;
+    rc = nmzp_call_upload_mem(&c, &r.b, data, n, &v, e);
+    nmzp_client_free(&c);
+    nmzp_buf_free(&r.b);
+    if (rc == 0 && nmzp_get_str(nmzp_get(v, "job"), "id")) snprintf(id, idn, "%.23s", nmzp_get_str(nmzp_get(v, "job"), "id"));
+    nmzp_val_free(v);
+    return rc;
+}
+
+static nmzp_val *coll_search(const char *token, const char *name, const char *text, size_t tn, long long k, int exact,
+                             nmzp_error *e) {
+    req r;
+    nmzp_val *v = NULL;
+    begin(&r, "collections.search");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "text");
+    nmzp_mw_strn(&r.w, text, tn);
+    if (k > 0) nmzp_mw_kint(&r.w, "k", k);
+    if (exact) nmzp_mw_kbool(&r.w, "exact", 1);
+    if (call(token, &r, &v, e) != 0) {
+        nmzp_val_free(v);
+        return NULL;
+    }
+    return v;
+}
+
+static long long int_or(const nmzp_val *v, const char *key, long long dflt) {
+    long long x;
+    return nmzp_get_int(v, key, &x) ? x : dflt;
+}
+
+static void coll_create(const char *name, const char *model) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "model", model);
+    CHECK(coll_op(g_admin, "collections.create", name, &r, &v, &e) == 0 &&
+              int_or(nmzp_get(v, "collection"), "items", -1) == 0 &&
+              !strcmp(str_or(nmzp_get(v, "collection"), "model", ""), model),
+          "collections.create %s of %s: %s", name, model, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    nmzp_error_clear(&e);
+}
+
+static void make_text_model(const char *name, const char *const *args) {
+    req r;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    int i;
+    begin(&r, "models.create");
+    nmzp_mw_kstr(&r.w, "name", name);
+    nmzp_mw_key(&r.w, "args");
+    nmzp_mw_arr(&r.w);
+    for (i = 0; args[i]; i++) nmzp_mw_str(&r.w, args[i]);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kbool(&r.w, "overwrite", 1);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.create %s: %s", name, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    nmzp_error_clear(&e);
+}
+
+/* the items of a source, in id order: their (start, end), *n of them (caller frees); the page size the server's */
+static long long *source_spans(const char *coll, const char *source, size_t *n) {
+    long long *sp = NULL;
+    size_t cap = 0;
+    char cursor[32] = "";
+    *n = 0;
+    for (;;) {
+        req r;
+        nmzp_val *v = NULL;
+        const nmzp_val *it;
+        size_t k;
+        begin(&r, "collections.items");
+        nmzp_mw_kstr(&r.w, "name", coll);
+        nmzp_mw_kstr(&r.w, "source", source);
+        nmzp_mw_kint(&r.w, "limit", 1000);
+        if (cursor[0]) nmzp_mw_kstr(&r.w, "cursor", cursor);
+        if (call(g_admin, &r, &v, NULL) != 0) {
+            nmzp_val_free(v);
+            break;
+        }
+        it = nmzp_get(v, "items");
+        for (k = 0; it && k < it->n; k++) {
+            if (*n + 1 > cap) {
+                size_t nc = cap ? cap * 2 : 1024;
+                long long *ns = realloc(sp, nc * 2 * sizeof *ns);
+                if (!ns) break;
+                sp = ns;
+                cap = nc;
+            }
+            sp[2 * *n] = int_or(it->items[k], "start", -1);
+            sp[2 * *n + 1] = int_or(it->items[k], "end", -1);
+            (*n)++;
+        }
+        if (!nmzp_get_str(v, "next")) {
+            nmzp_val_free(v);
+            break;
+        }
+        snprintf(cursor, sizeof cursor, "%s", nmzp_get_str(v, "next"));
+        nmzp_val_free(v);
+    }
+    return sp;
+}
+
+typedef struct span_list {
+    long long *sp;
+    size_t n, cap;
+} span_list;
+
+static int span_add(void *user, size_t start, size_t end, int64_t line) {
+    span_list *l = user;
+    (void)line;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 1024;
+        long long *ns = realloc(l->sp, nc * 2 * sizeof *ns);
+        if (!ns) return 1;
+        l->sp = ns;
+        l->cap = nc;
+    }
+    l->sp[2 * l->n] = (long long)start;
+    l->sp[2 * l->n + 1] = (long long)end;
+    l->n++;
+    return 0;
+}
+
+/* (round 6d) a text's embedding (models.embed) as the library makes it; collections: create, add (texts with a 0x00
+ * byte and invalid UTF-8), search (the library's scores, best first; a reader may search, not add), a file uploaded
+ * (a collect job: progress in bytes, the library's chunks exactly), its items and sources; a restart with collections
+ * present (and an HNSW index from hnsw_min_items on, near the exact search); a collect job interrupted by the server's
+ * stop going on after the restart with no chunk twice; a model whose vectors changed refused; remove; storage usage;
+ * delete (dry run first). The numeric model's stage_values "pos" resolved; a 0x00 byte in generate's new_only check. */
+static void t_round6d(void) {
+    static const char *const emb_args[] = {"text", "128", "16:embed", "16:heads=2", "96:out", "--seed", "5", NULL};
+    static const char *const lstm_args[] = {"text", "32", "8:embed", "12:lstm", "96:out", "--seed", "6", NULL};
+    static const char *const lstm2_args[] = {"text", "32", "8:embed", "20:lstm", "96:out", "--seed", "6", NULL};
+    static const char *const texts[3] = {"the cat sat on the mat", "a dog ran in the park", "stocks fell on monday"};
+    static const char *const words[] = {"river", "stone", "cloud", "apple", "night", "green", "music", "paper", "light",
+                                        "water", "field", "horse", "table", "glass", "storm", "bread", NULL};
+    nmz_net *net;
+    nmzp_val *v = NULL;
+    nmzp_error e = {0};
+    req r;
+    char id[24] = "", *book = NULL, *big = NULL;
+    size_t nbook = 0, nbig = 0, k;
+    long long added = 0;
+    int i, ok;
+    printf("round 6d: embeddings, collections, search, RAG's parts\n");
+    CHECK(has_capability("collections"), "the capability collections");
+    { /* a round-4a client keeps the first 1023 bytes of the capabilities joined by commas: every one it knows is in
+       * them (the newer ones come after them, the first of them round 5e's datasets-delete-many) */
+        nmzp_val *cv = get("server.capabilities", NULL, NULL);
+        const nmzp_val *caps = nmzp_get(cv, "capabilities");
+        size_t at = 0, q, first_new = 0, gen = 0;
+        for (q = 0; caps && q < caps->n; q++) {
+            const char *cs = nmzp_str(caps->items[q]);
+            if (!cs) continue;
+            if (!first_new && !strcmp(cs, "datasets-delete-many")) first_new = at + 1;
+            if (!strcmp(cs, "generate-settings")) gen = at + 1;
+            at += (at ? 1 : 0) + strlen(cs);
+        }
+        CHECK(first_new > 0 && first_new - 1 <= 1023 && gen > 0 && gen < first_new,
+              "the capabilities a round-4a client knows come first, in its 1023 bytes (the newer ones from byte %lu; "
+              "generate-settings at %lu)", (unsigned long)(first_new ? first_new - 1 : 0), (unsigned long)(gen ? gen - 1 : 0));
+        nmzp_val_free(cv);
+    }
+    make_text_model("r6d-emb", emb_args);
+    make_text_model("r6d-lstm", lstm_args);
+    net = downloaded_net("r6d-emb");
+    CHECK(net != NULL, "r6d-emb read");
+    if (!net) return;
+    /* leftovers of an earlier run */
+    begin(&r, "collections.delete");
+    nmzp_mw_key(&r.w, "names");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "r6d*");
+    nmzp_mw_end_arr(&r.w);
+    call(g_admin, &r, &v, NULL);
+    nmzp_val_free(v);
+    v = NULL;
+    /* models.embed: the library's vector, length 1, either pool; a reader may */
+    for (i = 0; i < 2; i++) {
+        float want[16], got[16];
+        size_t nb = 0;
+        const unsigned char *b;
+        double worst = 0, norm = 0;
+        begin(&r, "models.embed");
+        nmzp_mw_kstr(&r.w, "name", "r6d-emb");
+        nmzp_mw_kstr(&r.w, "text", "the cat sat");
+        nmzp_mw_kstr(&r.w, "pool", i ? "last" : "mean");
+        CHECK(call(g_reader, &r, &v, &e) == 0, "models.embed (%s) as a reader: %s", i ? "last" : "mean", nmzp_error_message(&e));
+        b = nmzp_bin(nmzp_get(v, "vector"), &nb);
+        ok = b && nb == 64 && int_or(v, "dim", 0) == 16 && int_or(v, "tokens", 0) == 11 &&
+             !strcmp(str_or(v, "pool", ""), i ? "last" : "mean") &&
+             nmz_net_embed_text(net, "the cat sat", 11, i ? NMZ_EMBED_LAST : NMZ_EMBED_MEAN, want, NULL) == NMZ_OK;
+        if (ok) {
+            nmzp_f32_read(b, 16, got);
+            for (k = 0; k < 16; k++) worst = fmax(worst, fabs((double)want[k] - got[k])), norm += (double)got[k] * got[k];
+        }
+        CHECK(ok && worst < 1e-5 && fabs(norm - 1) < 1e-4, "models.embed (%s): the library's vector (largest difference %g, "
+              "length %g)", i ? "last" : "mean", worst, sqrt(norm));
+        nmzp_val_free(v);
+        v = NULL;
+        nmzp_error_clear(&e);
+    }
+    begin(&r, "models.embed");
+    nmzp_mw_kstr(&r.w, "name", "it-xor");
+    nmzp_mw_kstr(&r.w, "text", "x");
+    CHECK(call(g_admin, &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument") && strstr(nmzp_error_message(&e), "embedding"),
+          "models.embed of a numeric model: refused (%s: %s)", e.name, nmzp_error_message(&e));
+    nmzp_val_free(v);
+    v = NULL;
+    nmzp_error_clear(&e);
+    /* create */
+    coll_create("r6d-docs", "r6d-emb");
+    begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "model", "r6d-emb");
+    CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 1 && !strcmp(e.name, "conflict"), "again: conflict (%s)", e.name);
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "model", "it-xor");
+    CHECK(coll_op(g_admin, "", "r6d-xor", &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument"),
+          "a collection of a numeric model's vectors: refused (%s: %s)", e.name, nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "model", "r6d-emb");
+    CHECK(coll_op(g_admin, "", "12", &r, &v, &e) == 1 && !strcmp(e.name, "invalid_name"), "a name that is a number: "
+          "refused (%s: %s)", e.name, nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.create");
+    nmzp_mw_kstr(&r.w, "model", "r6d-emb");
+    CHECK(coll_op(g_reader, "", "r6d-r", &r, &v, &e) == 1 && !strcmp(e.name, "forbidden"), "a reader creates: %s", e.name);
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    /* add: three texts, then one with a 0x00 byte and one with a byte that is not UTF-8 */
+    begin(&r, "collections.add");
+    nmzp_mw_key(&r.w, "texts");
+    nmzp_mw_arr(&r.w);
+    for (i = 0; i < 3; i++) nmzp_mw_str(&r.w, texts[i]);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_key(&r.w, "sources");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "a.txt");
+    nmzp_mw_str(&r.w, "a.txt");
+    nmzp_mw_str(&r.w, "b.txt");
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 0, "collections.add three texts: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *ids = nmzp_get(v, "ids");
+        CHECK(ids && ids->n == 3 && ids->items[0]->i == 0 && ids->items[2]->i == 2 &&
+                  int_or(nmzp_get(v, "collection"), "items", -1) == 3,
+              "their ids 0, 1, 2; the collection holds 3");
+    }
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.add");
+    nmzp_mw_key(&r.w, "texts");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_bin(&r.w, "nul\0here", 8);
+    nmzp_mw_bin(&r.w, "bad \xff byte", 10);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 0, "collections.add a 0x00 byte and a bad byte: %s",
+          nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.items");
+    nmzp_mw_key(&r.w, "ids");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 3);
+    nmzp_mw_int(&r.w, 4);
+    nmzp_mw_int(&r.w, 77);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_reader, "", "r6d-docs", &r, &v, &e) == 0, "collections.items by id: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *it = nmzp_get(v, "items"), *ms = nmzp_get(v, "missing");
+        const nmzp_val *t3 = it && it->n == 2 ? nmzp_get(it->items[0], "text") : NULL;
+        const nmzp_val *t4 = it && it->n == 2 ? nmzp_get(it->items[1], "text") : NULL;
+        CHECK(t3 && t3->type == NMZP_STR && t3->len == 8 && !memcmp(t3->s, "nul\0here", 8), "the 0x00 byte kept (%lu bytes)",
+              t3 ? (unsigned long)t3->len : 0UL);
+        CHECK(t4 && t4->type == NMZP_STR && t4->len == 12 && !memcmp(t4->s, "bad \xEF\xBF\xBD byte", 12),
+              "the bad byte as U+FFFD in the answer's str");
+        CHECK(ms && ms->n == 1 && ms->items[0]->i == 77, "id 77 missing");
+    }
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    /* search: the library's scores, best first; a reader may */
+    {
+        static const char *const all[5] = {"the cat sat on the mat", "a dog ran in the park", "stocks fell on monday",
+                                           "nul\0here", "bad \xff byte"};
+        static const size_t lens[5] = {22, 21, 21, 8, 10};
+        float q[16], d[5][16];
+        double want[5], worst = 0;
+        const nmzp_val *hits;
+        v = coll_search(g_reader, "r6d-docs", texts[0], strlen(texts[0]), 3, 0, &e);
+        CHECK(v != NULL, "collections.search as a reader: %s", nmzp_error_message(&e));
+        hits = nmzp_get(v, "hits");
+        ok = hits && hits->n == 3 && !strcmp(str_or(v, "method", ""), "exact") &&
+             nmz_net_embed_text(net, texts[0], strlen(texts[0]), NMZ_EMBED_MEAN, q, NULL) == NMZ_OK;
+        for (i = 0; ok && i < 5; i++) {
+            int j;
+            ok = nmz_net_embed_text(net, all[i], lens[i], NMZ_EMBED_MEAN, d[i], NULL) == NMZ_OK;
+            want[i] = 0;
+            for (j = 0; j < 16; j++) want[i] += (double)q[j] * d[i][j];
+        }
+        for (k = 0; ok && k < 3; k++) {
+            long long hid = int_or(hits->items[k], "id", -1);
+            double sc = 0;
+            nmzp_get_num(hits->items[k], "score", &sc);
+            ok = hid >= 0 && hid < 5 && sc <= 1.0001;
+            if (ok) worst = fmax(worst, fabs(sc - want[hid]));
+            if (ok && k) {
+                double prev = 0;
+                nmzp_get_num(hits->items[k - 1], "score", &prev);
+                ok = prev >= sc;
+            }
+        }
+        CHECK(ok && int_or(hits->items[0], "id", -1) == 0 && worst < 1e-4 && !strcmp(str_or(hits->items[0], "source", ""), "a.txt"),
+              "the nearest is the text itself, scores the library's (largest difference %g), best first (ok %d, id %lld, "
+              "source %s)", worst, ok, hits && hits->n ? int_or(hits->items[0], "id", -1) : -1LL,
+              hits && hits->n ? str_or(hits->items[0], "source", "?") : "?");
+        nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    }
+    begin(&r, "collections.add");
+    nmzp_mw_key(&r.w, "texts");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "x");
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_reader, "", "r6d-docs", &r, &v, &e) == 1 && !strcmp(e.name, "forbidden"), "a reader adds: %s", e.name);
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    /* a file: a collect job, its progress in bytes, the library's chunks exactly */
+    {
+        size_t cap = 64 * 1024;
+        int line;
+        book = malloc(cap);
+        for (line = 0; book && nbook < cap - 200; line++) {
+            int w, nw = 4 + line % 9;
+            for (w = 0; w < nw; w++)
+                nbook += (size_t)snprintf(book + nbook, cap - nbook, "%s%s", w ? " " : "", words[(line * 7 + w * 3) % 16]);
+            nbook += (size_t)snprintf(book + nbook, cap - nbook, "%s", line % 3 ? ". " : ".\n");
+        }
+    }
+    CHECK(coll_upload("r6d-docs", "book.txt", book, nbook, 60, 8, id, sizeof id, &e) == 0 && id[0],
+          "collections.upload book.txt (%lu bytes): %s", (unsigned long)nbook, nmzp_error_message(&e));
+    nmzp_error_clear(&e);
+    v = id[0] ? job_end_within(id, 600) : NULL;
+    {
+        const nmzp_val *res = nmzp_get(v, "result"), *pr = v; /* (done, total, unit: the job's) */
+        span_list want;
+        long long *got;
+        size_t ng = 0;
+        memset(&want, 0, sizeof want);
+        added = int_or(res, "added", -1);
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && !strcmp(str_or(v, "type", ""), "collect") &&
+                  !strcmp(str_or(v, "collection", ""), "r6d-docs") && added > 10 &&
+                  int_or(res, "chunks", -1) == added + int_or(res, "skipped", -1) && int_or(pr, "total", -1) == (long long)nbook &&
+                  int_or(pr, "done", -1) == (long long)nbook && !strcmp(str_or(pr, "unit", ""), "bytes"),
+              "the collect job: %s, %lld chunks added, progress %lld of %lld %s (%s)", str_or(v, "state", "?"), added,
+              int_or(pr, "done", -1), int_or(pr, "total", -1), str_or(pr, "unit", "?"), str_err(v));
+        nmz_net_chunk_text(net, book, nbook, 60, 8, span_add, &want);
+        got = source_spans("r6d-docs", "book.txt", &ng);
+        CHECK(got && ng == want.n && (long long)ng == added && !memcmp(got, want.sp, ng * 2 * sizeof *got),
+              "its items: the library's %lu chunks of the file, in order (%lu)", (unsigned long)want.n, (unsigned long)ng);
+        free(got);
+        free(want.sp);
+    }
+    nmzp_val_free(v), v = NULL;
+    begin(&r, "collections.items");
+    nmzp_mw_kstr(&r.w, "source", "book.txt");
+    nmzp_mw_kint(&r.w, "limit", 3);
+    CHECK(coll_op(g_reader, "", "r6d-docs", &r, &v, &e) == 0, "collections.items of book.txt: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *it = nmzp_get(v, "items");
+        ok = it && it->n == 3 && nmzp_get_str(v, "next");
+        for (k = 0; ok && k < it->n; k++) {
+            long long s = int_or(it->items[k], "start", -1), en = int_or(it->items[k], "end", -1), ln = int_or(it->items[k], "line", -1), l = 1;
+            const nmzp_val *t = nmzp_get(it->items[k], "text");
+            size_t p;
+            for (p = 0; s >= 0 && p < (size_t)s && p < nbook; p++) l += book[p] == '\n';
+            ok = t && s >= 0 && en > s && (size_t)en <= nbook && t->len == (size_t)(en - s) && !memcmp(t->s, book + s, t->len) &&
+                 ln == l;
+        }
+        CHECK(ok, "a page of 3: each the file's bytes from start to end, on its line, and a next page");
+    }
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.sources");
+    CHECK(coll_op(g_reader, "", "r6d-docs", &r, &v, &e) == 0, "collections.sources: %s", nmzp_error_message(&e));
+    {
+        const nmzp_val *it = nmzp_get(v, "items");
+        int seen = 0;
+        for (k = 0; it && k < it->n; k++)
+            if (!strcmp(str_or(it->items[k], "source", ""), "book.txt") && int_or(it->items[k], "items", -1) == added) seen = 1;
+        CHECK(seen && int_or(v, "total", -1) == 3, "book.txt with its %lld items among the 3 sources (a.txt, b.txt, "
+              "book.txt; single texts have none: %lld)", added, int_or(v, "total", -1));
+    }
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    { /* a resumable upload cut in the middle, then resumed: the job reads the whole file */
+        char sha[65];
+        nmzp_client c;
+        req rr;
+        nmzp_val *rv = NULL;
+        long long held = -1;
+        int q;
+        const size_t half = nbook / 2;
+        nmzp_sha256_hex(book, nbook, sha);
+        coll_create("r6d-res", "r6d-emb");
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        if (!nmzp_client_connect(&c, &e)) {
+            begin(&rr, "collections.upload");
+            nmzp_mw_kstr(&rr.w, "name", "r6d-res");
+            nmzp_mw_kstr(&rr.w, "file", "book.txt");
+            nmzp_mw_kint(&rr.w, "size", (long long)nbook);
+            nmzp_mw_kint(&rr.w, "chunk", 60);
+            nmzp_mw_kint(&rr.w, "overlap", 8);
+            nmzp_mw_kbool(&rr.w, "resume", 1);
+            nmzp_mw_kint(&rr.w, "offset", 0);
+            nmzp_mw_kstr(&rr.w, "sha256", sha);
+            nmzp_mw_end_map(&rr.w);
+            nmzp_client_send(&c, NMZP_REQUEST, NMZP_MORE, 7, rr.b.data, rr.b.len);
+            nmzp_buf_free(&rr.b);
+            nmzp_client_send(&c, NMZP_DATA, NMZP_MORE, 7, book, half);
+            nmzp_sleep_ms(300);
+        }
+        nmzp_client_free(&c); /* cut */
+        nmzp_error_clear(&e);
+        for (q = 0; q < 100 && held != (long long)half; q++) {
+            begin(&rr, "collections.upload_offset");
+            nmzp_mw_kstr(&rr.w, "name", "r6d-res");
+            nmzp_mw_kint(&rr.w, "size", (long long)nbook);
+            nmzp_mw_kstr(&rr.w, "sha256", sha);
+            if (call(g_admin, &rr, &rv, NULL) == 0) held = int_or(rv, "offset", -1);
+            nmzp_val_free(rv), rv = NULL;
+            if (held != (long long)half) nmzp_sleep_ms(50);
+        }
+        CHECK(held == (long long)half, "collections.upload_offset: the server holds %lld bytes of the cut upload (%lu)", held,
+              (unsigned long)half);
+        begin(&rr, "collections.upload");
+        nmzp_mw_kstr(&rr.w, "name", "r6d-res");
+        nmzp_mw_kstr(&rr.w, "file", "book.txt");
+        nmzp_mw_kint(&rr.w, "size", (long long)nbook);
+        nmzp_mw_kint(&rr.w, "chunk", 60);
+        nmzp_mw_kint(&rr.w, "overlap", 8);
+        nmzp_mw_kbool(&rr.w, "resume", 1);
+        nmzp_mw_kint(&rr.w, "offset", held > 0 ? held : 0);
+        nmzp_mw_kstr(&rr.w, "sha256", sha);
+        nmzp_mw_end_map(&rr.w);
+        nmzp_client_init(&c, "127.0.0.1", g_port, g_admin);
+        CHECK(nmzp_call_upload_mem(&c, &rr.b, book + (held > 0 ? held : 0), nbook - (size_t)(held > 0 ? held : 0), &rv, &e) == 0 &&
+                  nmzp_get_str(nmzp_get(rv, "job"), "id"),
+              "the rest of the upload: %s", nmzp_error_message(&e));
+        nmzp_client_free(&c);
+        nmzp_buf_free(&rr.b);
+        id[0] = '\0';
+        if (nmzp_get_str(nmzp_get(rv, "job"), "id")) snprintf(id, sizeof id, "%.23s", nmzp_get_str(nmzp_get(rv, "job"), "id"));
+        nmzp_val_free(rv), rv = NULL;
+        nmzp_error_clear(&e);
+        v = id[0] ? job_end_within(id, 600) : NULL;
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded") && int_or(nmzp_get(v, "result"), "added", -1) == added,
+              "its collect job: %s, %lld chunks (%lld, as the file sent at once)", str_or(v, "state", "?"),
+              int_or(nmzp_get(v, "result"), "added", -1), added);
+        nmzp_val_free(v), v = NULL;
+        begin(&rr, "collections.delete");
+        nmzp_mw_kstr(&rr.w, "name", "r6d-res");
+        CHECK(call(g_admin, &rr, &rv, NULL) == 0, "r6d-res deleted");
+        nmzp_val_free(rv), rv = NULL;
+    }
+    /* a restart with collections present; an index from 50 items on */
+    proc_stop(&g_proc);
+    CHECK(start_server("collections.hnsw_min_items", "50") == 0, "the server starts again (hnsw_min_items 50)");
+    v = get("collections.describe", "name", "r6d-docs");
+    CHECK(v && int_or(v, "items", -1) == 5 + added && !strcmp(str_or(v, "model", ""), "r6d-emb") &&
+              nmzp_get(v, "index_building") && nmzp_get(v, "index_building")->type == NMZP_BOOL,
+          "after the restart: r6d-docs, %lld items (index_building said)", int_or(v, "items", -1));
+    nmzp_val_free(v), v = NULL;
+    { /* its index built by the server's builder (that open started it): the searches meanwhile exact, then through it */
+        int q, wrong = 0, built = 0;
+        for (q = 0; q < 6000 && !built; q++) {
+            nmzp_val *a = coll_search(g_admin, "r6d-docs", "alpha beta", 10, 3, 0, &e);
+            const char *mth = str_or(a, "method", "");
+            nmzp_error_clear(&e);
+            built = !strcmp(mth, "hnsw");
+            wrong += !a || (!built && strcmp(mth, "exact"));
+            nmzp_val_free(a);
+            if (!built) nmzp_sleep_ms(100);
+        }
+        CHECK(built && !wrong, "searches exact while the index is built, then through it (%d searches)", q);
+        v = get("collections.describe", "name", "r6d-docs");
+        CHECK(v && nmzp_get(v, "index_building") && !nmzp_get(v, "index_building")->b && nmzp_get(v, "indexed") &&
+                  nmzp_get(v, "indexed")->b,
+              "then: indexed, not building");
+        nmzp_val_free(v), v = NULL;
+    }
+    {
+        int agree = 0, n1 = 0, q;
+        for (q = 0; q < 20; q++) {
+            char qt[64];
+            nmzp_val *a, *b;
+            snprintf(qt, sizeof qt, "%s %s %s", words[q % 16], words[(q * 5 + 1) % 16], words[(q * 3 + 2) % 16]);
+            a = coll_search(g_admin, "r6d-docs", qt, strlen(qt), 5, 0, &e);
+            nmzp_error_clear(&e);
+            b = coll_search(g_admin, "r6d-docs", qt, strlen(qt), 5, 1, &e);
+            nmzp_error_clear(&e);
+            if (a && b && !strcmp(str_or(a, "method", ""), "hnsw") && !strcmp(str_or(b, "method", ""), "exact")) {
+                const nmzp_val *ha = nmzp_get(a, "hits"), *hb = nmzp_get(b, "hits");
+                size_t y;
+                double kth = 2;
+                n1++;
+                /* by score: the file repeats its lines, so items of the same text (the same vector) tie, in any order */
+                if (hb && hb->n) nmzp_get_num(hb->items[hb->n - 1], "score", &kth);
+                for (y = 0; ha && hb && y < ha->n; y++) {
+                    double sc = -2;
+                    nmzp_get_num(ha->items[y], "score", &sc);
+                    agree += sc >= kth - 1e-6;
+                }
+            }
+            nmzp_val_free(a);
+            nmzp_val_free(b);
+        }
+        CHECK(n1 == 20 && agree >= 90, "20 searches through the index and exact: %d of 100 nearest the same", agree);
+    }
+    /* interrupted by the server's stop: goes on after the restart, no chunk twice */
+    {
+        size_t cap = 1u << 20;
+        int line, w, seen_running = 0, q;
+        long long done = 0, total = 0, chunks = 0, added_so_far = 0;
+        big = malloc(cap);
+        for (line = 0; big && nbig < cap - 200; line++) {
+            int nw = 5 + line % 11;
+            for (w = 0; w < nw; w++)
+                nbig += (size_t)snprintf(big + nbig, cap - nbig, "%s%s", w ? " " : "", words[(line * 11 + w * 5) % 16]);
+            nbig += (size_t)snprintf(big + nbig, cap - nbig, "%s", line % 4 ? ". " : ".\n");
+        }
+        coll_create("r6d-big", "r6d-emb");
+        CHECK(coll_upload("r6d-big", "big.txt", big, nbig, 100, 10, id, sizeof id, &e) == 0 && id[0],
+              "collections.upload big.txt (%lu bytes): %s", (unsigned long)nbig, nmzp_error_message(&e));
+        nmzp_error_clear(&e);
+        for (q = 0; id[0] && q < 600 && !seen_running; q++) {
+            v = get("jobs.status", "id", id);
+            done = int_or(v, "done", 0);
+            total = int_or(v, "total", 0);
+            chunks = int_or(v, "chunks", 0);
+            added_so_far = int_or(v, "added", -1);
+            seen_running = !strcmp(str_or(v, "state", ""), "running") && done > 0 && done < total && chunks > 0 &&
+                           added_so_far > 0 && !strcmp(str_or(v, "unit", ""), "bytes") &&
+                           nmzp_get(v, "progress") && nmzp_get(v, "progress")->type == NMZP_MAP;
+            nmzp_val_free(v), v = NULL;
+            if (!seen_running) nmzp_sleep_ms(20);
+        }
+        CHECK(seen_running, "the job runs, its progress between its start and end: %lld of %lld bytes, %lld chunks, %lld "
+              "added", done, total, chunks, added_so_far);
+        proc_stop(&g_proc);
+        CHECK(start_server(NULL, NULL) == 0, "the server starts again");
+        if (id[0]) { /* followed as a client does: its live batch events say the bytes, chunks and items so far */
+            req sr;
+            nmzp_client sc;
+            nmzp_val *head = NULL;
+            collect_seen cs;
+            int rc;
+            memset(&cs, 0, sizeof cs);
+            begin(&sr, "jobs.subscribe");
+            nmzp_mw_kstr(&sr.w, "id", id);
+            nmzp_mw_end_map(&sr.w);
+            nmzp_client_init(&sc, "127.0.0.1", g_port, g_admin);
+            sc.timeout_ms = 600000;
+            rc = nmzp_call_events(&sc, &sr.b, &head, collect_events, &cs, &e);
+            CHECK(rc == 0 && cs.between > 0 && cs.added > 0,
+                  "its subscription: %d batch events, %d between start and end (%lld chunks, %lld added) (%s)", cs.batches,
+                  cs.between, cs.chunks, cs.added, nmzp_error_message(&e));
+            nmzp_error_clear(&e);
+            nmzp_val_free(head);
+            nmzp_client_free(&sc);
+            nmzp_buf_free(&sr.b);
+        }
+        v = id[0] ? job_end_within(id, 600) : NULL;
+        CHECK(v && !strcmp(str_or(v, "state", ""), "succeeded"), "the collect job after the restart: %s (%s)",
+              str_or(v, "state", "?"), str_err(v));
+        {
+            span_list want;
+            long long *got;
+            size_t ng = 0;
+            memset(&want, 0, sizeof want);
+            nmz_net_chunk_text(net, big, nbig, 100, 10, span_add, &want);
+            got = source_spans("r6d-big", "big.txt", &ng);
+            CHECK(got && ng == want.n && !memcmp(got, want.sp, ng * 2 * sizeof *got) &&
+                      int_or(nmzp_get(v, "result"), "added", -1) >= (long long)ng,
+                  "its items: the library's %lu chunks of the file, each once, in order (%lu; the job added %lld, some "
+                  "again after the stop)", (unsigned long)want.n, (unsigned long)ng, int_or(nmzp_get(v, "result"), "added", -1));
+            free(got);
+            free(want.sp);
+        }
+        nmzp_val_free(v), v = NULL;
+    }
+    /* a model whose vectors changed: refused in a sentence */
+    coll_create("r6d-m2", "r6d-lstm");
+    begin(&r, "collections.add");
+    nmzp_mw_key(&r.w, "texts");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "one line");
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_admin, "", "r6d-m2", &r, &v, &e) == 0, "r6d-m2: a text added: %s", nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    make_text_model("r6d-lstm", lstm2_args); /* 20 values a vector now */
+    v = coll_search(g_admin, "r6d-m2", "one", 3, 1, 0, &e);
+    CHECK(!v && !strcmp(e.name, "invalid_argument") && strstr(nmzp_error_message(&e), "r6d-m2") &&
+              strstr(nmzp_error_message(&e), "12"),
+          "searched with r6d-lstm of 20 values: refused (%s: %s)", e.name, nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    begin(&r, "collections.add");
+    nmzp_mw_key(&r.w, "texts");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_str(&r.w, "two");
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_admin, "", "r6d-m2", &r, &v, &e) == 1 && !strcmp(e.name, "invalid_argument"),
+          "added to with it: refused (%s: %s)", e.name, nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    /* remove */
+    begin(&r, "collections.remove");
+    nmzp_mw_key(&r.w, "ids");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_int(&r.w, 0);
+    nmzp_mw_int(&r.w, 999999);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 0 && int_or(v, "removed", -1) == 1 && nmzp_get(v, "missing") &&
+              nmzp_get(v, "missing")->n == 1,
+          "remove ids 0 and 999999: 1 removed, 1 missing (%s)", nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    for (i = 0; i < 2; i++) {
+        begin(&r, "collections.remove");
+        nmzp_mw_kstr(&r.w, "source", "book.txt");
+        if (!i)
+            CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 0 && int_or(v, "removed", -1) == added,
+                  "remove source book.txt: %lld removed (%s)", int_or(v, "removed", -1), nmzp_error_message(&e));
+        else
+            CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 1 && !strcmp(e.name, "not_found"), "again: %s", e.name);
+        nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    }
+    v = coll_search(g_admin, "r6d-docs", texts[0], strlen(texts[0]), 10, 0, &e);
+    CHECK(v && nmzp_get(v, "hits") && nmzp_get(v, "hits")->n == 4, "a search finds the 4 items left: %s",
+          nmzp_error_message(&e));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    /* usage */
+    v = get("storage.usage", NULL, NULL);
+    CHECK(v && int_or(v, "collections", 0) > (long long)nbig && int_or(v, "datasets", 0) >= int_or(v, "collections", 0) &&
+              int_or(v, "used", -1) == int_or(v, "models", 0) + int_or(v, "datasets", 0) + int_or(v, "jobs", 0) +
+                                           int_or(v, "uploads", 0) + int_or(v, "imports", 0),
+          "storage.usage: collections %lld bytes, among the datasets' (used: the sum a round-4a client checks)",
+          int_or(v, "collections", -1));
+    nmzp_val_free(v), v = NULL;
+    v = get("collections.list", NULL, NULL);
+    CHECK(v && int_or(v, "total", -1) == 3, "collections.list: %lld", int_or(v, "total", -1));
+    nmzp_val_free(v), v = NULL;
+    /* the project's usage counts every collection (file, index, metadata) at once after an add; the owner's too */
+    for (i = 0; i < 2; i++) {
+        long long listed = 0, detail = -1, usage = -1, sum = 0, su = -1;
+        const nmzp_val *items, *ud;
+        size_t y;
+        if (i) { /* one more text: counted at once */
+            begin(&r, "collections.add");
+            nmzp_mw_key(&r.w, "texts");
+            nmzp_mw_arr(&r.w);
+            nmzp_mw_str(&r.w, "alpha beta gamma, one more line for the usage");
+            nmzp_mw_end_arr(&r.w);
+            CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 0, "collections.add one more: %s", nmzp_error_message(&e));
+            nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+        }
+        v = get("collections.list", NULL, NULL);
+        items = nmzp_get(v, "items");
+        for (y = 0; items && y < items->n; y++) listed += int_or(items->items[y], "size", 0);
+        nmzp_val_free(v), v = NULL;
+        v = get("projects.describe", NULL, NULL);
+        ud = nmzp_get(v, "usage_detail");
+        nmzp_get_int(ud, "collections", &detail);
+        nmzp_get_int(v, "usage", &usage);
+        for (y = 0; ud && ud->type == NMZP_MAP && y < ud->n; y++) sum += (ud->items[y]->type == NMZP_INT ? ud->items[y]->i : 0);
+        nmzp_val_free(v), v = NULL;
+        v = get("storage.usage", NULL, NULL);
+        su = int_or(v, "collections", -1);
+        nmzp_val_free(v), v = NULL;
+        CHECK(listed > 0 && detail == listed && usage == sum && su == listed,
+              "%s: the collections listed %lld bytes, usage_detail.collections %lld, usage %lld (its parts %lld), "
+              "storage.usage collections %lld", i ? "after an add" : "the project", listed, detail, usage, sum, su);
+    }
+    { /* the quota counts them: a quota the rest fits but not with the collections refuses an add */
+        long long used, coll, q;
+        v = get("storage.usage", NULL, NULL);
+        used = int_or(v, "used", -1);
+        coll = int_or(v, "collections", -1);
+        nmzp_val_free(v), v = NULL;
+        q = (used - coll + (1 << 20) - 1) >> 20; /* MiB: at least the rest, less than the rest and the collections */
+        if (used > 0 && coll > 0 && (q << 20) < used) {
+            begin(&r, "settings.set");
+            nmzp_mw_kstr(&r.w, "user", "admin");
+            nmzp_mw_kstr(&r.w, "key", "quota_mb");
+            nmzp_mw_kint(&r.w, "value", q);
+            CHECK(!strcmp(result(g_admin, &r), "ok"), "admin's quota_mb %lld (used %lld bytes, %lld of them collections)", q,
+                  used, coll);
+            begin(&r, "collections.add");
+            nmzp_mw_key(&r.w, "texts");
+            nmzp_mw_arr(&r.w);
+            nmzp_mw_str(&r.w, "a text over the quota");
+            nmzp_mw_end_arr(&r.w);
+            CHECK(coll_op(g_admin, "", "r6d-docs", &r, &v, &e) == 1 && !strcmp(e.name, "quota_exceeded"),
+                  "an add over the quota the collections fill: %s (%s)", e.name, nmzp_error_message(&e));
+            nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+            begin(&r, "settings.set");
+            nmzp_mw_kstr(&r.w, "user", "admin");
+            nmzp_mw_kstr(&r.w, "key", "quota_mb");
+            nmzp_mw_knil(&r.w, "value");
+            CHECK(!strcmp(result(g_admin, &r), "ok"), "admin's quota_mb inherited again");
+        } else {
+            CHECK(0, "a quota between the rest and the collections: used %lld, collections %lld", used, coll);
+        }
+    }
+    /* delete: a dry run, then */
+    for (i = 0; i < 2; i++) {
+        const nmzp_val *d;
+        begin(&r, "collections.delete");
+        nmzp_mw_kstr(&r.w, "name", "r6d-m2");
+        if (!i) nmzp_mw_kbool(&r.w, "dry_run", 1);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "collections.delete%s: %s", i ? "" : " (dry run)", nmzp_error_message(&e));
+        d = nmzp_get(v, "deleted");
+        CHECK(d && d->n == 1 && int_or(d->items[0], "freed", 0) > 0 && int_or(v, "freed", 0) > 0,
+              "%s r6d-m2, %lld bytes", i ? "deleted" : "would delete", int_or(v, "freed", 0));
+        nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+        v = get("collections.describe", "name", "r6d-m2");
+        CHECK(i ? v == NULL : v != NULL, "r6d-m2 %s", i ? "gone" : "still there");
+        nmzp_val_free(v), v = NULL;
+    }
+    nmz_net_free(net);
+    free(book);
+    free(big);
+    /* a numeric model's stage_values: the position read, not -1 */
+    begin(&r, "models.stage_values");
+    nmzp_mw_kstr(&r.w, "name", "it-xor");
+    nmzp_mw_key(&r.w, "inputs");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_float(&r.w, 1.0);
+    nmzp_mw_float(&r.w, 0.0);
+    nmzp_mw_end_arr(&r.w);
+    nmzp_mw_kint(&r.w, "pos", -1);
+    nmzp_mw_key(&r.w, "asks");
+    nmzp_mw_arr(&r.w);
+    nmzp_mw_map(&r.w);
+    nmzp_mw_kint(&r.w, "stage", 1);
+    nmzp_mw_kint(&r.w, "from", 0);
+    nmzp_mw_kint(&r.w, "count", 1);
+    nmzp_mw_end_map(&r.w);
+    nmzp_mw_end_arr(&r.w);
+    CHECK(call(g_admin, &r, &v, &e) == 0, "models.stage_values of it-xor: %s", nmzp_error_message(&e));
+    CHECK(v && int_or(v, "pos", -1) == 0 && int_or(nmzp_at(nmzp_get(v, "values"), 0), "pos", -1) == 0,
+          "pos -1 of a numeric model: 0 in the answer (%lld)", int_or(v, "pos", -9));
+    nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+    /* generate's new_only: an item with a 0x00 byte is known (it was cut at the byte) */
+    {
+        static char lines[400];
+        size_t ln = 0;
+        nmz_net *inet;
+        int zid = -1, found = 0;
+        for (i = 0; i < 20; i++) memcpy(lines + ln, i % 2 ? "q\0y\n" : "q\0z\n", 4), ln += 4;
+        CHECK(!strcmp(upload(g_admin, "datasets.upload", "r6d-nul-items", "text", lines, ln, NULL), "ok"), "upload r6d-nul-items");
+        begin(&r, "models.create");
+        nmzp_mw_kstr(&r.w, "name", "r6d-items");
+        {
+            static const char *const gpt[] = {"8", "8:embed", "8:heads=2", "5:out", NULL};
+            text_layers(&r, gpt);
+        }
+        nmzp_mw_kstr(&r.w, "dataset", "r6d-nul-items");
+        nmzp_mw_kbool(&r.w, "overwrite", 1);
+        CHECK(call(g_admin, &r, &v, &e) == 0, "a model of items with a 0x00 byte: %s", nmzp_error_message(&e));
+        nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+        inet = downloaded_net("r6d-items");
+        CHECK(inet != NULL, "r6d-items read");
+        if (inet) {
+            int *enc = NULL;
+            int64_t ne = 0;
+            if (nmz_net_encode(inet, "z", 1, &enc, &ne, NULL) == NMZ_OK && ne == 1) zid = enc[0];
+            free(enc);
+            for (i = nmz_net_layer_count(inet) - 1; i >= 0 && !found && zid >= 0; i--) { /* z all but certain */
+                nmz_layer *l = nmz_net_layer(inet, i);
+                for (k = 0; k < (size_t)nmz_layer_param_count(l) && !found; k++) {
+                    nmz_tensor *b = nmz_layer_param_value(l, (int)k);
+                    if (!strcmp(nmz_layer_param_name(l, (int)k), "b") && b && (int64_t)b->size == nmz_net_unit_count(inet)) {
+                        b->data[zid] = 200.0f;
+                        found = 1;
+                    }
+                }
+            }
+            CHECK(found, "r6d-items: z made all but certain");
+            {
+                char p[1100];
+                size_t n = 0;
+                char *file;
+                path_in(p, sizeof p, "it-r6d-items.nmz");
+                nmz_net_save(inet, p);
+                file = plat_read_file(p, 1 << 28, &n);
+                CHECK(file && !strcmp(upload(g_admin, "models.upload", "r6d-items", NULL, file, n, NULL), "ok"), "uploaded");
+                free(file);
+                remove(p);
+            }
+            nmz_net_free(inet);
+        }
+        for (i = 0; i < 2; i++) {
+            const nmzp_val *it;
+            begin(&r, "models.generate");
+            nmzp_mw_kstr(&r.w, "name", "r6d-items");
+            nmzp_mw_key(&r.w, "prime");
+            nmzp_mw_strn(&r.w, "q\0", 2);
+            nmzp_mw_kint(&r.w, "length", 1);
+            nmzp_mw_kint(&r.w, "count", 1);
+            nmzp_mw_kstr(&r.w, "dataset", "r6d-nul-items");
+            if (i) nmzp_mw_kbool(&r.w, "new_only", 1);
+            CHECK(call(g_admin, &r, &v, &e) == 0, "models.generate%s: %s", i ? " new_only" : "", nmzp_error_message(&e));
+            it = nmzp_get(v, "items");
+            if (!i) {
+                const nmzp_val *t = it && it->n == 1 ? nmzp_get(it->items[0], "text") : NULL;
+                int known = 0;
+                nmzp_get_bool(it && it->n ? it->items[0] : NULL, "known", &known);
+                CHECK(t && t->len == 3 && !memcmp(t->s, "q\0z", 3) && known, "\"q\\0z\": known, a line of the dataset "
+                      "(%lu bytes, known %d)", t ? (unsigned long)t->len : 0UL, known);
+            } else {
+                CHECK(it && it->n == 0 && int_or(v, "attempts", 0) >= 1, "new_only: no item (the one it makes is known; %lld "
+                      "attempts)", int_or(v, "attempts", 0));
+            }
+            nmzp_val_free(v), v = NULL, nmzp_error_clear(&e);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     int i, gpu = 0, rc = 0;
     const char *only = NULL;
@@ -9187,8 +10103,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(only, "sample_utf8")) setup_xor(), t_round6a(), t_sample_utf8();
         else if (!strcmp(only, "round6b")) setup_xor(), t_round6b(), t_nul_texts();
         else if (!strcmp(only, "round6c")) setup_xor(), t_round6b(), t_nul_texts(), t_round6c();
+        else if (!strcmp(only, "round6d")) setup_xor(), t_round6d(), run_conformance(); /* (after it: a client, an
+                                                                                           * older one too, with them) */
         else fprintf(stderr, "--only: conformance (the --conformance suite alone), crash_resume, rename_newest, epoch_sync, stale_progress, no_fixed_limits, wide_sizes, "
-                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live, round6a, round6b or round6c "
+                     "memory_plan, start_again, split_demand, datasets_delete, model_freed, weights_only, payload_limits, after_live, round6a, round6b, round6c or round6d "
                      "(no other)\n"), g_fails++;
         proc_stop(&g_proc);
         printf("%d checks, %d failed\n", g_checks, g_fails);
@@ -9210,31 +10128,7 @@ int main(int argc, char **argv) {
         printf("%d checks, %d failed\n", g_checks, g_fails);
         return g_fails ? 1 : 0;
     }
-    if (g_conf[0]) {
-        proc cp;
-        char host[64], out[1100];
-        const char *cargv[10];
-        int code = -1;
-        snprintf(host, sizeof host, "127.0.0.1:%d", g_port);
-        path_in(out, sizeof out, "conformance.log");
-        plat_remove(out);
-        cargv[0] = g_conf;
-        cargv[1] = "--host";
-        cargv[2] = host;
-        cargv[3] = "--token";
-        cargv[4] = g_admin;
-        cargv[5] = "--read-token";
-        cargv[6] = g_reader;
-        cargv[7] = NULL;
-        CHECK(proc_start(&cp, cargv, out) == 0, "start the conformance suite");
-        CHECK(proc_wait(&cp, 600000, &code) == 0 && code == 0, "the conformance suite passed (exit %d)", code);
-        {
-            size_t n;
-            char *t = plat_read_file(out, 1 << 20, &n);
-            if (t) fputs(t, stdout);
-            free(t);
-        }
-    }
+    if (g_conf[0]) run_conformance();
     if (only) { /* (round 6b) --only conformance: the suite alone, against this --server (an older one too) */
         CHECK(g_conf[0], "--only conformance needs --conformance PATH");
         proc_stop(&g_proc);
@@ -9292,6 +10186,7 @@ int main(int argc, char **argv) {
     t_round6b();
     t_nul_texts();
     t_round6c();
+    t_round6d();
     t_text_rows();
     t_cancel_readonly();
     t_limits();

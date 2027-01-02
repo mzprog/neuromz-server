@@ -470,6 +470,19 @@ static int op_info(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kstr(w, "version_optimizer_state", g_srv.cfg.version_optimizer_state);
     nmzp_mw_kint(w, "left_bytes", store_left_bytes()); /* removals that failed, tried again at every sweep */
     nmzp_mw_end_map(w);
+    nmzp_mw_key(w, "collections"); /* (round 6d) the server's [collections] settings */
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "hnsw_min_items", g_srv.cfg.coll_hnsw_min_items);
+    nmzp_mw_kint(w, "hnsw_m", g_srv.cfg.coll_hnsw_m);
+    nmzp_mw_kint(w, "hnsw_ef_construction", g_srv.cfg.coll_hnsw_efc);
+    nmzp_mw_kint(w, "hnsw_ef_search", g_srv.cfg.coll_hnsw_efs);
+    nmzp_mw_kint(w, "hnsw_rebuild_removed", g_srv.cfg.coll_rebuild_removed);
+    nmzp_mw_kint(w, "compact_removed", g_srv.cfg.coll_compact_removed);
+    nmzp_mw_kint(w, "chunk_tokens", g_srv.cfg.coll_chunk_tokens);
+    nmzp_mw_kint(w, "chunk_overlap", g_srv.cfg.coll_chunk_overlap);
+    nmzp_mw_kint(w, "search_k", g_srv.cfg.coll_search_k);
+    nmzp_mw_kint(w, "batch_tokens", g_srv.cfg.coll_batch_tokens);
+    nmzp_mw_end_map(w);
     nmzp_mw_key(w, "limits"); /* (round 5e) a list's page for this client, and what one request may hold (the same
                                * in server.capabilities' limits) */
     nmzp_mw_map(w);
@@ -524,12 +537,6 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "train-validations"); /* jobs.train "validations": several validation datasets, joined */
     nmzp_mw_str(w, "model-delete");    /* models.delete: a model with its versions, "latest", "deleted" */
     nmzp_mw_str(w, "model-rename");    /* models.rename: a model with its versions */
-    /* (2.3.0's round 5e) */
-    nmzp_mw_str(w, "datasets-delete-many"); /* datasets.delete names (NAME*), models; datasets.truncate; "models" */
-    nmzp_mw_str(w, "delete-preview");  /* dry_run in datasets.delete, .truncate, models.delete; listed, freed, kept */
-    nmzp_mw_str(w, "split-on-demand"); /* a plan cuts each stage's part when it runs, and deletes it after */
-    nmzp_mw_str(w, "weights-only-versions"); /* older versions keep their weights only ([storage]) */
-    nmzp_mw_str(w, "payload-limits");  /* HELLO and WELCOME max_values, max_depth ([limits] max_payload_*) */
     nmzp_mw_str(w, "model-copy");      /* 2.2: models.copy: a model or a saved version as a new, writable model */
     nmzp_mw_str(w, "model-grow");      /* 2.2: models.grow: Transformer blocks added, the outputs unchanged */
     nmzp_mw_str(w, "importance-partial"); /* jobs.importance sample, targets_ci95, a cancel's repeats */
@@ -556,21 +563,6 @@ void api_capability_list(nmzp_mw *w) {
     nmzp_mw_str(w, "class-match");     /* 2.2: class labels matched by name to the model's classes */
     nmzp_mw_str(w, "checkpoint-batches"); /* 2.3: jobs.train "checkpoint_batches"; a checkpoint holds its job's position */
     nmzp_mw_str(w, "plan-pause-failed");  /* 2.3: a training job that fails with training jobs behind it is paused */
-    nmzp_mw_str(w, "wide-sizes"); /* 2.3: sizes of data past 2^31-1 read whole, and sent to a HELLO with wide_sizes */
-    nmzp_mw_str(w, "no-fixed-limits"); /* 2.3: tags, validations, an import's files, names: any number and length (§1) */
-    /* (2.3.0's round 6a) */
-    nmzp_mw_str(w, "split-messages"); /* HELLO/WELCOME "split": a message past the other's limits goes split (§8.3) */
-    nmzp_mw_str(w, "tokenize");       /* models.tokenize: how a model's tokenizer cuts a text */
-    nmzp_mw_str(w, "vocab-review");   /* models.vocab (the listing), models.vocab_remove (before the model trains) */
-    nmzp_mw_str(w, "model-summary");  /* a model's "kind" and a text model's "context" in lists and descriptions */
-    nmzp_mw_str(w, "batch-pause");    /* batches.pause, batches.resume; a batch's "paused"; plan items' "version" */
-    nmzp_mw_str(w, "project-info");   /* a project's "usage_detail", "description", "last_used"; projects.set */
-    nmzp_mw_str(w, "val-per-file");   /* "val_losses", "val_accuracies": each validation dataset's */
-    nmzp_mw_str(w, "count-options");  /* models.predict "top", models.test "confusion_max", jobs.train "health_rows" */
-    /* (2.3.0's round 6b) */
-    nmzp_mw_str(w, "predict-ids"); /* models.predict "ids", "special"; the answer's "ids", each unit's "bytes", "label" */
-    /* (2.3.0's round 6c) */
-    nmzp_mw_str(w, "explore"); /* models.stages, models.stage_weights, models.stage_values: the network explorer */
     if (g_srv.cfg.upload_zstd_window_mb > 0)
         nmzp_mw_str(w, "upload-zstd"); /* datasets.upload "encoding": "zstd": one zstd frame per stream */
     if (g_srv.cfg.max_held > 0) nmzp_mw_str(w, "queue-hold"); /* a batch's jobs beyond the queue's limits are held */
@@ -592,6 +584,33 @@ void api_capability_list(nmzp_mw *w) {
         nmzp_mw_str(w, "projects");
         nmzp_mw_str(w, "api-tokens");
     }
+    /* Capabilities newer than 2.3.0's round 4a come last, new ones after them: a round-4a client keeps the first
+     * 1023 bytes of the list joined by commas and drops the rest, so what it knows has to stay within them (the list
+     * above is round 4a's, in its order: 1009 bytes with every one the configuration decides). */
+    /* (2.3.0's round 5e) */
+    nmzp_mw_str(w, "datasets-delete-many"); /* datasets.delete names (NAME*), models; datasets.truncate; "models" */
+    nmzp_mw_str(w, "delete-preview");  /* dry_run in datasets.delete, .truncate, models.delete; listed, freed, kept */
+    nmzp_mw_str(w, "split-on-demand"); /* a plan cuts each stage's part when it runs, and deletes it after */
+    nmzp_mw_str(w, "weights-only-versions"); /* older versions keep their weights only ([storage]) */
+    nmzp_mw_str(w, "payload-limits");  /* HELLO and WELCOME max_values, max_depth ([limits] max_payload_*) */
+    nmzp_mw_str(w, "wide-sizes"); /* 2.3: sizes of data past 2^31-1 read whole, and sent to a HELLO with wide_sizes */
+    nmzp_mw_str(w, "no-fixed-limits"); /* 2.3: tags, validations, an import's files, names: any number and length (§1) */
+    /* (2.3.0's round 6a) */
+    nmzp_mw_str(w, "split-messages"); /* HELLO/WELCOME "split": a message past the other's limits goes split (§8.3) */
+    nmzp_mw_str(w, "tokenize");       /* models.tokenize: how a model's tokenizer cuts a text */
+    nmzp_mw_str(w, "vocab-review");   /* models.vocab (the listing), models.vocab_remove (before the model trains) */
+    nmzp_mw_str(w, "model-summary");  /* a model's "kind" and a text model's "context" in lists and descriptions */
+    nmzp_mw_str(w, "batch-pause");    /* batches.pause, batches.resume; a batch's "paused"; plan items' "version" */
+    nmzp_mw_str(w, "project-info");   /* a project's "usage_detail", "description", "last_used"; projects.set */
+    nmzp_mw_str(w, "val-per-file");   /* "val_losses", "val_accuracies": each validation dataset's */
+    nmzp_mw_str(w, "count-options");  /* models.predict "top", models.test "confusion_max", jobs.train "health_rows" */
+    /* (2.3.0's round 6b) */
+    nmzp_mw_str(w, "predict-ids"); /* models.predict "ids", "special"; the answer's "ids", each unit's "bytes", "label" */
+    /* (2.3.0's round 6c) */
+    nmzp_mw_str(w, "explore"); /* models.stages, models.stage_weights, models.stage_values: the network explorer */
+    /* (2.3.0's round 6d) */
+    nmzp_mw_str(w, "collections"); /* models.embed, collections.*, the collect job; models.set context_*; stage_values
+                                    * "pos" resolved for every model */
     nmzp_mw_end_arr(w);
 }
 
@@ -2112,9 +2131,22 @@ static int op_grow_model(request *rq, nmzp_mw *w, api_error *e) {
 static int set_generation(nmz_net *net, const nmzp_val *a, api_error *e) {
     double d;
     const nmzp_val *ev = nmzp_get(a, "end"), *cu = nmzp_get(a, "chat_user"), *ca = nmzp_get(a, "chat_agent");
+    const nmzp_val *cl = nmzp_get(a, "context_layout"), *ci = nmzp_get(a, "context_item"); /* (round 6d) */
     if (!nmz_net_vocab(net) && !nmz_net_tokenizer(net))
         return api_fail(e, NMZP_E_INVALID_ARGUMENT,
-                        "length, temperature, end, chat_user and chat_agent are a text model's generation settings");
+                        "length, temperature, end, chat_user, chat_agent and the context settings are a text model's "
+                        "generation settings");
+    if ((!nmzp_is_nil(cl) && !nmzp_str(cl)) || (!nmzp_is_nil(ci) && !nmzp_str(ci)))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"context_layout\" and \"context_item\" are str (\"\": none)");
+    if ((!nmzp_is_nil(cl) && nmz_net_set_context_layout(net, *nmzp_str(cl) ? nmzp_str(cl) : NULL) != NMZ_OK) ||
+        (!nmzp_is_nil(ci) && nmz_net_set_context_item(net, *nmzp_str(ci) ? nmzp_str(ci) : NULL) != NMZ_OK))
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
+    if (!nmzp_is_nil(nmzp_get(a, "context_k"))) {
+        long long k = -1;
+        if (!nmzp_get_int(a, "context_k", &k) || k < 0)
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"context_k\" is an int, 0 or more (0: none)");
+        if (nmz_net_set_context_k(net, (int64_t)k) != NMZ_OK) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s", nmz_last_error());
+    }
     if ((!nmzp_is_nil(cu) && !nmzp_str(cu)) || (!nmzp_is_nil(ca) && !nmzp_str(ca)))
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"chat_user\" and \"chat_agent\" are str (\"\": none)");
     if ((!nmzp_is_nil(cu) && nmz_net_set_chat_user(net, *nmzp_str(cu) ? nmzp_str(cu) : NULL) != NMZ_OK) ||
@@ -2179,12 +2211,15 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
         return -1;
     if (writable_model(name, e)) return -1;
     int chat = !nmzp_is_nil(nmzp_get(rq->args, "chat_user")) || !nmzp_is_nil(nmzp_get(rq->args, "chat_agent"));
-    int gen = chat || !nmzp_is_nil(nmzp_get(rq->args, "length")) || !nmzp_is_nil(nmzp_get(rq->args, "temperature")) ||
+    int ctx = !nmzp_is_nil(nmzp_get(rq->args, "context_layout")) || !nmzp_is_nil(nmzp_get(rq->args, "context_item")) ||
+              !nmzp_is_nil(nmzp_get(rq->args, "context_k")); /* (round 6d) */
+    int gen = chat || ctx || !nmzp_is_nil(nmzp_get(rq->args, "length")) || !nmzp_is_nil(nmzp_get(rq->args, "temperature")) ||
               !nmzp_is_nil(nmzp_get(rq->args, "end"));
     const nmzp_val *settings = nmzp_get(rq->args, "settings");
     if (!nmzp_get(rq->args, "options") && !nmzp_get(rq->args, "args") && !settings && !norm && !gen)
         return api_fail(e, NMZP_E_BAD_REQUEST, "\"settings\" (or \"options\", \"args\"), \"normalize\", or "
-                                               "\"length\", \"temperature\", \"end\", \"chat_user\", \"chat_agent\": what to set");
+                                               "\"length\", \"temperature\", \"end\", \"chat_user\", \"chat_agent\", "
+                                               "\"context_layout\", \"context_item\", \"context_k\": what to set");
     if (change_begin(proj, name, "set", claim, e)) return -1;
     if (!work_load(path, &net, e)) {
         nmz_train_opts o = *nmz_net_train_config(net);
@@ -2218,6 +2253,14 @@ static int op_set(request *rq, nmzp_mw *w, api_error *e) {
                         nmzp_mw_kfloat(w, "temperature", nmz_net_gen_temperature(net) > 0 ? nmz_net_gen_temperature(net)
                                                                                           : NMZ_GEN_TEMPERATURE);
                         nmzp_mw_kstr(w, "end", nmz_net_gen_end(net) ? nmz_net_gen_end(net) : "");
+                        nmzp_mw_end_map(w);
+                    }
+                    if (ctx) { /* (round 6d) the layout of answers from a collection, as stored */
+                        nmzp_mw_key(w, "context");
+                        nmzp_mw_map(w);
+                        nmzp_mw_kstr(w, "layout", nmz_net_context_layout(net) ? nmz_net_context_layout(net) : "");
+                        nmzp_mw_kstr(w, "item", nmz_net_context_item(net) ? nmz_net_context_item(net) : "");
+                        nmzp_mw_kint(w, "k", nmz_net_context_k(net));
                         nmzp_mw_end_map(w);
                     }
                     if (chat) { /* the turn format as stored */
@@ -2672,10 +2715,13 @@ static int op_storage_usage(request *rq, nmzp_mw *w, api_error *e) {
     nmzp_mw_kint(w, "used", store_use_total(&u));
     nmzp_mw_kint(w, "models", u.models + u.client_models); /* every version; client models among them */
     nmzp_mw_kint(w, "client_models", u.client_models);
-    nmzp_mw_kint(w, "datasets", u.datasets);
+    /* (round 6d) collections among the datasets, as client models among the models: used stays the sum of the keys a
+     * client before them knows (round 4a's checks it) */
+    nmzp_mw_kint(w, "datasets", u.datasets + u.collections);
     nmzp_mw_kint(w, "jobs", u.jobs);
     nmzp_mw_kint(w, "uploads", u.uploads); /* not finished: deleted [storage] partial_upload_hours after their last bytes */
     nmzp_mw_kint(w, "imports", u.imports); /* files kept for an import that has not succeeded */
+    nmzp_mw_kint(w, "collections", u.collections); /* (round 6d) of the datasets' bytes, the collections' */
     {
         long long free_disk = plat_disk_free(g_srv.cfg.models_dir);
         if (free_disk >= 0) nmzp_mw_kint(w, "disk_free", free_disk);
@@ -3717,6 +3763,794 @@ out:
     return r;
 }
 
+/* ---------------------------------------------------------- collections (round 6d, capability collections)
+ * Texts and their vectors in a project, searched by meaning (PROTOCOL §12.11): colls.c keeps them, the model that
+ * made a collection's vectors embeds what is added and what is searched (loaded as for inference: the model cache,
+ * the request's device). */
+
+/* a text as a str: valid UTF-8 as it is (a 0x00 too), else each bad sequence as U+FFFD */
+static void text_member(nmzp_mw *w, const char *key, const char *s, size_t n) {
+    nmzp_mw_key(w, key);
+    if (nmzp_utf8_valid(s, n)) {
+        nmzp_mw_strn(w, s, n);
+    } else {
+        nmzp_buf b;
+        nmzp_buf_init(&b);
+        nmzp_utf8_fix(&b, s, n);
+        nmzp_mw_strn(w, b.data ? (const char *)b.data : "", b.len);
+        nmzp_buf_free(&b);
+    }
+}
+
+/* a request's text: a str or a bin (its bytes) */
+static int text_arg(const nmzp_val *v, const char **s, size_t *n) {
+    if (v && v->type == NMZP_STR) {
+        *s = v->s;
+        *n = v->len;
+        return 0;
+    }
+    if (v && v->type == NMZP_BIN) {
+        *s = (const char *)v->s;
+        *n = v->len;
+        return 0;
+    }
+    return -1;
+}
+
+typedef int (*model_fn)(nmz_net *net, void *ud, api_error *e);
+
+/* fn on the model `name` of proj, loaded as for inference (the request's device and keep_alive); used: the device */
+static int with_model(request *rq, const char *proj, const char *name, model_fn fn, void *ud, char used[8], api_error *e) {
+    char path[CFG_PATH], rev[80] = "";
+    const char *device = nmzp_get_str(rq->args, "device");
+    nmz_net *net = NULL;
+    int64_t keep = -1;
+    unsigned long long stamp = 0;
+    mcache_ref ref;
+    int r = -1;
+    if (work_keep_alive(rq->args, proj, rq->u.name, &keep, e)) return -1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "device")) && !device) return api_fail(e, NMZP_E_BAD_REQUEST, "\"device\" is a str");
+    if (store_model_file_revision(proj, name, path, sizeof path, &stamp, rev, sizeof rev, e)) {
+        if (e->code == NMZP_E_NOT_FOUND) { /* the collection's model, gone since */
+            char *m = str_printf("%s", api_error_text(e));
+            api_fail(e, NMZP_E_NOT_FOUND, "%s (the model that makes this collection's vectors)", m ? m : "");
+            free(m);
+        }
+        return -1;
+    }
+    if (work_gpu_driver(rq->args, e) || work_device(device, used, 8, e)) return -1;
+    work_device_keep(keep);
+    if (!mcache_load(proj, name, path, stamp, used, &net, &ref, e)) {
+        r = fn(net, ud, e);
+        mcache_done(&ref, net, keep, r == 0 || request_error(e));
+    }
+    work_device_done();
+    return r;
+}
+
+/* a model's D and fingerprint, refused in a sentence when it makes no embedding */
+static int embed_model(nmz_net *net, const char *name, nmz_coll_model *m, char fp[17], api_error *e) {
+    int64_t D = nmz_net_embed_dim(net);
+    memset(m, 0, sizeof *m);
+    if (D <= 0)
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s makes no embedding: it is not a text model with a layer before its "
+                        "output", name);
+    if (nmz_net_embed_fingerprint(net, fp, 17) != NMZ_OK) return api_lib_fail(e, NMZ_ERR_ARG, "the model");
+    m->name = name;
+    m->dim = D;
+    m->fingerprint = fp;
+    return 0;
+}
+
+/* the library's refusal to embed a text as the protocol's */
+static int embed_fail(nmz_status s, const char *what, api_error *e) {
+    if (s == NMZ_ERR_ARG || s == NMZ_ERR_STATE) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s%s", what, nmz_last_error());
+    if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "%s%s", what, nmz_last_error());
+    return api_lib_fail(e, s, "embedding");
+}
+
+/* models.embed: a text's embedding */
+typedef struct embed_job {
+    const char *name, *text;
+    size_t n;
+    nmz_embed_pool pool;
+    nmzp_mw *w;
+} embed_job;
+
+static int embed_one(nmz_net *net, void *ud, api_error *e) {
+    embed_job *ej = ud;
+    nmz_coll_model m;
+    char fp[17];
+    float *v;
+    int64_t tokens = 0;
+    nmz_status s;
+    if (embed_model(net, ej->name, &m, fp, e)) return -1;
+    if (!(v = malloc((size_t)m.dim * sizeof *v))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    if ((s = nmz_net_embed_text(net, ej->text, ej->n, ej->pool, v, &tokens)) != NMZ_OK) {
+        free(v);
+        return embed_fail(s, "", e);
+    }
+    api_size(ej->w, "dim", m.dim);
+    nmzp_mw_kstr(ej->w, "pool", nmz_embed_pool_name(ej->pool));
+    api_size(ej->w, "tokens", tokens);
+    nmzp_mw_kstr(ej->w, "fingerprint", fp);
+    nmzp_mw_key(ej->w, "vector");
+    nmzp_mw_f32(ej->w, v, (size_t)m.dim);
+    free(v);
+    return 0;
+}
+
+static int op_embed(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N], used[8];
+    const char *pool = nmzp_get_str(rq->args, "pool");
+    embed_job ej;
+    int64_t version = 0;
+    memset(&ej, 0, sizeof ej);
+    if (api_project(rq, ROLE_READER, proj, e) || name_arg(rq, "name", "model", &ej.name, e)) return -1;
+    if (text_arg(nmzp_get(rq->args, "text"), &ej.text, &ej.n))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"text\" (a str, or a bin of its bytes) is required");
+    if (!nmzp_is_nil(nmzp_get(rq->args, "pool")) && (!pool || nmz_embed_pool_parse(pool, &ej.pool) != NMZ_OK))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"pool\" is mean or last");
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "model", ej.name);
+    store_model_version(proj, ej.name, &version);
+    nmzp_mw_kint(w, "version", version);
+    ej.w = w;
+    if (with_model(rq, proj, ej.name, embed_one, &ej, used, e)) return -1;
+    nmzp_mw_kstr(w, "device", used);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* a collection named by "name", and its metadata (its model) */
+static int coll_arg(request *rq, int role, char proj[NAME_N], const char **name, colls_meta *m, api_error *e) {
+    memset(m, 0, sizeof *m);
+    *name = nmzp_get_str(rq->args, "name");
+    if (api_project(rq, role, proj, e)) return -1;
+    if (!*name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (the collection's, a str) is required");
+    if (colls_name_check(*name, e)) return -1;
+    if (colls_meta_read(proj, *name, m))
+        return api_fail(e, NMZP_E_NOT_FOUND, "no collection named '%s' in project %s", *name, proj);
+    return 0;
+}
+
+/* collections.create: an empty collection of a model's vectors */
+typedef struct create_job {
+    const char *proj, *name, *model;
+    const user *u;
+} create_job;
+
+static int create_one(nmz_net *net, void *ud, api_error *e) {
+    create_job *cj = ud;
+    nmz_coll_model m;
+    char fp[17];
+    int64_t version = 0;
+    if (embed_model(net, cj->model, &m, fp, e)) return -1;
+    store_model_version(cj->proj, cj->model, &version);
+    return colls_create(cj->proj, cj->name, cj->u, cj->model, version, fp, m.dim, e);
+}
+
+static int op_coll_create(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N], used[8];
+    create_job cj;
+    colls_meta m;
+    memset(&cj, 0, sizeof cj);
+    if (api_project(rq, ROLE_TRAINER, proj, e)) return -1;
+    cj.name = nmzp_get_str(rq->args, "name");
+    if (!cj.name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (the collection's, a str) is required");
+    if (colls_name_check(cj.name, e) || name_arg(rq, "model", "model", &cj.model, e)) return -1;
+    if (!colls_meta_read(proj, cj.name, &m)) {
+        colls_meta_free(&m);
+        return api_fail(e, NMZP_E_CONFLICT, "project %s has a collection named '%s'", proj, cj.name);
+    }
+    cj.proj = proj;
+    cj.u = &rq->u;
+    if (with_model(rq, proj, cj.model, create_one, &cj, used, e)) return -1;
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "collection");
+    if (colls_json(proj, cj.name, w, e)) return -1;
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+static int op_coll_list(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N];
+    int64_t limit;
+    const char *cursor, *model = nmzp_get_str(rq->args, "model");
+    if (api_project(rq, ROLE_READER, proj, e) || page_args(rq, 1000, &limit, &cursor, e)) return -1;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "model")) && !model) return api_fail(e, NMZP_E_BAD_REQUEST, "\"model\" is a str");
+    colls_list_json(proj, model, cursor, limit, w);
+    return 0;
+}
+
+static int op_coll_describe(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N];
+    const char *name;
+    colls_meta m;
+    nmz_coll_info in;
+    coll_ref *ref;
+    nmz_coll *c;
+    if (coll_arg(rq, ROLE_READER, proj, &name, &m, e)) return -1;
+    colls_meta_free(&m);
+    /* opened: its numbers as they are (an interrupted write dropped, an index built), then as a listing says them */
+    if (!(c = colls_take(proj, name, 0, &ref, e))) return -1;
+    nmz_coll_info_get(c, &in);
+    colls_give(ref, 0);
+    if (colls_meta_read(proj, name, &m)) return api_fail(e, NMZP_E_NOT_FOUND, "no collection named '%s' in project %s", name, proj);
+    m.items = in.items;
+    m.removed = in.removed;
+    m.next_id = in.next_id;
+    m.sources = in.sources;
+    m.indexed = in.indexed;
+    m.version_oldest = in.version_oldest;
+    m.version_newest = in.version_newest;
+    colls_object(proj, name, &m, w);
+    colls_meta_free(&m);
+    return 0;
+}
+
+/* collections.sources: a page of the files it holds items of */
+typedef struct src_list {
+    char **name;
+    int64_t *items;
+    size_t n, cap;
+    int oom;
+} src_list;
+
+static int src_add(void *ud, const char *source, int64_t items) {
+    src_list *l = ud;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 64;
+        char **nn = realloc(l->name, nc * sizeof *nn);
+        int64_t *ni;
+        if (!nn) return l->oom = 1;
+        l->name = nn;
+        if (!(ni = realloc(l->items, nc * sizeof *ni))) return l->oom = 1;
+        l->items = ni;
+        l->cap = nc;
+    }
+    if (!(l->name[l->n] = str_printf("%s", source))) return l->oom = 1;
+    l->items[l->n++] = items;
+    return 0;
+}
+
+static int op_coll_sources(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N];
+    const char *name, *cursor;
+    colls_meta m;
+    coll_ref *ref;
+    nmz_coll *c;
+    src_list l;
+    size_t i, *ord = NULL;
+    int64_t limit, shown = 0;
+    int r = 0;
+    if (coll_arg(rq, ROLE_READER, proj, &name, &m, e) || page_args(rq, 1000, &limit, &cursor, e)) return colls_meta_free(&m), -1;
+    colls_meta_free(&m);
+    memset(&l, 0, sizeof l);
+    if (!(c = colls_take(proj, name, 0, &ref, e))) return -1;
+    nmz_coll_sources(c, src_add, &l);
+    colls_give(ref, 0);
+    if (l.oom || !(ord = malloc((l.n ? l.n : 1) * sizeof *ord))) r = api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    if (!r) {
+        for (i = 0; i < l.n; i++) ord[i] = i; /* (the library gives them by name) */
+        nmzp_mw_map(w);
+        nmzp_mw_key(w, "items");
+        nmzp_mw_arr(w);
+        for (i = 0; i < l.n; i++) {
+            if (cursor && strcmp(l.name[ord[i]], cursor) <= 0) continue;
+            if (shown == limit) break;
+            nmzp_mw_map(w);
+            nmzp_mw_kstr(w, "source", l.name[ord[i]]);
+            api_size(w, "items", l.items[ord[i]]);
+            nmzp_mw_end_map(w);
+            shown++;
+        }
+        nmzp_mw_end_arr(w);
+        nmzp_mw_kstr(w, "next", i < l.n && shown == limit ? l.name[ord[i - 1]] : NULL);
+        nmzp_mw_kint(w, "total", (long long)l.n);
+        nmzp_mw_end_map(w);
+    }
+    for (i = 0; i < l.n; i++) free(l.name[i]);
+    free(l.name);
+    free(l.items);
+    free(ord);
+    return r;
+}
+
+static void item_object(nmzp_mw *w, const nmz_coll_item *it, const float *score) {
+    nmzp_mw_map(w);
+    api_size(w, "id", it->id);
+    if (score) nmzp_mw_kfloat(w, "score", *score);
+    text_member(w, "text", it->text, it->len);
+    nmzp_mw_kstr(w, "source", it->source);
+    nmzp_mw_kint(w, "start", it->start);
+    nmzp_mw_kint(w, "end", it->end);
+    nmzp_mw_kint(w, "line", it->line);
+    nmzp_mw_kint(w, "version", it->version);
+    nmzp_mw_end_map(w);
+}
+
+/* collections.items: a page of items by id (after "after"), of one "source"; or the items of "ids" */
+static int op_coll_items(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N];
+    const char *name, *cursor, *source = nmzp_get_str(rq->args, "source");
+    const nmzp_val *ids = nmzp_get(rq->args, "ids");
+    colls_meta m;
+    coll_ref *ref;
+    nmz_coll *c;
+    int64_t limit, shown = 0, id = -1, total = 0;
+    long long after = -1;
+    nmz_coll_info in;
+    size_t k;
+    if (coll_arg(rq, ROLE_READER, proj, &name, &m, e) || page_args(rq, 100, &limit, &cursor, e)) return colls_meta_free(&m), -1;
+    colls_meta_free(&m);
+    if (!nmzp_is_nil(nmzp_get(rq->args, "source")) && !source) return api_fail(e, NMZP_E_BAD_REQUEST, "\"source\" is a str");
+    if (!nmzp_is_nil(nmzp_get(rq->args, "after")) && !nmzp_get_int(rq->args, "after", &after))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"after\" is an item's id (an int)");
+    if (cursor) after = atoll(cursor); /* (the page's "next": the last id shown) */
+    if (!nmzp_is_nil(ids) && ids->type != NMZP_ARRAY) return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is a list of ids");
+    if (!nmzp_is_nil(ids))
+        for (k = 0; k < ids->n; k++)
+            if (ids->items[k]->type != NMZP_INT) return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\": item %zu is not an id", k + 1);
+    if (!(c = colls_take(proj, name, 0, &ref, e))) return -1;
+    nmz_coll_info_get(c, &in);
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "items");
+    nmzp_mw_arr(w);
+    if (!nmzp_is_nil(ids)) { /* these ids: each one there, the rest missing */
+        for (k = 0; k < ids->n; k++) {
+            nmz_coll_item it;
+            if (nmz_coll_get(c, ids->items[k]->i, &it, NULL) == NMZ_OK) {
+                item_object(w, &it, NULL);
+                free(it.text);
+            }
+        }
+        nmzp_mw_end_arr(w);
+        nmzp_mw_key(w, "missing");
+        nmzp_mw_arr(w);
+        for (k = 0; k < ids->n; k++) {
+            int64_t x;
+            if (nmz_coll_next(c, ids->items[k]->i - 1, &x) != NMZ_OK || x != ids->items[k]->i)
+                api_size_item(w, "missing", ids->items[k]->i);
+        }
+        nmzp_mw_end_arr(w);
+        nmzp_mw_knil(w, "next");
+        nmzp_mw_kint(w, "total", (long long)ids->n);
+    } else {
+        int more = 0;
+        char nx[32];
+        for (id = after; nmz_coll_next(c, id, &id) == NMZ_OK;) {
+            nmz_coll_item it;
+            if (nmz_coll_get(c, id, &it, NULL) != NMZ_OK) continue;
+            if (source && strcmp(it.source, source)) {
+                free(it.text);
+                continue;
+            }
+            if (shown == limit) {
+                free(it.text);
+                more = 1;
+                break;
+            }
+            item_object(w, &it, NULL);
+            free(it.text);
+            shown++;
+            after = id;
+        }
+        nmzp_mw_end_arr(w);
+        snprintf(nx, sizeof nx, "%lld", after);
+        nmzp_mw_kstr(w, "next", more ? nx : NULL);
+        total = in.items;
+        nmzp_mw_kint(w, "total", (long long)total);
+    }
+    nmzp_mw_end_map(w);
+    colls_give(ref, 0);
+    return 0;
+}
+
+/* collections.add: texts embedded now and added, one record */
+typedef struct add_job {
+    const char *proj, *name;
+    const nmzp_val *texts, *sources;
+    const colls_meta *meta;
+    nmzp_mw *w;
+} add_job;
+
+static int add_texts(nmz_net *net, void *ud, api_error *e) {
+    add_job *aj = ud;
+    nmz_coll_model m;
+    char fp[17];
+    size_t n = aj->texts->n, k;
+    float *vecs;
+    nmz_coll_new *items;
+    int64_t first = -1, version = 0, tokens = 0;
+    coll_ref *ref;
+    nmz_coll *c;
+    nmz_status s;
+    int r = -1;
+    if (embed_model(net, aj->meta->model, &m, fp, e)) return -1;
+    store_model_version(aj->proj, aj->meta->model, &version);
+    m.version = version;
+    if (!(c = colls_take(aj->proj, aj->name, 0, &ref, e))) return -1; /* refused before anything is embedded */
+    s = nmz_coll_check_model(c, &m);
+    colls_give(ref, 0);
+    if (s != NMZ_OK) return api_fail(e, NMZP_E_INVALID_ARGUMENT, "collection '%s': %s", aj->name, nmz_last_error());
+    if ((uint64_t)n > SIZE_MAX / sizeof *items / (size_t)m.dim) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    vecs = malloc(n * (size_t)m.dim * sizeof *vecs);
+    items = calloc(n, sizeof *items);
+    if (!vecs || !items) {
+        free(vecs);
+        free(items);
+        return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %zu vectors of %" PRId64 " values", n, m.dim);
+    }
+    for (k = 0; k < n; k++) {
+        const char *t = "";
+        size_t tl = 0;
+        int64_t tok = 0;
+        char what[64];
+        text_arg(aj->texts->items[k], &t, &tl);
+        snprintf(what, sizeof what, "text %zu: ", k + 1);
+        if ((s = nmz_net_embed_text(net, t, tl, NMZ_EMBED_MEAN, vecs + k * (size_t)m.dim, &tok)) != NMZ_OK) {
+            embed_fail(s, what, e);
+            goto out;
+        }
+        tokens += tok;
+        items[k].text = t;
+        items[k].len = tl;
+        items[k].source = aj->sources ? nmzp_str(aj->sources->items[k]) : "";
+        items[k].vec = vecs + k * (size_t)m.dim;
+    }
+    if (store_room(aj->proj, aj->meta->owner, colls_add_bytes(items, (int64_t)n, m.dim), "these texts", e)) goto out;
+    if (!(c = colls_take(aj->proj, aj->name, 1, &ref, e))) goto out;
+    s = nmz_coll_add(c, &m, items, (int64_t)n, &first);
+    colls_give(ref, s == NMZ_OK);
+    if (s != NMZ_OK) {
+        if (s == NMZ_ERR_STATE) api_fail(e, NMZP_E_INVALID_ARGUMENT, "collection '%s': %s", aj->name, nmz_last_error());
+        else api_lib_fail(e, s, "adding to the collection");
+        goto out;
+    }
+    nmzp_mw_key(aj->w, "ids");
+    nmzp_mw_arr(aj->w);
+    for (k = 0; k < n; k++) api_size_item(aj->w, "ids", first + (int64_t)k);
+    nmzp_mw_end_arr(aj->w);
+    nmzp_mw_kint(aj->w, "model_version", version);
+    api_size(aj->w, "tokens", tokens);
+    r = 0;
+out:
+    free(vecs);
+    free(items);
+    return r;
+}
+
+static int op_coll_add(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N], used[8];
+    const char *name;
+    colls_meta m;
+    add_job aj;
+    size_t k;
+    int r = -1;
+    if (coll_arg(rq, ROLE_TRAINER, proj, &name, &m, e)) return colls_meta_free(&m), -1;
+    memset(&aj, 0, sizeof aj);
+    aj.texts = nmzp_get(rq->args, "texts");
+    aj.sources = nmzp_get(rq->args, "sources");
+    if (nmzp_is_nil(aj.sources)) aj.sources = NULL;
+    if (!aj.texts || aj.texts->type != NMZP_ARRAY || !aj.texts->n) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"texts\" is a list of one or more texts (str)");
+        goto out;
+    }
+    for (k = 0; k < aj.texts->n; k++) {
+        const char *t;
+        size_t tl;
+        if (text_arg(aj.texts->items[k], &t, &tl)) {
+            api_fail(e, NMZP_E_BAD_REQUEST, "\"texts\": item %zu is not a text (a str)", k + 1);
+            goto out;
+        }
+    }
+    if (aj.sources && (aj.sources->type != NMZP_ARRAY || aj.sources->n != aj.texts->n)) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"sources\" is a list of str, one per text");
+        goto out;
+    }
+    for (k = 0; aj.sources && k < aj.sources->n; k++)
+        if (!nmzp_str(aj.sources->items[k])) {
+            api_fail(e, NMZP_E_BAD_REQUEST, "\"sources\": item %zu is not a str", k + 1);
+            goto out;
+        }
+    aj.proj = proj;
+    aj.name = name;
+    aj.meta = &m;
+    aj.w = w;
+    nmzp_mw_map(w);
+    if (with_model(rq, proj, m.model, add_texts, &aj, used, e)) goto out;
+    nmzp_mw_kstr(w, "device", used);
+    nmzp_mw_key(w, "collection");
+    if (colls_json(proj, name, w, e)) goto out;
+    nmzp_mw_end_map(w);
+    log_line(LOG_INFO, "collection", "project=%s collection=%s message=added items=%zu user=%s", proj, log_quote(name),
+             aj.texts->n, log_quote(rq->u.name));
+    r = 0;
+out:
+    colls_meta_free(&m);
+    return r;
+}
+
+/* collections.upload: the stream is a file; a collect job cuts it into chunks and adds them */
+static int op_coll_upload(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N], path[CFG_PATH];
+    const char *name, *file = nmzp_get_str(rq->args, "file");
+    colls_meta m;
+    long long ck = g_srv.cfg.coll_chunk_tokens, ov = g_srv.cfg.coll_chunk_overlap;
+    nmz_net *st = NULL;
+    int r = -1;
+    if (coll_arg(rq, ROLE_TRAINER, proj, &name, &m, e)) return colls_meta_free(&m), -1;
+    if (!file) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"file\" (the file's name as the user gave it: each item's source) is required");
+        goto out;
+    }
+    if ((!nmzp_is_nil(nmzp_get(rq->args, "chunk")) && !nmzp_get_int(rq->args, "chunk", &ck)) ||
+        (!nmzp_is_nil(nmzp_get(rq->args, "overlap")) && !nmzp_get_int(rq->args, "overlap", &ov))) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"chunk\" and \"overlap\" are ints (tokens)");
+        goto out;
+    }
+    if (ck < 1 || ov < 0 || ov >= ck) {
+        api_fail(e, NMZP_E_INVALID_ARGUMENT, "a chunk is 1 or more tokens and its overlap less than that (chunk %lld, "
+                 "overlap %lld)", ck, ov);
+        goto out;
+    }
+    /* the model, checked now (the job checks again): it exists and makes this collection's vectors */
+    if (store_model_file(proj, m.model, path, sizeof path, NULL, NULL, e) || work_load_structure(path, &st, e)) goto out;
+    {
+        char fp[17];
+        int64_t D = nmz_net_embed_dim(st);
+        if (D <= 0 || nmz_net_embed_fingerprint(st, fp, sizeof fp) != NMZ_OK) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "%s makes no embedding: it is not a text model with a layer before its "
+                     "output", m.model);
+            goto out;
+        }
+        if (D != m.dim || (m.fingerprint && m.fingerprint[0] && strcmp(fp, m.fingerprint))) {
+            api_fail(e, NMZP_E_INVALID_ARGUMENT, "collection '%s': its vectors were made by %s with %" PRId64 " values; %s "
+                     "now makes %s%" PRId64 " values: make a new collection for the model as it is", name, m.model, m.dim,
+                     m.model, D == m.dim ? "other vectors of " : "", D);
+            goto out;
+        }
+    }
+    nmzp_mw_map(w);
+    nmzp_mw_key(w, "job");
+    if (jobs_submit_collect(proj, rq->args, &rq->u, m.model, rq->file, w, e)) goto out;
+    nmzp_mw_kstr(w, "file", file);
+    nmzp_mw_kint(w, "size", plat_file_size(rq->file) >= 0 ? plat_file_size(rq->file) : 0);
+    nmzp_mw_end_map(w);
+    r = 0;
+out:
+    nmz_net_free(st);
+    colls_meta_free(&m);
+    return r;
+}
+
+static int op_coll_upload_offset(request *rq, nmzp_mw *w, api_error *e) {
+    const char *name = nmzp_get_str(rq->args, "name"), *sha = nmzp_get_str(rq->args, "sha256");
+    long long size = -1;
+    char proj[NAME_N], p[CFG_PATH];
+    if (api_project(rq, ROLE_TRAINER, proj, e)) return -1;
+    if (!name) return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\" (the collection's, a str) is required");
+    if (colls_name_check(name, e)) return -1;
+    if (!nmzp_get_int(rq->args, "size", &size) || size < 0 || !sha || partial_path(proj, rq->u.name, name, sha, size, 0, p, sizeof p))
+        return api_fail(e, NMZP_E_BAD_REQUEST, "\"name\", \"size\" (int) and \"sha256\" (the file's, 64 lowercase hex digits) are required");
+    nmzp_mw_map(w);
+    nmzp_mw_kint(w, "offset", partial_held(proj, rq->u.name, name, sha, size, 0));
+    nmzp_mw_kint(w, "size", size);
+    nmzp_mw_end_map(w);
+    return 0;
+}
+
+/* collections.remove: items by id, or every item of a source */
+static int op_coll_remove(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N];
+    const char *name, *source = nmzp_get_str(rq->args, "source");
+    const nmzp_val *ids = nmzp_get(rq->args, "ids");
+    colls_meta m;
+    coll_ref *ref;
+    nmz_coll *c;
+    int64_t removed = 0, *list = NULL;
+    size_t k, n = 0;
+    nmz_status s;
+    unsigned char *there = NULL;
+    if (coll_arg(rq, ROLE_TRAINER, proj, &name, &m, e)) return colls_meta_free(&m), -1;
+    colls_meta_free(&m);
+    if (nmzp_is_nil(ids)) ids = NULL;
+    if (!nmzp_is_nil(nmzp_get(rq->args, "source")) && !source) return api_fail(e, NMZP_E_BAD_REQUEST, "\"source\" is a str");
+    if ((ids != NULL) == (source != NULL)) return api_fail(e, NMZP_E_BAD_REQUEST, "send \"ids\" (a list of ids) or \"source\" (a file's name)");
+    if (ids) {
+        if (ids->type != NMZP_ARRAY || !ids->n) return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\" is a list of one or more ids");
+        n = ids->n;
+        if (!(list = malloc(n * sizeof *list)) || !(there = calloc(n, 1))) {
+            free(list);
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+        }
+        for (k = 0; k < n; k++) {
+            if (ids->items[k]->type != NMZP_INT) {
+                free(list);
+                free(there);
+                return api_fail(e, NMZP_E_BAD_REQUEST, "\"ids\": item %zu is not an id", k + 1);
+            }
+            list[k] = ids->items[k]->i;
+        }
+    }
+    if (!(c = colls_take(proj, name, 1, &ref, e))) {
+        free(list);
+        free(there);
+        return -1;
+    }
+    for (k = 0; k < n; k++) {
+        int64_t x;
+        there[k] = nmz_coll_next(c, list[k] - 1, &x) == NMZ_OK && x == list[k];
+    }
+    s = ids ? nmz_coll_remove(c, list, (int64_t)n, &removed) : nmz_coll_remove_source(c, source, &removed);
+    colls_give(ref, s == NMZ_OK && removed > 0);
+    if (s != NMZ_OK) {
+        free(list);
+        free(there);
+        return api_lib_fail(e, s, "removing from the collection");
+    }
+    if (!removed) {
+        free(list);
+        free(there);
+        return ids ? api_fail(e, NMZP_E_NOT_FOUND, "collection '%s' has no item of %s id%s", name, n == 1 ? "that" : "these",
+                              n == 1 ? "" : "s")
+                   : api_fail(e, NMZP_E_NOT_FOUND, "collection '%s' has no item of the source '%s'", name, source);
+    }
+    nmzp_mw_map(w);
+    api_size(w, "removed", removed);
+    nmzp_mw_key(w, "missing");
+    nmzp_mw_arr(w);
+    for (k = 0; k < n; k++)
+        if (!there[k]) api_size_item(w, "missing", list[k]);
+    nmzp_mw_end_arr(w);
+    nmzp_mw_end_map(w);
+    log_line(LOG_INFO, "collection", "project=%s collection=%s message=removed items=%" PRId64 " user=%s", proj,
+             log_quote(name), removed, log_quote(rq->u.name));
+    free(list);
+    free(there);
+    return 0;
+}
+
+/* collections.search: the k nearest items to a text's vector */
+typedef struct search_job {
+    const char *proj, *name, *text;
+    size_t n;
+    const colls_meta *meta;
+    int64_t k;
+    int exact;
+    nmzp_mw *w;
+} search_job;
+
+static int search_one(nmz_net *net, void *ud, api_error *e) {
+    search_job *sj = ud;
+    nmz_coll_model m;
+    char fp[17];
+    float *v;
+    int64_t tokens = 0, nh = 0, i, version = 0;
+    nmz_coll_hit *hits;
+    const char *method = "exact";
+    coll_ref *ref;
+    nmz_coll *c;
+    nmz_status s;
+    double t0;
+    if (embed_model(net, sj->meta->model, &m, fp, e)) return -1;
+    store_model_version(sj->proj, sj->meta->model, &version);
+    m.version = version;
+    if ((uint64_t)sj->k > SIZE_MAX / sizeof *hits) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " hits", sj->k);
+    if (!(v = malloc((size_t)m.dim * sizeof *v))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    if ((s = nmz_net_embed_text(net, sj->text, sj->n, NMZ_EMBED_MEAN, v, &tokens)) != NMZ_OK) {
+        free(v);
+        return embed_fail(s, "", e);
+    }
+    if (!(c = colls_take(sj->proj, sj->name, 0, &ref, e))) {
+        free(v);
+        return -1;
+    }
+    if ((s = nmz_coll_check_model(c, &m)) != NMZ_OK) {
+        colls_give(ref, 0);
+        free(v);
+        return api_fail(e, NMZP_E_INVALID_ARGUMENT, "collection '%s': %s", sj->name, nmz_last_error());
+    }
+    {
+        nmz_coll_info in;
+        int64_t most = nmz_coll_info_get(c, &in) == NMZ_OK ? in.items : sj->k;
+        int64_t want = sj->k < most ? sj->k : most;
+        if (!(hits = malloc((size_t)(want > 0 ? want : 1) * sizeof *hits))) {
+            colls_give(ref, 0);
+            free(v);
+            return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory for %" PRId64 " hits", want);
+        }
+        t0 = nmzp_clock();
+        s = want > 0 ? nmz_coll_search(c, v, want, sj->exact, hits, &nh, &method) : NMZ_OK;
+    }
+    free(v);
+    if (s != NMZ_OK) {
+        colls_give(ref, 0);
+        free(hits);
+        if (s == NMZ_ERR_NOMEM) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "collection '%s': %s", sj->name, nmz_last_error());
+        return api_lib_fail(e, s, "searching the collection");
+    }
+    nmzp_mw_kstr(sj->w, "method", method);
+    nmzp_mw_kint(sj->w, "model_version", version);
+    api_size(sj->w, "k", sj->k);
+    api_size(sj->w, "tokens", tokens);
+    nmzp_mw_kfloat(sj->w, "search_ms", (nmzp_clock() - t0) * 1000.0);
+    nmzp_mw_key(sj->w, "hits");
+    nmzp_mw_arr(sj->w);
+    for (i = 0; i < nh; i++) {
+        nmz_coll_item it;
+        if (nmz_coll_get(c, hits[i].id, &it, NULL) != NMZ_OK) continue;
+        item_object(sj->w, &it, &hits[i].score);
+        free(it.text);
+    }
+    nmzp_mw_end_arr(sj->w);
+    colls_give(ref, 0);
+    free(hits);
+    return 0;
+}
+
+static int op_coll_search(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N], used[8];
+    const char *name;
+    colls_meta m;
+    search_job sj;
+    long long k = g_srv.cfg.coll_search_k;
+    int r = -1;
+    memset(&sj, 0, sizeof sj);
+    if (coll_arg(rq, ROLE_READER, proj, &name, &m, e)) return colls_meta_free(&m), -1;
+    if (text_arg(nmzp_get(rq->args, "text"), &sj.text, &sj.n)) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"text\" (a str, or a bin of its bytes) is required");
+        goto out;
+    }
+    if (!nmzp_is_nil(nmzp_get(rq->args, "k")) && (!nmzp_get_int(rq->args, "k", &k) || k < 1)) {
+        api_fail(e, NMZP_E_BAD_REQUEST, "\"k\" is an int, 1 or more (the nearest items to give)");
+        goto out;
+    }
+    if (flag_arg(rq, "exact", &sj.exact, e)) goto out;
+    sj.proj = proj;
+    sj.name = name;
+    sj.meta = &m;
+    sj.k = k;
+    sj.w = w;
+    nmzp_mw_map(w);
+    nmzp_mw_kstr(w, "collection", name);
+    nmzp_mw_kstr(w, "model", m.model);
+    if (with_model(rq, proj, m.model, search_one, &sj, used, e)) goto out;
+    nmzp_mw_kstr(w, "device", used);
+    nmzp_mw_end_map(w);
+    r = 0;
+out:
+    colls_meta_free(&m);
+    return r;
+}
+
+/* collections.delete: one ("name") or several ("names", NAME* patterns); "dry_run" lists only */
+static int op_coll_delete(request *rq, nmzp_mw *w, api_error *e) {
+    char proj[NAME_N];
+    const char *name = nmzp_get_str(rq->args, "name");
+    const nmzp_val *names = nmzp_get(rq->args, "names");
+    const char **pats = NULL;
+    int dry = 0, n = 0, r;
+    size_t k;
+    if (api_project(rq, ROLE_TRAINER, proj, e) || flag_arg(rq, "dry_run", &dry, e)) return -1;
+    if (nmzp_is_nil(names)) names = NULL;
+    if ((name != NULL) == (names != NULL)) return api_fail(e, NMZP_E_BAD_REQUEST, "send \"name\" (a collection) or \"names\" (a list of names or NAME* patterns)");
+    if (names && (names->type != NMZP_ARRAY || !names->n)) return api_fail(e, NMZP_E_BAD_REQUEST, "\"names\" is a list of one or more names");
+    if (!(pats = calloc(names ? names->n : 1, sizeof *pats))) return api_fail(e, NMZP_E_OUT_OF_MEMORY, "out of memory");
+    if (name) pats[n++] = name;
+    for (k = 0; names && k < names->n; k++) {
+        if (!nmzp_str(names->items[k])) {
+            free(pats);
+            return api_fail(e, NMZP_E_BAD_REQUEST, "\"names\": item %zu is not a str", k + 1);
+        }
+        pats[n++] = nmzp_str(names->items[k]);
+    }
+    r = colls_delete(proj, &rq->u, pats, n, dry, w, e);
+    free(pats);
+    return r;
+}
+
 static const struct op {
     const char *name;
     unsigned perm;
@@ -3811,6 +4645,19 @@ static const struct op {
              {"projects.revoke", PERM_TRAIN, OP_CHANGES, op_projects_revoke, NULL},
              {"settings.show", PERM_READ, 0, op_settings_show, NULL},
              {"settings.set", PERM_TRAIN, OP_CHANGES, op_settings_set, NULL},
+             /* (round 6d) */
+             {"models.embed", PERM_READ, 0, op_embed, NULL},
+             {"collections.create", PERM_TRAIN, OP_CHANGES, op_coll_create, NULL},
+             {"collections.list", PERM_READ, 0, op_coll_list, NULL},
+             {"collections.describe", PERM_READ, 0, op_coll_describe, NULL},
+             {"collections.sources", PERM_READ, 0, op_coll_sources, NULL},
+             {"collections.items", PERM_READ, 0, op_coll_items, NULL},
+             {"collections.add", PERM_TRAIN, OP_CHANGES, op_coll_add, NULL},
+             {"collections.upload", PERM_TRAIN, OP_UPLOAD | OP_CHANGES, op_coll_upload, NULL},
+             {"collections.upload_offset", PERM_TRAIN, 0, op_coll_upload_offset, NULL},
+             {"collections.remove", PERM_TRAIN, OP_CHANGES, op_coll_remove, NULL},
+             {"collections.search", PERM_READ, 0, op_coll_search, NULL},
+             {"collections.delete", PERM_TRAIN, OP_CHANGES, op_coll_delete, NULL},
              {NULL, 0, 0, NULL, NULL}};
 
 static const struct op *find_op(const char *name) {
